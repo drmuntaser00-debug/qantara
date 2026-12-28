@@ -23,7 +23,8 @@ fn fixtures_match_python() {
     for py in entries {
         let name = py.file_stem().unwrap().to_string_lossy().to_string();
         let src = fs::read_to_string(&py).unwrap();
-        let rust = qantara::convert(&src).unwrap_or_else(|e| panic!("{}: convert failed: {}", name, e));
+        let rust =
+            qantara::convert(&src).unwrap_or_else(|e| panic!("{}: convert failed: {}", name, e));
         let rs_path = tmp.join(format!("{}.rs", name));
         let bin_path = tmp.join(&name);
         fs::write(&rs_path, &rust).unwrap();
@@ -70,4 +71,15 @@ fn rejects_out_of_scope_code() {
     assert!(qantara::convert("x = [1, \"a\"]\n").is_err());
     assert!(qantara::convert("class A:\n    pass\n").is_err());
     assert!(qantara::convert("x = f(1)\n").is_err());
+    assert!(qantara::convert("x = input()\n").is_err());
+    assert!(qantara::convert("a = 1\nb = 2\nok = a < b < 3\n").is_err());
+    assert!(qantara::convert("x = {}\n").is_err());
+    assert!(qantara::convert("for i in range(0, 5, 0):\n    print(i)\n").is_err());
+    assert!(qantara::convert("for i, v in [1, 2]:\n    print(i)\n").is_err());
+}
+
+#[test]
+fn input_error_is_clear() {
+    let err = qantara::convert("name = input()\n").unwrap_err();
+    assert!(err.contains("input()"), "unexpected error: {}", err);
 }
