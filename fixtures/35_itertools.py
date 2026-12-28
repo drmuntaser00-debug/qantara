@@ -7,4 +7,4 @@ print(len(list(itertools.product(a, b))))
 pairs = itertools.product([0, 1], ["x", "y"])
 for p in pairs:
     print(p)
-print(itertools.product([1], [2, 3]))
+print(list(itertools.product([1], [2, 3])))
