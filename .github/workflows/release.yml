@@ -60,24 +60,24 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }} — أول نسخة
+          name: ${{ github.ref_name }} — الإصدار 0.2.0
           body: |
-            أول نسخة من «قنطرة» — مترجم Python → Rust.
+            الإصدار 0.2.0 من «قنطرة» — مترجم Python إلى Rust (نطاق معلن، بدون تبعيات خارجية).
 
-            **الميزات المدعومة:**
-            - متغيرات وأرقام (int/float) ونصوص وبوليان
-            - حساب: + - * / // % ** ومقارنات == != < <= > >=
-            - and / or / not، و in / not in (قوائم، قواميس، نصوص)
-            - if / elif / else و while مع break و continue
-            - for range(...) مع خطوة موجبة أو سالبة، و for على القوائم
-            - دوال def مع return وبارامترات
-            - قوائم: append / pop / remove / extend / sort، فهرسة موجبة وسالبة، len
-            - نصوص: upper / lower / replace / split و + و len
-            - قواميس: إنشاء، قراءة، إدراج d[k] = v، in للمفاتيح، len
-            - CLI: qantara <file.py> [-o out.rs]، --version، --help، والقراءة من stdin بـ -
+            **أهم ما أضيف:**
+            - f-strings مع `{expr}` و`{{ }}` وصيغة `:.Nf`
+            - tuples (فك تسلسل، `for k, v in ...`) ومجموعات sets
+            - slicing للقوائم والنصوص مع الخطوة والسالبة
+            - list comprehensions مع `if`
+            - lambda مع sorted(key=...)/map/filter
+            - classes: `__init__` وخصائص `self.x` ووراثة واحدة مع `super().__init__(...)`
+            - try/except ومعالجة الملفات `with open(...)`
+            - مكتبات: math, random (بذرة ثابتة), datetime, collections, json, re, sys, os.path, itertools
+
+            **بذرة عشوائية ثابتة** داخل الكود المولّد لضمان مخرجات حتمية في الاختبارات.
+
+            **القيود والتفاصيل:** راجع README — الأكواد خارج النطاق ترجع رسالة خطأ واضحة.
 
             **الترخيص:** AGPL-3.0 (ملف LICENSE).
-
-            أي تعديل أو استخدام عبر الشبكة يجب أن يبقى تحت AGPL-3.0 ويتيح الكود المصدري.
           files: dist/*
           token: ${{ secrets.GITHUB_TOKEN }}
