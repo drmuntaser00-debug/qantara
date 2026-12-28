@@ -93,14 +93,12 @@ impl Parser {
                 let name = self.expect_name()?;
                 self.expect(&Token::LParen)?;
                 let mut params = Vec::new();
-                if !self.at(&Token::RParen) {
-                    loop {
-                        params.push(self.expect_name()?);
-                        if self.at(&Token::Comma) {
-                            self.next();
-                        } else {
-                            break;
-                        }
+                while !self.at(&Token::RParen) {
+                    params.push(self.expect_name()?);
+                    if self.at(&Token::Comma) {
+                        self.next();
+                    } else {
+                        break;
                     }
                 }
                 self.expect(&Token::RParen)?;
@@ -126,18 +124,27 @@ impl Parser {
             Token::KwFor => {
                 self.next();
                 let var = self.expect_name()?;
+                if self.at(&Token::Comma) {
+                    return Err(
+                        "tuple unpacking in for loops is not supported (enumerate is not supported yet)"
+                            .to_string(),
+                    );
+                }
                 self.expect(&Token::KwIn)?;
                 let iter = self.parse_expr()?;
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
                 if let Expr::Call { name, args } = iter.clone() {
-                    if name == "range" && (args.len() == 1 || args.len() == 2) {
-                        let (start, end) = if args.len() == 1 {
-                            (Expr::Int(0), args[0].clone())
-                        } else {
-                            (args[0].clone(), args[1].clone())
+                    if name == "range" {
+                        if args.is_empty() || args.len() > 3 {
+                            return Err("range() takes 1 to 3 arguments".to_string());
+                        }
+                        let (start, end, step) = match args.len() {
+                            1 => (Expr::Int(0), args[0].clone(), None),
+                            2 => (args[0].clone(), args[1].clone(), None),
+                            _ => (args[0].clone(), args[1].clone(), Some(args[2].clone())),
                         };
-                        return Ok(Stmt::ForRange { var, start, end, body });
+                        return Ok(Stmt::ForRange { var, start, end, step, body });
                     }
                 }
                 Ok(Stmt::ForIn { var, iter, body })
@@ -176,6 +183,8 @@ impl Parser {
                         | Token::MinusAssign
                         | Token::StarAssign
                         | Token::SlashAssign
+                        | Token::FloorDivAssign
+                        | Token::PowAssign
                 );
                 if is_assign {
                     let name = self.expect_name()?;
@@ -188,12 +197,40 @@ impl Parser {
                         Token::MinusAssign => Ok(Stmt::AugAssign { name, op: BinOp::Sub, value }),
                         Token::StarAssign => Ok(Stmt::AugAssign { name, op: BinOp::Mul, value }),
                         Token::SlashAssign => Ok(Stmt::AugAssign { name, op: BinOp::Div, value }),
+                        Token::FloorDivAssign => {
+                            Ok(Stmt::AugAssign { name, op: BinOp::FloorDiv, value })
+                        }
+                        Token::PowAssign => Ok(Stmt::AugAssign { name, op: BinOp::Pow, value }),
                         _ => Err("unexpected assignment operator".to_string()),
                     }
                 } else {
                     let e = self.parse_expr()?;
-                    self.expect(&Token::Newline)?;
-                    Ok(Stmt::ExprStmt(e))
+                    if self.at(&Token::Assign) {
+                        self.next();
+                        let value = self.parse_expr()?;
+                        self.expect(&Token::Newline)?;
+                        match e {
+                            Expr::Index { obj, idx } => Ok(Stmt::IndexAssign {
+                                obj: *obj,
+                                idx: *idx,
+                                value,
+                            }),
+                            _ => Err("unsupported assignment target".to_string()),
+                        }
+                    } else if matches!(
+                        self.peek(),
+                        Token::PlusAssign
+                            | Token::MinusAssign
+                            | Token::StarAssign
+                            | Token::SlashAssign
+                            | Token::FloorDivAssign
+                            | Token::PowAssign
+                    ) {
+                        Err("augmented assignment to an element is not supported yet".to_string())
+                    } else {
+                        self.expect(&Token::Newline)?;
+                        Ok(Stmt::ExprStmt(e))
+                    }
                 }
             }
             other => Err(format!("unsupported statement starting with {:?}", other)),
@@ -201,36 +238,90 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_not()
+        self.parse_or()
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, String> {
+        let mut l = self.parse_and()?;
+        while self.at(&Token::KwOr) {
+            self.next();
+            let r = self.parse_and()?;
+            l = Expr::BoolOp {
+                op: BoolOp::Or,
+                l: Box::new(l),
+                r: Box::new(r),
+            };
+        }
+        Ok(l)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, String> {
+        let mut l = self.parse_not()?;
+        while self.at(&Token::KwAnd) {
+            self.next();
+            let r = self.parse_not()?;
+            l = Expr::BoolOp {
+                op: BoolOp::And,
+                l: Box::new(l),
+                r: Box::new(r),
+            };
+        }
+        Ok(l)
     }
 
     fn parse_not(&mut self) -> Result<Expr, String> {
         if self.at(&Token::KwNot) {
             self.next();
             let e = self.parse_not()?;
-            return Ok(Expr::Unary { op: UnOp::Not, e: Box::new(e) });
+            return Ok(Expr::Unary {
+                op: UnOp::Not,
+                e: Box::new(e),
+            });
         }
         self.parse_cmp()
     }
 
-    fn parse_cmp(&mut self) -> Result<Expr, String> {
-        let l = self.parse_add()?;
-        let op = match self.peek() {
+    fn peek_cmp_op(&self) -> Option<CmpOp> {
+        match self.peek() {
             Token::Eq => Some(CmpOp::Eq),
             Token::Ne => Some(CmpOp::Ne),
             Token::Lt => Some(CmpOp::Lt),
             Token::Le => Some(CmpOp::Le),
             Token::Gt => Some(CmpOp::Gt),
             Token::Ge => Some(CmpOp::Ge),
+            Token::KwIn => Some(CmpOp::In),
+            Token::KwNot if self.peek_at(1) == &Token::KwIn => Some(CmpOp::NotIn),
             _ => None,
-        };
-        if let Some(op) = op {
-            self.next();
-            let r = self.parse_add()?;
-            Ok(Expr::Compare { op, l: Box::new(l), r: Box::new(r) })
-        } else {
-            Ok(l)
         }
+    }
+
+    fn parse_cmp(&mut self) -> Result<Expr, String> {
+        let l = self.parse_add()?;
+        let op = match self.peek_cmp_op() {
+            Some(op) => op,
+            None => return Ok(l),
+        };
+        match op {
+            CmpOp::NotIn => {
+                self.next();
+                self.expect(&Token::KwIn)?;
+            }
+            _ => {
+                self.next();
+            }
+        }
+        let r = self.parse_add()?;
+        if self.peek_cmp_op().is_some() {
+            return Err(
+                "chained comparisons are not supported; split them into separate comparisons with 'and'"
+                    .to_string(),
+            );
+        }
+        Ok(Expr::Compare {
+            op,
+            l: Box::new(l),
+            r: Box::new(r),
+        })
     }
 
     fn parse_add(&mut self) -> Result<Expr, String> {
@@ -243,7 +334,11 @@ impl Parser {
             };
             self.next();
             let r = self.parse_mul()?;
-            l = Expr::Bin { op, l: Box::new(l), r: Box::new(r) };
+            l = Expr::Bin {
+                op,
+                l: Box::new(l),
+                r: Box::new(r),
+            };
         }
         Ok(l)
     }
@@ -254,12 +349,17 @@ impl Parser {
             let op = match self.peek() {
                 Token::Star => BinOp::Mul,
                 Token::Slash => BinOp::Div,
+                Token::FloorDiv => BinOp::FloorDiv,
                 Token::Percent => BinOp::Mod,
                 _ => break,
             };
             self.next();
             let r = self.parse_unary()?;
-            l = Expr::Bin { op, l: Box::new(l), r: Box::new(r) };
+            l = Expr::Bin {
+                op,
+                l: Box::new(l),
+                r: Box::new(r),
+            };
         }
         Ok(l)
     }
@@ -269,13 +369,31 @@ impl Parser {
             Token::Minus => {
                 self.next();
                 let e = self.parse_unary()?;
-                Ok(Expr::Unary { op: UnOp::Neg, e: Box::new(e) })
+                Ok(Expr::Unary {
+                    op: UnOp::Neg,
+                    e: Box::new(e),
+                })
             }
             Token::Plus => {
                 self.next();
                 self.parse_unary()
             }
-            _ => self.parse_postfix(),
+            _ => self.parse_power(),
+        }
+    }
+
+    fn parse_power(&mut self) -> Result<Expr, String> {
+        let base = self.parse_postfix()?;
+        if self.at(&Token::Pow) {
+            self.next();
+            let exp = self.parse_unary()?;
+            Ok(Expr::Bin {
+                op: BinOp::Pow,
+                l: Box::new(base),
+                r: Box::new(exp),
+            })
+        } else {
+            Ok(base)
         }
     }
 
@@ -286,24 +404,29 @@ impl Parser {
                 self.next();
                 let idx = self.parse_expr()?;
                 self.expect(&Token::RBracket)?;
-                e = Expr::Index { obj: Box::new(e), idx: Box::new(idx) };
+                e = Expr::Index {
+                    obj: Box::new(e),
+                    idx: Box::new(idx),
+                };
             } else if self.at(&Token::Dot) {
                 self.next();
                 let name = self.expect_name()?;
                 self.expect(&Token::LParen)?;
                 let mut args = Vec::new();
-                if !self.at(&Token::RParen) {
-                    loop {
-                        args.push(self.parse_expr()?);
-                        if self.at(&Token::Comma) {
-                            self.next();
-                        } else {
-                            break;
-                        }
+                while !self.at(&Token::RParen) {
+                    args.push(self.parse_expr()?);
+                    if self.at(&Token::Comma) {
+                        self.next();
+                    } else {
+                        break;
                     }
                 }
                 self.expect(&Token::RParen)?;
-                e = Expr::MethodCall { obj: Box::new(e), name, args };
+                e = Expr::MethodCall {
+                    obj: Box::new(e),
+                    name,
+                    args,
+                };
             } else {
                 break;
             }
@@ -338,14 +461,12 @@ impl Parser {
                 if self.at(&Token::LParen) {
                     self.next();
                     let mut args = Vec::new();
-                    if !self.at(&Token::RParen) {
-                        loop {
-                            args.push(self.parse_expr()?);
-                            if self.at(&Token::Comma) {
-                                self.next();
-                            } else {
-                                break;
-                            }
+                    while !self.at(&Token::RParen) {
+                        args.push(self.parse_expr()?);
+                        if self.at(&Token::Comma) {
+                            self.next();
+                        } else {
+                            break;
                         }
                     }
                     self.expect(&Token::RParen)?;
@@ -363,18 +484,33 @@ impl Parser {
             Token::LBracket => {
                 self.next();
                 let mut items = Vec::new();
-                if !self.at(&Token::RBracket) {
-                    loop {
-                        items.push(self.parse_expr()?);
-                        if self.at(&Token::Comma) {
-                            self.next();
-                        } else {
-                            break;
-                        }
+                while !self.at(&Token::RBracket) {
+                    items.push(self.parse_expr()?);
+                    if self.at(&Token::Comma) {
+                        self.next();
+                    } else {
+                        break;
                     }
                 }
                 self.expect(&Token::RBracket)?;
                 Ok(Expr::List(items))
+            }
+            Token::LBrace => {
+                self.next();
+                let mut pairs = Vec::new();
+                while !self.at(&Token::RBrace) {
+                    let k = self.parse_expr()?;
+                    self.expect(&Token::Colon)?;
+                    let v = self.parse_expr()?;
+                    pairs.push((k, v));
+                    if self.at(&Token::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Token::RBrace)?;
+                Ok(Expr::Dict(pairs))
             }
             other => Err(format!("unsupported expression starting with {:?}", other)),
         }
