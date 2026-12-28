@@ -1,0 +1,22 @@
+s = {3, 1, 2}
+print(s)
+print(len(s))
+s.add(4)
+s.add(2)
+print(s)
+print(2 in s)
+print(9 in s)
+s.remove(1)
+print(s)
+t = {"b", "a"}
+print("a" in t)
+print(len(t))
+s2 = set([5, 5, 6, 4])
+print(s2)
+print(sorted(s2))
+for x in sorted(s):
+    print(x)
+s2.discard(99)
+print(len(s2))
+s2.clear()
+print(len(s2))

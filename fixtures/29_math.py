@@ -1,0 +1,13 @@
+import math
+print(math.floor(3.7))
+print(math.ceil(3.2))
+print(math.fabs(-4.5))
+print(math.pow(2, 5))
+print(math.sqrt(16))
+print(math.sqrt(2))
+print(math.pi)
+print(math.e)
+print(math.sin(0))
+print(math.cos(0))
+print(math.log(math.e))
+print(math.exp(0))

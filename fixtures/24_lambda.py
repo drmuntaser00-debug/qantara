@@ -1,0 +1,15 @@
+nums = [4, 1, 9, 2]
+print(sorted(nums))
+print(sorted(nums, reverse=True))
+print(sorted(nums, key=lambda x: -x))
+words = ["pear", "fig", "banana"]
+print(sorted(words, key=lambda w: len(w)))
+print(sorted(words, key=lambda w: len(w), reverse=True))
+doubled = list(map(lambda x: x * 2, nums))
+print(doubled)
+evens = list(filter(lambda x: x % 2 == 0, nums))
+print(evens)
+nums.sort(key=lambda x: -x)
+print(nums)
+nums.sort()
+print(nums)
