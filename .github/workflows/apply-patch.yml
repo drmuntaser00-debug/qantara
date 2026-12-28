@@ -3,8 +3,6 @@ name: apply-patch
 on:
   workflow_dispatch:
     inputs:
-      url:
-        required: true
       message:
         required: true
 
@@ -20,10 +18,12 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-      - name: Download and unpack patch
+      - name: Decode and unpack patch
         run: |
-          curl -fsSL "${{ inputs.url }}" -o /tmp/patch.zip
-          unzip -o /tmp/patch.zip -d .
+          cat .qantara_patch.part* > /tmp/patch.b64
+          base64 -d /tmp/patch.b64 > /tmp/patch.xz
+          python3 -c "import lzma, zipfile, io; data = lzma.decompress(open('/tmp/patch.xz','rb').read()); zipfile.ZipFile(io.BytesIO(data)).extractall('.')"
+          rm -f .qantara_patch.part*
       - name: Commit and push
         env:
           MSG: ${{ inputs.message }}
