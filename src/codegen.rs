@@ -749,7 +749,7 @@ impl Gen {
                             if args.len() != 1 {
                                 return Err("append() takes one argument".to_string());
                             }
-                            if !matches!(obj, Expr::Name(_)) {
+                            if !matches!(&**obj, Expr::Name(_)) {
                                 return Err(
                                     "append() can only be called on a list variable".to_string()
                                 );
@@ -768,7 +768,7 @@ impl Gen {
                                     "pop() with an argument is not supported".to_string()
                                 );
                             }
-                            if !matches!(obj, Expr::Name(_)) {
+                            if !matches!(&**obj, Expr::Name(_)) {
                                 return Err(
                                     "pop() can only be called on a list variable".to_string()
                                 );
@@ -779,7 +779,7 @@ impl Gen {
                             if args.len() != 1 {
                                 return Err("remove() takes one argument".to_string());
                             }
-                            if !matches!(obj, Expr::Name(_)) {
+                            if !matches!(&**obj, Expr::Name(_)) {
                                 return Err(
                                     "remove() can only be called on a list variable".to_string()
                                 );
@@ -796,7 +796,7 @@ impl Gen {
                             if args.len() != 1 {
                                 return Err("extend() takes one argument".to_string());
                             }
-                            if !matches!(obj, Expr::Name(_)) {
+                            if !matches!(&**obj, Expr::Name(_)) {
                                 return Err(
                                     "extend() can only be called on a list variable".to_string()
                                 );
@@ -819,7 +819,7 @@ impl Gen {
                             if !args.is_empty() {
                                 return Err("sort() takes no arguments".to_string());
                             }
-                            if !matches!(obj, Expr::Name(_)) {
+                            if !matches!(&**obj, Expr::Name(_)) {
                                 return Err(
                                     "sort() can only be called on a list variable".to_string()
                                 );
