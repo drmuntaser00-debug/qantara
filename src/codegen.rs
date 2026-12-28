@@ -1717,10 +1717,19 @@ impl Gen {
                         let def = v
                             .default_rust()
                             .ok_or_else(|| "defaultdict value has no default".to_string())?;
-                        Ok(format!(
-                            "({}).get(&({})).cloned().unwrap_or({})",
-                            o, k, def
-                        ))
+                        if let Expr::Name(n) = obj.as_ref() {
+                            let kn = self.fresh("__dk");
+                            let en = self.fresh("__de");
+                            Ok(format!(
+                                "{{ let {} = ({}).clone(); let {} = {}.entry({}).or_insert({}); (*{}).clone() }}",
+                                kn, k, en, n, kn, def, en
+                            ))
+                        } else {
+                            Ok(format!(
+                                "({}).get(&({})).cloned().unwrap_or({})",
+                                o, k, def
+                            ))
+                        }
                     }
                     Ty::Counter(_) => {
                         let k = self.gen_expr(idx)?;
