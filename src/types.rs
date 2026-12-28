@@ -745,6 +745,12 @@ pub fn infer_ty(
                     }
                     Ok(*inner)
                 }
+                Ty::Deque(inner) => {
+                    if i != Ty::Int {
+                        return Err("deque index must be an integer".to_string());
+                    }
+                    Ok(*inner)
+                }
                 Ty::Dict(k, v) => {
                     if i != *k {
                         return Err("dict key type mismatch".to_string());

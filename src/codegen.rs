@@ -1697,6 +1697,14 @@ impl Gen {
                             tname, o, tname, tname, i
                         ))
                     }
+                    Ty::Deque(_) => {
+                        let i = self.gen_expr(idx)?;
+                        let d = self.fresh("__dq");
+                        Ok(format!(
+                            "{{ let {} = ({}).clone(); {}[__qidx({}.len(), {})].clone() }}",
+                            d, o, d, d, i
+                        ))
+                    }
                     Ty::Dict(_, _) => {
                         let k = self.gen_expr(idx)?;
                         Ok(format!(
@@ -3271,6 +3279,9 @@ impl<T: QRepr + Ord> QRepr for BTreeSet<T> {
         let parts: Vec<String> = self.iter().map(|x| x.qrepr()).collect();
         format!("{{{}}}", parts.join(", "))
     }
+}
+impl<A: QRepr> QRepr for (A,) {
+    fn qrepr(&self) -> String { format!("({},)", self.0.qrepr()) }
 }
 impl<A: QRepr, B: QRepr> QRepr for (A, B) {
     fn qrepr(&self) -> String { format!("({}, {})", self.0.qrepr(), self.1.qrepr()) }
