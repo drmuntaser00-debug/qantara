@@ -214,8 +214,12 @@ impl Gen {
                     let v = self.gen_expr(e)?;
                     let l = format!("return {};", v);
                     self.line(&l);
+                    Ok(())
                 }
-                None => self.line("return;"),
+                None => {
+                    self.line("return;");
+                    Ok(())
+                }
             },
             Stmt::ExprStmt(e) => match e {
                 Expr::Call { name, args } if name == "print" => {
