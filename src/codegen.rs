@@ -6,6 +6,13 @@ use crate::types::{
     ModuleEnv, Ty,
 };
 
+#[derive(Clone)]
+struct PartialDef {
+    fname: String,
+    bound: Vec<String>,
+    params: Vec<Ty>,
+}
+
 struct Gen {
     env: HashMap<String, Ty>,
     declared: HashSet<String>,
@@ -20,6 +27,7 @@ struct Gen {
     cur_class: Option<String>,
     init_field_values: Option<HashMap<String, String>>,
     uses_try: bool,
+    partials: HashMap<String, PartialDef>,
 }
 
 pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
@@ -38,6 +46,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
         cur_class: None,
         init_field_values: None,
         uses_try: false,
+        partials: HashMap::new(),
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -119,8 +128,11 @@ fn always_returns(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::Try { body, except_body, .. } => {
-                if always_returns(body) && always_returns(except_body) {
+            Stmt::Try { body, handlers } => {
+                if !handlers.is_empty()
+                    && always_returns(body)
+                    && handlers.iter().all(|h| always_returns(&h.body))
+                {
                     return true;
                 }
             }
@@ -163,6 +175,34 @@ impl Gen {
         } else {
             code
         }
+    }
+
+    fn class_str_expr(&mut self, e: &Expr, cname: &str) -> Result<String, String> {
+        let info = self
+            .classes
+            .get(cname)
+            .cloned()
+            .ok_or_else(|| format!("unknown class '{}'", cname))?;
+        let mname = if info.methods.contains_key("__str__") {
+            "__str__"
+        } else if info.methods.contains_key("__repr__") {
+            "__repr__"
+        } else {
+            return Err(format!(
+                "printing a '{}' object is not supported; add a __str__ or __repr__ method",
+                cname
+            ));
+        };
+        let m = info.methods.get(mname).unwrap().clone();
+        if !m.params.is_empty() {
+            return Err(format!("{}.{} must take only self", cname, mname));
+        }
+        if m.ret != Ty::Str {
+            return Err(format!("{}.{} must return a string", cname, mname));
+        }
+        let o = self.gen_expr(e)?;
+        let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
+        Ok(format!("({}).{}().{}()", o, borrow, mname))
     }
 
     fn gen_cond(&mut self, e: &Expr) -> Result<String, String> {
@@ -333,8 +373,11 @@ impl Gen {
         mnames.sort();
         for mname in mnames {
             let mi = info.methods.get(&mname).unwrap().clone();
-            let self_param = if mi.mutates { "&mut self" } else { "&self" };
-            let mut ps = vec![self_param.to_string()];
+            let mut ps: Vec<String> = Vec::new();
+            if !mi.is_static {
+                let self_param = if mi.mutates { "&mut self" } else { "&self" };
+                ps.push(self_param.to_string());
+            }
             for (n, t) in mi.def.params.iter().zip(mi.params.iter()) {
                 ps.push(format!("mut {}: {}", n, t.rust()));
             }
@@ -353,7 +396,9 @@ impl Gen {
             self.cur_ret = mi.ret.clone();
             self.cur_class = Some(info.name.clone());
             self.init_field_values = None;
-            self.env.insert("self".to_string(), Ty::Class(info.name.clone()));
+            if !mi.is_static {
+                self.env.insert("self".to_string(), Ty::Class(info.name.clone()));
+            }
             for (n, t) in mi.def.params.iter().zip(mi.params.iter()) {
                 self.env.insert(n.clone(), t.clone());
                 self.declared.insert(n.clone());
@@ -381,9 +426,65 @@ impl Gen {
         Ok(())
     }
 
+    fn try_gen_partial(&mut self, name: &str, value: &Expr) -> Result<bool, String> {
+        let (cname, args) = match value {
+            Expr::Call { name, args, kwargs } if kwargs.is_empty() => (name.clone(), args.clone()),
+            _ => return Ok(false),
+        };
+        let is_partial = match self.modules.resolve_call(&cname) {
+            Some((m, sym)) => m == "functools" && sym == "partial",
+            None => false,
+        };
+        if !is_partial {
+            return Ok(false);
+        }
+        if args.len() != 2 {
+            return Err(
+                "functools.partial() takes a function and one bound argument".to_string(),
+            );
+        }
+        let fname = match &args[0] {
+            Expr::Name(n) => n.clone(),
+            _ => {
+                return Err(
+                    "functools.partial() needs the name of a top-level function".to_string(),
+                )
+            }
+        };
+        let sig = self
+            .funcs
+            .get(&fname)
+            .cloned()
+            .ok_or_else(|| format!("partial(): unknown function '{}'", fname))?;
+        if sig.params.len() != 2 {
+            return Err(
+                "functools.partial() supports two-argument functions only".to_string(),
+            );
+        }
+        let ty = sig.params[0].clone();
+        let code = self.gen_expr(&args[1])?;
+        let val = self.copy_val(&ty, code);
+        let vname = self.fresh("__qpartial");
+        self.line(&format!("let {}: {} = {};", vname, ty.rust(), val));
+        self.partials.insert(
+            name.to_string(),
+            PartialDef {
+                fname: fname.clone(),
+                bound: vec![vname],
+                params: sig.params.clone(),
+            },
+        );
+        self.env.insert(name.to_string(), Ty::Partial(fname, 1));
+        self.declared.insert(name.to_string());
+        Ok(true)
+    }
+
     fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::Assign { name, value } => {
+                if self.try_gen_partial(name, value)? {
+                    return Ok(());
+                }
                 let ty = self.expr_ty(value)?;
                 if ty == Ty::Unit {
                     return Err(format!("assignment to '{}' has no value", name));
@@ -732,7 +833,7 @@ impl Gen {
                 }
                 Ok(())
             }
-            Stmt::FuncDef { name, params, body } => {
+            Stmt::FuncDef { name, params, body, .. } => {
                 let sig = self
                     .funcs
                     .get(name)
@@ -812,7 +913,7 @@ impl Gen {
                 self.line("// pass");
                 Ok(())
             }
-            Stmt::Try { body, except_body, .. } => {
+            Stmt::Try { body, handlers } => {
                 self.check_try_body(body, &HashSet::new())?;
                 let tmp = self.fresh("__try");
                 self.line(&format!(
@@ -825,9 +926,66 @@ impl Gen {
                 }
                 self.indent -= 1;
                 self.line("}));");
-                self.line(&format!("if {}.is_err() {{", tmp));
-                self.block(except_body)?;
+                let perr = self.fresh("__perr");
+                self.line(&format!("if let Err({}) = {} {{", perr, tmp));
+                self.indent += 1;
+                let qerr = self.fresh("__qerr");
+                self.line(&format!("let {} = __qerror_of(&{});", qerr, perr));
+                let mut first = true;
+                for h in handlers {
+                    let cond = match &h.kind {
+                        Some(k) => format!("__qmatch(&{}, \"{}\")", qerr, escape_str_lit(k)),
+                        None => "true".to_string(),
+                    };
+                    if first {
+                        self.line(&format!("if {} {{", cond));
+                        first = false;
+                    } else {
+                        self.line(&format!("}} else if {} {{", cond));
+                    }
+                    self.indent += 1;
+                    if let Some(nm) = &h.name {
+                        if self.env.get(nm) == Some(&Ty::Str) && self.declared.contains(nm) {
+                            self.line(&format!("{} = {}.msg.clone();", nm, qerr));
+                        } else {
+                            self.env.insert(nm.clone(), Ty::Str);
+                            self.declared.insert(nm.clone());
+                            self.line(&format!(
+                                "let mut {}: String = {}.msg.clone();",
+                                nm, qerr
+                            ));
+                        }
+                    }
+                    for st in &h.body {
+                        self.gen_stmt(st)?;
+                    }
+                    self.indent -= 1;
+                }
+                if !first {
+                    self.line("} else {");
+                    self.indent += 1;
+                    self.line(&format!("std::panic::resume_unwind({});", perr));
+                    self.indent -= 1;
+                    self.line("}");
+                } else {
+                    self.line(&format!("std::panic::resume_unwind({});", perr));
+                }
+                self.indent -= 1;
                 self.line("}");
+                Ok(())
+            }
+            Stmt::Raise { kind, msg } => {
+                let mcode = match msg {
+                    Some(e) => {
+                        let t = self.expr_ty(e)?;
+                        if t != Ty::Str {
+                            return Err("raise message must be a string".to_string());
+                        }
+                        self.gen_expr(e)?
+                    }
+                    None => "String::new()".to_string(),
+                };
+                self.line(&format!("__qraise(\"{}\", {});", escape_str_lit(kind), mcode));
                 Ok(())
             }
             Stmt::With { path, mode, as_name, body } => {
@@ -931,9 +1089,11 @@ impl Gen {
                     }
                     self.check_try_body(body, &lv)?;
                 }
-                Stmt::Try { body, except_body, .. } => {
+                Stmt::Try { body, handlers } => {
                     self.check_try_body(body, local_vars)?;
-                    self.check_try_body(except_body, local_vars)?;
+                    for h in handlers {
+                        self.check_try_body(&h.body, local_vars)?;
+                    }
                 }
                 Stmt::With { as_name, body, .. } => {
                     let mut lv = local_vars.clone();
@@ -1314,14 +1474,19 @@ impl Gen {
         if t == Ty::Unit {
             return Err("print() argument has no value".to_string());
         }
-        if matches!(t, Ty::Class(_)) {
-            return Err(
-                "printing a class instance directly is not supported; print its attributes"
-                    .to_string(),
-            );
+        if let Ty::Class(cname) = &t {
+            let cname = cname.clone();
+            return self.class_str_expr(e, &cname);
         }
         if t == Ty::File {
             return Err("printing a file object is not supported".to_string());
+        }
+        if matches!(t, Ty::CsvWriter) {
+            return Err("printing a csv writer is not supported".to_string());
+        }
+        if t == Ty::Path {
+            let c = self.gen_expr(e)?;
+            return Ok(format!("({}).__str()", c));
         }
         let code = self.gen_expr(e)?;
         if t == Ty::Str {
@@ -1337,6 +1502,14 @@ impl Gen {
         let t = self.expr_ty(e)?;
         if t == Ty::Unit {
             return Err("expression has no value".to_string());
+        }
+        if let Ty::Class(cname) = &t {
+            let cname = cname.clone();
+            return self.class_str_expr(e, &cname);
+        }
+        if t == Ty::Path {
+            let code = self.gen_expr(e)?;
+            return Ok(format!("({}).__str()", code));
         }
         let code = self.gen_expr(e)?;
         match t {
@@ -1389,6 +1562,18 @@ impl Gen {
                         }
                         FStrPart::Expr { expr, spec } => {
                             let t = self.expr_ty(expr)?;
+                            if let Ty::Class(cname) = &t {
+                                if spec.is_some() {
+                                    return Err(
+                                        "f-string format spec on a class instance is not supported"
+                                            .to_string(),
+                                    );
+                                }
+                                let cname = cname.clone();
+                                let sc = self.class_str_expr(expr, &cname)?;
+                                out.push_str(&format!(" {}.push_str(&({}));", tmp, sc));
+                                continue;
+                            }
                             let code = self.gen_expr(expr)?;
                             let push = match spec {
                                 Some(sp) if sp.starts_with('.') && sp.ends_with('f') => {
@@ -1403,6 +1588,7 @@ impl Gen {
                                 }
                                 _ => match t {
                                     Ty::Str => format!("{}.push_str(&({}));", tmp, code),
+                                    Ty::Path => format!("{}.push_str(&({}).__str());", tmp, code),
                                     Ty::Bool => format!("{}.push_str(__qb({}));", tmp, code),
                                     Ty::Float => {
                                         format!("{}.push_str(&__qf({}));", tmp, code)
@@ -1572,7 +1758,15 @@ impl Gen {
                 let a = self.gen_expr(l)?;
                 let b = self.gen_expr(r)?;
                 match op {
-                    BinOp::Div => Ok(format!("((({} as f64) / ({} as f64)))", a, b)),
+                    BinOp::Div => {
+                        if lt == Ty::Path && rt == Ty::Str {
+                            Ok(format!("__qpath_div(&({}), &({}))", a, b))
+                        } else if lt == Ty::Path && rt == Ty::Path {
+                            Ok(format!("__qpath_div(&({}), &(({}).__str()))", a, b))
+                        } else {
+                            Ok(format!("((({} as f64) / ({} as f64)))", a, b))
+                        }
+                    }
                     BinOp::FloorDiv => Ok(format!("__qfloordiv({}, {})", a, b)),
                     BinOp::Pow => {
                         let out_ty = self.expr_ty(e)?;
@@ -1819,6 +2013,32 @@ impl Gen {
                     }
                 }
                 if let Expr::Name(n) = &**obj {
+                    if !self.env.contains_key(n) && n != "self" {
+                        if let Some(info) = self.classes.get(n).cloned() {
+                            if let Some((_, _, ce)) =
+                                info.consts.iter().find(|(cn, _, _)| cn == name)
+                            {
+                                let ce = ce.clone();
+                                return self.gen_expr(&ce);
+                            }
+                            if info.fields.iter().any(|(f, _)| f == name) {
+                                return Err(format!(
+                                    "'{}.{}' is an instance field; access it on an object",
+                                    n, name
+                                ));
+                            }
+                            if info.methods.contains_key(name) {
+                                return Err(format!(
+                                    "'{}.{}' is a method; call it with ()",
+                                    n, name
+                                ));
+                            }
+                            return Err(format!(
+                                "class '{}' has no attribute '{}'",
+                                n, name
+                            ));
+                        }
+                    }
                     if n == "self" {
                         if let Some(map) = &self.init_field_values {
                             if let Some(v) = map.get(name) {
@@ -1838,6 +2058,11 @@ impl Gen {
                             .get(&cname)
                             .cloned()
                             .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                        if let Some((_, _, ce)) = info.consts.iter().find(|(cn, _, _)| cn == name)
+                        {
+                            let ce = ce.clone();
+                            return self.gen_expr(&ce);
+                        }
                         if !info.fields.iter().any(|(n, _)| n == name) {
                             return Err(format!(
                                 "class '{}' has no attribute '{}'",
@@ -1856,6 +2081,11 @@ impl Gen {
                             .get(&cname)
                             .cloned()
                             .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                        if let Some((_, _, ce)) = info.consts.iter().find(|(cn, _, _)| cn == name)
+                        {
+                            let ce = ce.clone();
+                            return self.gen_expr(&ce);
+                        }
                         if !info.fields.iter().any(|(n, _)| n == name) {
                             return Err(format!(
                                 "class '{}' has no attribute '{}'",
@@ -1864,6 +2094,13 @@ impl Gen {
                         }
                         Ok(format!("({}).borrow().{}.clone()", o, name))
                     }
+                    Ty::Path => match name.as_str() {
+                        "name" => Ok(format!("({}).name()", o)),
+                        "suffix" => Ok(format!("({}).suffix()", o)),
+                        "stem" => Ok(format!("({}).stem()", o)),
+                        "parent" => Ok(format!("({}).parent()", o)),
+                        _ => Err(format!("Path has no attribute '{}' in this subset", name)),
+                    },
                     Ty::DateTime => match name.as_str() {
                         "year" | "month" | "day" | "hour" | "minute" | "second" => {
                             Ok(format!("({}).{}()", o, name))
@@ -1976,6 +2213,25 @@ impl Gen {
             ("os.path", "sep") | ("os.path", "pathsep") => {
                 Ok("String::from(std::path::MAIN_SEPARATOR.to_string())".to_string())
             }
+            ("string", "ascii_letters") => Ok(
+                "String::from(\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\")".to_string(),
+            ),
+            ("string", "ascii_lowercase") => {
+                Ok("String::from(\"abcdefghijklmnopqrstuvwxyz\")".to_string())
+            }
+            ("string", "ascii_uppercase") => {
+                Ok("String::from(\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\")".to_string())
+            }
+            ("string", "digits") => Ok("String::from(\"0123456789\")".to_string()),
+            ("string", "punctuation") => Ok(
+                "String::from(\"!\\\"#$%&'()*+,-./:;<=>?@[\\\\]^_`{|}~\")".to_string(),
+            ),
+            ("string", "whitespace") => {
+                Ok("String::from(\" \\t\\n\\r\\x0b\\x0c\")".to_string())
+            }
+            ("string", "hexdigits") => {
+                Ok("String::from(\"0123456789abcdefABCDEF\")".to_string())
+            }
             _ => Err(format!(
                 "unsupported attribute '{}' on module '{}'",
                 symbol, module
@@ -1989,6 +2245,15 @@ impl Gen {
         args: &[Expr],
         kwargs: &[(String, Expr)],
     ) -> Result<String, String> {
+        if let Some(pd) = self.partials.get(name).cloned() {
+            if name != "len" || !args.is_empty() {
+                let rest = pd.params[pd.bound.len()..].to_vec();
+                let parts = self.gen_args_typed(args, &rest)?;
+                let mut all = pd.bound.clone();
+                all.extend(parts);
+                return Ok(format!("{}({})", pd.fname, all.join(", ")));
+            }
+        }
         if let Some((module, symbol)) = self.modules.symbols.get(name).cloned() {
             return self.module_call_code(&module, &symbol, args, kwargs);
         }
@@ -2037,6 +2302,10 @@ impl Gen {
             }
             "str" => {
                 let t = self.expr_ty(&args[0])?;
+                if let Ty::Class(cname) = &t {
+                    let cname = cname.clone();
+                    return self.class_str_expr(&args[0], &cname);
+                }
                 let a = self.gen_expr(&args[0])?;
                 match t {
                     Ty::Str => Ok(format!("({}).clone()", a)),
@@ -2044,6 +2313,7 @@ impl Gen {
                     Ty::Float => Ok(format!("__qf({})", a)),
                     Ty::Int => Ok(format!("format!(\"{{}}\", {})", a)),
                     Ty::Json => Ok(format!("__qjson_py(&({}))", a)),
+                    Ty::Path => Ok(format!("({}).__str()", a)),
                     _ => Ok(format!("__qrepr(&({}))", a)),
                 }
             }
@@ -2345,6 +2615,44 @@ impl Gen {
                 return self.module_call_code(&module, &symbol, args, kwargs);
             }
         }
+        if let Expr::Name(cn) = obj {
+            if !self.env.contains_key(cn) {
+                if let Some(info) = self.classes.get(cn).cloned() {
+                    if let Some(m) = info.methods.get(name).cloned() {
+                        if !m.is_static {
+                            return Err(format!(
+                                "method '{}.{}' needs an instance; call it on an object",
+                                cn, name
+                            ));
+                        }
+                        if args.len() != m.params.len() {
+                            return Err(format!(
+                                "method '{}.{}' expects {} argument(s), got {}",
+                                cn,
+                                name,
+                                m.params.len(),
+                                args.len()
+                            ));
+                        }
+                        for (i, a) in args.iter().enumerate() {
+                            let at = self.expr_ty(a)?;
+                            if at != m.params[i] {
+                                return Err(format!(
+                                    "argument {} to '{}.{}' has type {:?}, expected {:?}",
+                                    i + 1,
+                                    cn,
+                                    name,
+                                    at,
+                                    m.params[i]
+                                ));
+                            }
+                        }
+                        let parts = self.gen_args_typed(args, &m.params)?;
+                        return Ok(format!("{}::{}({})", cn, name, parts.join(", ")));
+                    }
+                }
+            }
+        }
         let ot = self.expr_ty(obj)?;
         match ot {
             Ty::Class(cname) => {
@@ -2454,6 +2762,33 @@ impl Gen {
                     "weekday" => Ok(format!("({}).weekday()", o)),
                     "isoformat" => Ok(format!("({}).isoformat()", o)),
                     _ => Err(format!("method '{}' is not supported on date", name)),
+                }
+            }
+            Ty::Path => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "read_text" => Ok(format!("({}).read_text()", o)),
+                    "write_text" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("({}).write_text(&({}))", o, a))
+                    }
+                    "exists" => Ok(format!("({}).exists()", o)),
+                    "is_file" => Ok(format!("({}).is_file()", o)),
+                    "is_dir" => Ok(format!("({}).is_dir()", o)),
+                    "mkdir" => Ok(format!("({}).mkdir()", o)),
+                    "unlink" => Ok(format!("({}).unlink()", o)),
+                    "resolve" => Ok(format!("({}).resolve()", o)),
+                    _ => Err(format!("method '{}' is not supported on Path", name)),
+                }
+            }
+            Ty::CsvWriter => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "writerow" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("({}).writerow(&({}))", o, a))
+                    }
+                    _ => Err(format!("method '{}' is not supported on csv writer", name)),
                 }
             }
             other => Err(format!("method '{}' is not supported on {:?}", name, other)),
@@ -3118,7 +3453,252 @@ impl Gen {
                         ea.rust(), va, eb.rust(), vb, ea.rust(), eb.rust()
                     ))
                 }
+                "combinations" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.combinations() needs an iterable".to_string())?;
+                    let r = match &args[1] {
+                        Expr::Int(n) => *n as usize,
+                        _ => {
+                            return Err(
+                                "itertools.combinations() needs a literal int r".to_string()
+                            )
+                        }
+                    };
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    if r == 2 {
+                        Ok(format!(
+                            "{{ let __cv: Vec<{}> = {}; __qcombinations(&__cv, 2).into_iter().map(|__c| (__c[0].clone(), __c[1].clone())).collect::<Vec<({}, {})>>() }}",
+                            ea.rust(), va, ea.rust(), ea.rust()
+                        ))
+                    } else {
+                        Ok(format!(
+                            "{{ let __cv: Vec<{}> = {}; __qcombinations(&__cv, 3).into_iter().map(|__c| (__c[0].clone(), __c[1].clone(), __c[2].clone())).collect::<Vec<({}, {}, {})>>() }}",
+                            ea.rust(), va, ea.rust(), ea.rust(), ea.rust()
+                        ))
+                    }
+                }
+                "accumulate" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.accumulate() needs an iterable".to_string())?;
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    Ok(format!(
+                        "{{ let __av: Vec<{}> = {}; __qaccumulate(&__av) }}",
+                        ea.rust(),
+                        va
+                    ))
+                }
                 _ => Err(format!("itertools.{}() is not supported", symbol)),
+            },
+            "pathlib" => match symbol {
+                "Path" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let c = self.gen_expr(&args[0])?;
+                    if t == Ty::Path {
+                        Ok(format!("({}).clone()", c))
+                    } else {
+                        Ok(format!("QPath::new(&({}))", c))
+                    }
+                }
+                _ => Err(format!("pathlib.{} is not supported", symbol)),
+            },
+            "csv" => match symbol {
+                "reader" => {
+                    let var = match &args[0] {
+                        Expr::Name(n) => n.clone(),
+                        _ => return Err("csv.reader() needs a file variable".to_string()),
+                    };
+                    Ok(format!("__qcsv_read(&mut {})", var))
+                }
+                "writer" => {
+                    let c = self.gen_expr(&args[0])?;
+                    Ok(format!("__qcsv_writer(&({}))", c))
+                }
+                _ => Err(format!("csv.{} is not supported", symbol)),
+            },
+            "functools" => match symbol {
+                "reduce" => {
+                    let it = self.expr_ty(&args[1])?;
+                    let elem = elem_type_of_iter(&it)
+                        .ok_or_else(|| "functools.reduce() needs an iterable".to_string())?;
+                    let vec_code = self.to_vec_expr(&args[1], &it)?;
+                    let acc = self.fresh("__acc");
+                    let xv = self.fresh("__x");
+                    let vv = self.fresh("__v");
+                    let step = match &args[0] {
+                        Expr::Lambda { params, body } => {
+                            let p0 = params[0].clone();
+                            let p1 = params[1].clone();
+                            let old0 = self.env.get(&p0).cloned();
+                            let old1 = self.env.get(&p1).cloned();
+                            self.env.insert(p0.clone(), elem.clone());
+                            self.env.insert(p1.clone(), elem.clone());
+                            let bcode = self.gen_expr(body)?;
+                            match old0 {
+                                Some(t) => {
+                                    self.env.insert(p0.clone(), t);
+                                }
+                                None => {
+                                    self.env.remove(&p0);
+                                }
+                            }
+                            match old1 {
+                                Some(t) => {
+                                    self.env.insert(p1.clone(), t);
+                                }
+                                None => {
+                                    self.env.remove(&p1);
+                                }
+                            }
+                            format!(
+                                "{{ let {} = {}.clone(); let {} = {}.clone(); {} }}",
+                                p0, acc, p1, xv, bcode
+                            )
+                        }
+                        Expr::Name(fname) => {
+                            let sig = self
+                                .funcs
+                                .get(fname)
+                                .cloned()
+                                .ok_or_else(|| format!("unknown function '{}'", fname))?;
+                            if sig.params.len() != 2 {
+                                return Err(format!(
+                                    "reduce() needs a two-argument function, '{}' takes {}",
+                                    fname,
+                                    sig.params.len()
+                                ));
+                            }
+                            format!("{}({}.clone(), {}.clone())", fname, acc, xv)
+                        }
+                        _ => {
+                            return Err(
+                                "reduce() needs a lambda or a top-level function".to_string()
+                            )
+                        }
+                    };
+                    if args.len() == 3 {
+                        let init = self.gen_expr(&args[2])?;
+                        let init = self.copy_val(&elem, init);
+                        Ok(format!(
+                            "{{ let {}: Vec<{}> = {}; let mut {}: {} = {}; for {} in {}.iter().cloned() {{ {} = {}; }} {} }}",
+                            vv,
+                            elem.rust(),
+                            vec_code,
+                            acc,
+                            elem.rust(),
+                            init,
+                            xv,
+                            vv,
+                            acc,
+                            step,
+                            acc
+                        ))
+                    } else {
+                        Ok(format!(
+                            "{{ let {}: Vec<{}> = {}; if {}.is_empty() {{ __qraise(\"TypeError\", \"reduce() of empty sequence with no initial value\".to_string()); }} let mut {}: {} = {}[0].clone(); for {} in {}.iter().skip(1).cloned() {{ {} = {}; }} {} }}",
+                            vv,
+                            elem.rust(),
+                            vec_code,
+                            vv,
+                            acc,
+                            elem.rust(),
+                            vv,
+                            xv,
+                            vv,
+                            acc,
+                            step,
+                            acc
+                        ))
+                    }
+                }
+                _ => Err(format!("functools.{} is not supported", symbol)),
+            },
+            "time" => match symbol {
+                "sleep" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!(
+                        "std::thread::sleep(std::time::Duration::from_secs_f64(({}) as f64))",
+                        a
+                    ))
+                }
+                "time" | "monotonic" | "perf_counter" => Ok("__qtime_now()".to_string()),
+                _ => Err(format!("time.{} is not supported", symbol)),
+            },
+            "statistics" => {
+                let t = self.expr_ty(&args[0])?;
+                let elem = elem_type_of_iter(&t)
+                    .ok_or_else(|| "statistics needs a list of numbers".to_string())?;
+                let a = self.gen_expr(&args[0])?;
+                let to_f = if elem == Ty::Int {
+                    format!(
+                        "({}).iter().map(|__z| *__z as f64).collect::<Vec<f64>>()",
+                        a
+                    )
+                } else {
+                    format!("({}).iter().cloned().collect::<Vec<f64>>()", a)
+                };
+                match symbol {
+                    "mean" => Ok(format!(
+                        "{{ let __sd: Vec<f64> = {}; __qstat_mean(&__sd) }}",
+                        to_f
+                    )),
+                    "median" => Ok(format!(
+                        "{{ let mut __sd: Vec<f64> = {}; __qstat_median(&mut __sd) }}",
+                        to_f
+                    )),
+                    "stdev" => Ok(format!(
+                        "{{ let __sd: Vec<f64> = {}; __qstat_stdev(&__sd) }}",
+                        to_f
+                    )),
+                    _ => Err(format!("statistics.{} is not supported", symbol)),
+                }
+            }
+            "os" => match symbol {
+                "getcwd" => Ok("__qgetcwd()".to_string()),
+                "listdir" => {
+                    let t = if args.is_empty() {
+                        Ty::Str
+                    } else {
+                        self.expr_ty(&args[0])?
+                    };
+                    let c = if args.is_empty() {
+                        "\".\"".to_string()
+                    } else {
+                        let raw = self.gen_expr(&args[0])?;
+                        if t == Ty::Path {
+                            format!("({}).__str()", raw)
+                        } else {
+                            raw
+                        }
+                    };
+                    Ok(format!("__qlistdir(&({}))", c))
+                }
+                "makedirs" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let raw = self.gen_expr(&args[0])?;
+                    let c = if t == Ty::Path {
+                        format!("({}).__str()", raw)
+                    } else {
+                        raw
+                    };
+                    let exist_ok = match kwargs.iter().find(|(k, _)| k == "exist_ok") {
+                        Some((_, v)) => self.gen_expr(v)?,
+                        None => "false".to_string(),
+                    };
+                    Ok(format!("__qmakedirs(&({}), {})", c, exist_ok))
+                }
+                "remove" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let raw = self.gen_expr(&args[0])?;
+                    let c = if t == Ty::Path {
+                        format!("({}).__str()", raw)
+                    } else {
+                        raw
+                    };
+                    Ok(format!("__qremove(&({}))", c))
+                }
+                _ => Err(format!("os.{} is not supported", symbol)),
             },
             _ => Err(format!("unsupported module '{}'", module)),
         }
@@ -3154,9 +3734,28 @@ fn __qf(x: f64) -> String {
 
 fn __qb(b: bool) -> &'static str { if b { "True" } else { "False" } }
 
+#[derive(Clone)]
+struct QError { kind: String, msg: String }
+fn __qraise(kind: &str, msg: String) -> ! {
+    std::panic::panic_any(QError { kind: kind.to_string(), msg })
+}
+fn __qerror_of(p: &Box<dyn std::any::Any + Send>) -> QError {
+    if let Some(e) = p.downcast_ref::<QError>() { return e.clone(); }
+    if let Some(s) = p.downcast_ref::<String>() {
+        return QError { kind: "Exception".to_string(), msg: s.clone() };
+    }
+    if let Some(s) = p.downcast_ref::<&str>() {
+        return QError { kind: "Exception".to_string(), msg: s.to_string() };
+    }
+    QError { kind: "Exception".to_string(), msg: "unknown error".to_string() }
+}
+fn __qmatch(err: &QError, kind: &str) -> bool { kind == "Exception" || err.kind == kind }
+
 fn __qidx(len: usize, i: i64) -> usize {
     let r = if i < 0 { len as i64 + i } else { i };
-    if r < 0 || r as usize >= len { panic!("index out of range"); }
+    if r < 0 || r as usize >= len {
+        std::panic::panic_any(QError { kind: "IndexError".to_string(), msg: "index out of range".to_string() });
+    }
     r as usize
 }
 
@@ -4251,4 +4850,228 @@ impl QMatch {
 impl QTruth for QMatch { fn qtruthy(&self) -> bool { self.matched } }
 impl QIsNone for QMatch { fn qis_none(&self) -> bool { !self.matched } }
 impl QRepr for QMatch { fn qrepr(&self) -> String { format!("<re.Match {}-{}>", self.start, self.start + self.text.chars().count() as i64) } }
+
+// ---------------- pathlib.Path ----------------
+#[derive(Clone)]
+struct QPath { p: String }
+impl QPath {
+    fn new(s: &str) -> QPath {
+        let mut t = s.trim_end_matches('/').to_string();
+        if t.is_empty() { t = "/".to_string(); }
+        QPath { p: t }
+    }
+    fn __str(&self) -> String { self.p.clone() }
+    fn read_text(&self) -> String {
+        std::fs::read_to_string(&self.p).unwrap_or_else(|e| panic!("cannot read {}: {}", self.p, e))
+    }
+    fn write_text(&self, s: &str) -> i64 {
+        std::fs::write(&self.p, s).unwrap_or_else(|e| panic!("cannot write {}: {}", self.p, e));
+        s.chars().count() as i64
+    }
+    fn exists(&self) -> bool { std::path::Path::new(&self.p).exists() }
+    fn is_file(&self) -> bool { std::path::Path::new(&self.p).is_file() }
+    fn is_dir(&self) -> bool { std::path::Path::new(&self.p).is_dir() }
+    fn mkdir(&self) {
+        std::fs::create_dir_all(&self.p).unwrap_or_else(|e| panic!("cannot make directory {}: {}", self.p, e));
+    }
+    fn unlink(&self) {
+        std::fs::remove_file(&self.p).unwrap_or_else(|e| panic!("cannot remove {}: {}", self.p, e));
+    }
+    fn resolve(&self) -> QPath {
+        match std::fs::canonicalize(&self.p) {
+            Ok(x) => QPath { p: x.to_string_lossy().to_string() },
+            Err(_) => self.clone(),
+        }
+    }
+    fn name(&self) -> String {
+        std::path::Path::new(&self.p).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()
+    }
+    fn suffix(&self) -> String {
+        let n = self.name();
+        match n.rfind('.') {
+            Some(i) if i > 0 => n[i..].to_string(),
+            _ => String::new(),
+        }
+    }
+    fn stem(&self) -> String {
+        let n = self.name();
+        match n.rfind('.') {
+            Some(i) if i > 0 => n[..i].to_string(),
+            _ => n,
+        }
+    }
+    fn parent(&self) -> QPath {
+        match std::path::Path::new(&self.p).parent() {
+            Some(x) => {
+                let xs = x.to_string_lossy().to_string();
+                if xs.is_empty() { QPath::new(".") } else { QPath::new(&xs) }
+            }
+            None => QPath::new("."),
+        }
+    }
+}
+impl QRepr for QPath { fn qrepr(&self) -> String { format!("PosixPath('{}')", self.p) } }
+impl QIsNone for QPath { fn qis_none(&self) -> bool { false } }
+impl QTruth for QPath { fn qtruthy(&self) -> bool { true } }
+fn __qpath_div(p: &QPath, s: &str) -> QPath {
+    if s.starts_with('/') { return QPath::new(s); }
+    QPath::new(&format!("{}/{}", p.p.trim_end_matches('/'), s.trim_start_matches('/')))
+}
+
+// ---------------- csv ----------------
+fn __qcsv_read(f: &mut QFile) -> Vec<Vec<String>> {
+    let content = f.read();
+    let cs: Vec<char> = content.chars().collect();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut any = false;
+    let mut i = 0usize;
+    while i < cs.len() {
+        let c = cs[i];
+        if in_quotes {
+            if c == '"' {
+                if i + 1 < cs.len() && cs[i + 1] == '"' {
+                    field.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+                i += 1;
+                continue;
+            }
+            field.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => { in_quotes = true; any = true; i += 1; }
+            ',' => { row.push(field.clone()); field.clear(); any = true; i += 1; }
+            '\r' => { i += 1; }
+            '\n' => {
+                if any || !field.is_empty() || !row.is_empty() {
+                    row.push(field.clone());
+                    rows.push(row.clone());
+                    row.clear();
+                    field.clear();
+                    any = false;
+                }
+                i += 1;
+            }
+            other => { field.push(other); any = true; i += 1; }
+        }
+    }
+    if any || !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    rows
+}
+fn __qcsv_field(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+struct QCsvWriter { path: String }
+fn __qcsv_writer(f: &QFile) -> QCsvWriter { QCsvWriter { path: f.path.clone() } }
+impl QCsvWriter {
+    fn writerow(&mut self, row: &Vec<String>) {
+        let line: Vec<String> = row.iter().map(|s| __qcsv_field(s)).collect();
+        let mut out = line.join(",");
+        out.push_str("\r\n");
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).unwrap_or_else(|e| panic!("cannot write {}: {}", self.path, e));
+        f.write_all(out.as_bytes()).unwrap();
+    }
+}
+
+// ---------------- time ----------------
+fn __qtime_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+// ---------------- statistics ----------------
+fn __qstat_mean(v: &[f64]) -> f64 {
+    if v.is_empty() { __qraise("StatisticsError", "mean requires at least one data point".to_string()); }
+    v.iter().sum::<f64>() / (v.len() as f64)
+}
+fn __qstat_median(v: &mut Vec<f64>) -> f64 {
+    if v.is_empty() { __qraise("StatisticsError", "median requires at least one data point".to_string()); }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = v.len();
+    if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 }
+}
+fn __qstat_stdev(v: &[f64]) -> f64 {
+    if v.len() < 2 { __qraise("StatisticsError", "variance requires at least two data points".to_string()); }
+    let m = v.iter().sum::<f64>() / (v.len() as f64);
+    let ss: f64 = v.iter().map(|x| (x - m) * (x - m)).sum();
+    (ss / ((v.len() - 1) as f64)).sqrt()
+}
+
+// ---------------- os ----------------
+fn __qgetcwd() -> String {
+    std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| ".".to_string())
+}
+fn __qlistdir(p: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in std::fs::read_dir(p).unwrap_or_else(|e| panic!("cannot list {}: {}", p, e)) {
+        if let Ok(en) = e {
+            out.push(en.file_name().to_string_lossy().to_string());
+        }
+    }
+    out
+}
+fn __qmakedirs(p: &str, exist_ok: bool) {
+    let path = std::path::Path::new(p);
+    if path.exists() {
+        if !exist_ok { __qraise("FileExistsError", format!("[Errno 17] File exists: '{}'", p)); }
+        return;
+    }
+    std::fs::create_dir_all(path).unwrap_or_else(|e| panic!("cannot create {}: {}", p, e));
+}
+fn __qremove(p: &str) {
+    if let Err(e) = std::fs::remove_file(p) {
+        __qraise("FileNotFoundError", format!("cannot remove {}: {}", p, e));
+    }
+}
+
+// ---------------- itertools helpers ----------------
+fn __qcombinations<T: Clone>(v: &[T], r: usize) -> Vec<Vec<T>> {
+    let mut out: Vec<Vec<T>> = Vec::new();
+    let n = v.len();
+    if r == 0 || r > n { return out; }
+    let mut idx: Vec<usize> = (0..r).collect();
+    loop {
+        out.push(idx.iter().map(|&i| v[i].clone()).collect());
+        let mut i = r;
+        let mut moved = false;
+        while i > 0 {
+            i -= 1;
+            if idx[i] < n - r + i {
+                idx[i] += 1;
+                for j in (i + 1)..r { idx[j] = idx[j - 1] + 1; }
+                moved = true;
+                break;
+            }
+        }
+        if !moved { break; }
+    }
+    out
+}
+fn __qaccumulate<T: Clone + std::ops::Add<Output = T>>(v: &[T]) -> Vec<T> {
+    let mut out: Vec<T> = Vec::new();
+    if v.is_empty() { return out; }
+    let mut acc = v[0].clone();
+    out.push(acc.clone());
+    for x in v.iter().skip(1) {
+        acc = acc + x.clone();
+        out.push(acc.clone());
+    }
+    out
+}
 "##;

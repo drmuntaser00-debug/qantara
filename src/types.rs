@@ -24,6 +24,9 @@ pub enum Ty {
     TimeDelta,
     Match,
     Lambda,
+    Path,
+    CsvWriter,
+    Partial(String, usize),
 }
 
 impl Ty {
@@ -58,6 +61,9 @@ impl Ty {
             Ty::TimeDelta => "QTimeDelta".to_string(),
             Ty::Match => "QMatch".to_string(),
             Ty::Lambda => "()".to_string(),
+            Ty::Path => "QPath".to_string(),
+            Ty::CsvWriter => "QCsvWriter".to_string(),
+            Ty::Partial(_, _) => "()".to_string(),
         }
     }
 
@@ -78,6 +84,7 @@ impl Ty {
                 | Ty::Class(_)
                 | Ty::Json
                 | Ty::Match
+                | Ty::Path
         ) || matches!(self, Ty::Tuple(ts) if ts.iter().any(|t| t.needs_clone()))
     }
 
@@ -94,6 +101,7 @@ impl Ty {
             Ty::Set(_) => Some("BTreeSet::new()".to_string()),
             Ty::Deque(_) => Some("VecDeque::new()".to_string()),
             Ty::Json => Some("QJson::Null".to_string()),
+            Ty::Path => Some("QPath::new(\".\")".to_string()),
             Ty::Tuple(ts) => {
                 let mut parts = Vec::new();
                 for t in ts {
@@ -137,14 +145,22 @@ pub const SUPPORTED_MODULES: &[&str] = &[
     "os.path",
     "os",
     "itertools",
+    "pathlib",
+    "csv",
+    "functools",
+    "time",
+    "statistics",
+    "string",
 ];
+
+pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string";
 
 impl ModuleEnv {
     pub fn add_import(&mut self, module: &str, alias: Option<&str>) -> Result<(), String> {
         if !SUPPORTED_MODULES.contains(&module) {
             return Err(format!(
-                "unsupported import '{}': supported modules are math, random, datetime, collections, json, re, sys, os.path, itertools",
-                module
+                "unsupported import '{}': supported modules are {}",
+                module, SUPPORTED_MODULES_TEXT
             ));
         }
         if module == "os" {
@@ -168,10 +184,10 @@ impl ModuleEnv {
         module: &str,
         names: &[(String, Option<String>)],
     ) -> Result<(), String> {
-        if !SUPPORTED_MODULES.contains(&module) || module == "os" {
+        if !SUPPORTED_MODULES.contains(&module) {
             return Err(format!(
-                "unsupported import '{}': supported modules are math, random, datetime, collections, json, re, sys, os.path, itertools",
-                module
+                "unsupported import '{}': supported modules are {}",
+                module, SUPPORTED_MODULES_TEXT
             ));
         }
         for (n, alias) in names {
@@ -242,6 +258,7 @@ pub struct MethodInfo {
     pub params: Vec<Ty>,
     pub ret: Ty,
     pub mutates: bool,
+    pub is_static: bool,
     pub def: MethodDef,
 }
 
@@ -256,6 +273,7 @@ pub struct ClassInfo {
     pub init_args: Vec<Ty>,
     pub field_inits: Vec<(String, Expr)>,
     pub own_methods: Vec<String>,
+    pub consts: Vec<(String, Ty, Expr)>,
 }
 
 pub struct ProgramInfo {
@@ -396,7 +414,9 @@ pub fn infer_ty(
             let b = infer_ty(r, env, funcs, classes, modules)?;
             match op {
                 BinOp::Div => {
-                    if a.numeric() && b.numeric() {
+                    if a == Ty::Path && (b == Ty::Str || b == Ty::Path) {
+                        Ok(Ty::Path)
+                    } else if a.numeric() && b.numeric() {
                         Ok(Ty::Float)
                     } else {
                         Err("division needs numbers".to_string())
@@ -815,18 +835,43 @@ pub fn infer_ty(
                     return Ok(t);
                 }
             }
+            if let Expr::Name(n) = &**obj {
+                if let Some(info) = classes.get(n) {
+                    if let Some((_, t, _)) = info.consts.iter().find(|(cn, _, _)| cn == name) {
+                        return Ok(t.clone());
+                    }
+                    if info.fields.iter().any(|(f, _)| f == name) {
+                        return Err(format!(
+                            "'{}.{}' is an instance field; access it on an object",
+                            n, name
+                        ));
+                    }
+                    if info.methods.contains_key(name) {
+                        return Err(format!("'{}.{}' is a method; call it with ()", n, name));
+                    }
+                    return Err(format!("class '{}' has no attribute '{}'", n, name));
+                }
+            }
             let t = infer_ty(obj, env, funcs, classes, modules)?;
             match t {
                 Ty::Class(cname) => {
                     let info = classes
                         .get(&cname)
                         .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                    if let Some((_, t, _)) = info.consts.iter().find(|(cn, _, _)| cn == name) {
+                        return Ok(t.clone());
+                    }
                     info.fields
                         .iter()
                         .find(|(n, _)| n == name)
                         .map(|(_, t)| t.clone())
                         .ok_or_else(|| format!("class '{}' has no attribute '{}'", cname, name))
                 }
+                Ty::Path => match name.as_str() {
+                    "name" | "suffix" | "stem" => Ok(Ty::Str),
+                    "parent" => Ok(Ty::Path),
+                    _ => Err(format!("Path has no attribute '{}' in this subset", name)),
+                },
                 Ty::DateTime => match name.as_str() {
                     "year" | "month" | "day" | "hour" | "minute" | "second" => Ok(Ty::Int),
                     _ => Err(format!("datetime has no attribute '{}' in this subset", name)),
@@ -850,6 +895,36 @@ pub fn infer_ty(
                     return module_call_ty(&module, &symbol, args, kwargs, env, funcs, classes, modules);
                 }
             }
+            if let Expr::Name(n) = &**obj {
+                if let Some(info) = classes.get(n) {
+                    if let Some(m) = info.methods.get(name) {
+                        if m.is_static {
+                            no_kwargs(name, kwargs)?;
+                            if args.len() != m.params.len() {
+                                return Err(format!(
+                                    "method '{}.{}' expects {} argument(s), got {}",
+                                    n, name, m.params.len(), args.len()
+                                ));
+                            }
+                            for (i, a) in args.iter().enumerate() {
+                                let at = infer_ty(a, env, funcs, classes, modules)?;
+                                if at != m.params[i] {
+                                    return Err(format!(
+                                        "argument {} to '{}.{}' has type {:?}, expected {:?}",
+                                        i + 1, n, name, at, m.params[i]
+                                    ));
+                                }
+                            }
+                            return Ok(m.ret.clone());
+                        } else {
+                            return Err(format!(
+                                "method '{}.{}' needs an instance; call it on an object",
+                                n, name
+                            ));
+                        }
+                    }
+                }
+            }
             let t = infer_ty(obj, env, funcs, classes, modules)?;
             method_call_ty(&t, name, args, kwargs, env, funcs, classes, modules)
         }
@@ -861,6 +936,13 @@ pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
         ("math", "pi") | ("math", "e") | ("math", "tau") => Ok(Ty::Float),
         ("sys", "argv") => Ok(Ty::List(Box::new(Ty::Str))),
         ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
+        ("string", "ascii_letters")
+        | ("string", "ascii_lowercase")
+        | ("string", "ascii_uppercase")
+        | ("string", "digits")
+        | ("string", "punctuation")
+        | ("string", "whitespace")
+        | ("string", "hexdigits") => Ok(Ty::Str),
         _ => Err(format!(
             "unsupported attribute '{}' on module '{}'",
             symbol, module
@@ -1223,9 +1305,247 @@ pub fn module_call_ty(
                         .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
                     Ok(Ty::List(Box::new(Ty::Tuple(vec![ea, eb]))))
                 }
+                "combinations" => {
+                    need_args("itertools.combinations", args, 2)?;
+                    let it = arg(0)?;
+                    let elem = elem_type_of_iter(&it)
+                        .ok_or_else(|| "itertools.combinations() needs an iterable".to_string())?;
+                    let r = match &args[1] {
+                        Expr::Int(n) => *n,
+                        _ => return Err("itertools.combinations() needs a literal int r".to_string()),
+                    };
+                    if r < 2 || r > 3 {
+                        return Err("itertools.combinations() supports r = 2 or 3 in this subset".to_string());
+                    }
+                    Ok(Ty::List(Box::new(Ty::Tuple(vec![elem; r as usize]))))
+                }
+                "accumulate" => {
+                    need_args("itertools.accumulate", args, 1)?;
+                    let it = arg(0)?;
+                    let elem = elem_type_of_iter(&it)
+                        .ok_or_else(|| "itertools.accumulate() needs an iterable".to_string())?;
+                    if !elem.numeric() {
+                        return Err("itertools.accumulate() supports lists of numbers".to_string());
+                    }
+                    Ok(Ty::List(Box::new(elem)))
+                }
                 _ => Err(format!("itertools.{}() is not supported yet", symbol)),
             }
         }
+        "pathlib" => {
+            no_kwargs("pathlib.Path", kwargs)?;
+            match symbol {
+                "Path" => {
+                    need_args("Path", args, 1)?;
+                    match arg(0)? {
+                        Ty::Str | Ty::Path => Ok(Ty::Path),
+                        _ => Err("Path() needs a string or another Path".to_string()),
+                    }
+                }
+                _ => Err(format!("pathlib.{} is not supported yet", symbol)),
+            }
+        }
+        "csv" => {
+            no_kwargs(&format!("csv.{}", symbol), kwargs)?;
+            match symbol {
+                "reader" => {
+                    need_args("csv.reader", args, 1)?;
+                    if arg(0)? != Ty::File {
+                        return Err("csv.reader() needs a file opened for reading".to_string());
+                    }
+                    Ok(Ty::List(Box::new(Ty::List(Box::new(Ty::Str)))))
+                }
+                "writer" => {
+                    need_args("csv.writer", args, 1)?;
+                    if arg(0)? != Ty::File {
+                        return Err("csv.writer() needs a file opened for writing".to_string());
+                    }
+                    Ok(Ty::CsvWriter)
+                }
+                _ => Err(format!("csv.{} is not supported yet", symbol)),
+            }
+        }
+        "functools" => match symbol {
+            "reduce" => {
+                if !kwargs.is_empty() {
+                    return Err("reduce() does not support keyword arguments".to_string());
+                }
+                if args.len() < 2 || args.len() > 3 {
+                    return Err("functools.reduce() takes 2 or 3 arguments".to_string());
+                }
+                let it = arg(1)?;
+                let elem = elem_type_of_iter(&it)
+                    .ok_or_else(|| "functools.reduce() needs an iterable".to_string())?;
+                match &args[0] {
+                    Expr::Lambda { params, body } => {
+                        if params.len() != 2 {
+                            return Err("reduce() lambda needs two parameters".to_string());
+                        }
+                        let out = infer_lambda_body(
+                            params,
+                            body,
+                            &[elem.clone(), elem.clone()],
+                            env,
+                            funcs,
+                            classes,
+                            modules,
+                        )?;
+                        if out != elem {
+                            return Err(
+                                "reduce() lambda must return the same type as the list items"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Expr::Name(fname) => {
+                        let sig = funcs
+                            .get(fname)
+                            .ok_or_else(|| format!("reduce(): unknown function '{}'", fname))?;
+                        if sig.params.len() != 2
+                            || sig.params[0] != elem
+                            || sig.params[1] != elem
+                            || sig.ret != elem
+                        {
+                            return Err(format!(
+                                "reduce() needs a two-argument function {} ({:?}, {:?}) -> {:?}",
+                                fname, elem, elem, elem
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "reduce() needs a lambda or the name of a top-level function"
+                                .to_string(),
+                        )
+                    }
+                }
+                if args.len() == 3 && arg(2)? != elem {
+                    return Err("reduce() initial value type does not match".to_string());
+                }
+                Ok(elem)
+            }
+            "partial" => {
+                no_kwargs("partial", kwargs)?;
+                need_args("partial", args, 2)?;
+                let fname = match &args[0] {
+                    Expr::Name(n) => n.clone(),
+                    _ => {
+                        return Err(
+                            "functools.partial() needs the name of a top-level function"
+                                .to_string(),
+                        )
+                    }
+                };
+                let sig = funcs
+                    .get(&fname)
+                    .ok_or_else(|| format!("partial(): unknown function '{}'", fname))?;
+                if sig.params.len() != 2 {
+                    return Err(
+                        "functools.partial() supports two-argument functions only".to_string(),
+                    );
+                }
+                let a0 = arg(1)?;
+                if a0 != sig.params[0] {
+                    return Err(format!(
+                        "partial() argument has type {:?}, expected {:?}",
+                        a0, sig.params[0]
+                    ));
+                }
+                Ok(Ty::Partial(fname, 1))
+            }
+            _ => Err(format!("functools.{} is not supported yet", symbol)),
+        },
+        "time" => {
+            no_kwargs(&format!("time.{}", symbol), kwargs)?;
+            match symbol {
+                "sleep" => {
+                    need_args("time.sleep", args, 1)?;
+                    if !arg(0)?.numeric() {
+                        return Err("time.sleep() needs a number of seconds".to_string());
+                    }
+                    Ok(Ty::Unit)
+                }
+                "time" | "monotonic" | "perf_counter" => {
+                    need_args(symbol, args, 0)?;
+                    Ok(Ty::Float)
+                }
+                _ => Err(format!("time.{}() is not supported yet", symbol)),
+            }
+        }
+        "statistics" => {
+            no_kwargs(&format!("statistics.{}", symbol), kwargs)?;
+            match symbol {
+                "mean" | "median" | "stdev" => {
+                    need_args(symbol, args, 1)?;
+                    let t = arg(0)?;
+                    match t {
+                        Ty::List(inner) | Ty::Set(inner) | Ty::Deque(inner) => {
+                            if !inner.numeric() {
+                                return Err(format!(
+                                    "statistics.{}() needs a list of numbers",
+                                    symbol
+                                ));
+                            }
+                            Ok(Ty::Float)
+                        }
+                        _ => Err(format!("statistics.{}() needs a list of numbers", symbol)),
+                    }
+                }
+                _ => Err(format!("statistics.{}() is not supported yet", symbol)),
+            }
+        }
+        "os" => match symbol {
+            "getcwd" => {
+                need_args("os.getcwd", args, 0)?;
+                Ok(Ty::Str)
+            }
+            "listdir" => {
+                if args.len() > 1 {
+                    return Err("os.listdir() takes at most one argument".to_string());
+                }
+                if args.len() == 1 {
+                    let pt = arg(0)?;
+                    if pt != Ty::Str && pt != Ty::Path {
+                        return Err("os.listdir() needs a path string".to_string());
+                    }
+                }
+                Ok(Ty::List(Box::new(Ty::Str)))
+            }
+            "makedirs" => {
+                if args.len() != 1 {
+                    return Err("os.makedirs() takes a path".to_string());
+                }
+                let pt = arg(0)?;
+                if pt != Ty::Str && pt != Ty::Path {
+                    return Err("os.makedirs() needs a path string".to_string());
+                }
+                for (k, v) in kwargs {
+                    match k.as_str() {
+                        "exist_ok" => {
+                            if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool {
+                                return Err("makedirs(exist_ok=...) needs a bool".to_string());
+                            }
+                        }
+                        other => {
+                            return Err(format!(
+                                "os.makedirs() keyword '{}' is not supported",
+                                other
+                            ))
+                        }
+                    }
+                }
+                Ok(Ty::Unit)
+            }
+            "remove" => {
+                need_args("os.remove", args, 1)?;
+                let pt = arg(0)?;
+                if pt != Ty::Str && pt != Ty::Path {
+                    return Err("os.remove() needs a path string".to_string());
+                }
+                Ok(Ty::Unit)
+            }
+            _ => Err(format!("os.{}() is not supported yet", symbol)),
+        },
         _ => Err(format!("unsupported module '{}'", module)),
     }
 }
@@ -1729,6 +2049,48 @@ fn method_call_ty(
             }
             _ => Err(format!("method '{}' is not supported on date", name)),
         },
+        Ty::Path => match name {
+            "read_text" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Str)
+            }
+            "write_text" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err("write_text() needs a string".to_string());
+                }
+                Ok(Ty::Int)
+            }
+            "exists" | "is_file" | "is_dir" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Bool)
+            }
+            "mkdir" | "unlink" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            "resolve" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Path)
+            }
+            _ => Err(format!("method '{}' is not supported on Path", name)),
+        },
+        Ty::CsvWriter => match name {
+            "writerow" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                match arg(0)? {
+                    Ty::List(inner) if *inner == Ty::Str => Ok(Ty::Unit),
+                    _ => Err("writerow() needs a list of strings".to_string()),
+                }
+            }
+            _ => Err(format!("method '{}' is not supported on csv writer", name)),
+        },
         other => Err(format!("method '{}' is not supported on {:?}", name, other)),
     }
 }
@@ -1742,6 +2104,34 @@ fn call_ty(
     classes: &HashMap<String, ClassInfo>,
     modules: &ModuleEnv,
 ) -> Result<Ty, String> {
+    if let Some(Ty::Partial(fname, bound)) = env.get(name) {
+        let fname = fname.clone();
+        let bound = *bound;
+        let sig = funcs
+            .get(&fname)
+            .ok_or_else(|| format!("unknown function '{}'", fname))?;
+        if args.len() + bound != sig.params.len() {
+            return Err(format!(
+                "partial '{}' expects {} argument(s), got {}",
+                name,
+                sig.params.len() - bound,
+                args.len()
+            ));
+        }
+        for (i, a) in args.iter().enumerate() {
+            let t = infer_ty(a, env, funcs, classes, modules)?;
+            if t != sig.params[bound + i] {
+                return Err(format!(
+                    "argument {} to partial '{}' has type {:?}, expected {:?}",
+                    i + 1,
+                    name,
+                    t,
+                    sig.params[bound + i]
+                ));
+            }
+        }
+        return Ok(sig.ret.clone());
+    }
     if let Some((module, symbol)) = modules.symbols.get(name) {
         let (m, s) = (module.clone(), symbol.clone());
         return module_call_ty(&m, &s, args, kwargs, env, funcs, classes, modules);
@@ -2058,6 +2448,8 @@ struct RawClass {
     super_call: Option<Vec<Expr>>,
     init_own: bool,
     methods: Vec<MethodDef>,
+    static_methods: Vec<MethodDef>,
+    consts: Vec<(String, Expr)>,
 }
 
 struct Scan<'a> {
@@ -2096,6 +2488,18 @@ impl<'a> Scan<'a> {
                     if has {
                         let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
                         self.method_calls.insert((cname.clone(), name.clone()), tys);
+                    }
+                } else if let Expr::Name(cn) = &**obj {
+                    if !env.contains_key(cn) {
+                        let is_cls_method = self
+                            .classes
+                            .get(cn)
+                            .map(|info| info.methods.contains_key(name))
+                            .unwrap_or(false);
+                        if is_cls_method {
+                            let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
+                            self.method_calls.insert((cn.clone(), name.clone()), tys);
+                        }
                     }
                 }
                 self.walk_expr(obj, env);
@@ -2255,7 +2659,7 @@ impl<'a> Scan<'a> {
                     }
                     self.walk_stmts(body, &mut e1, class);
                 }
-                Stmt::FuncDef { name, params, body } => {
+                Stmt::FuncDef { name, params, body, .. } => {
                     let mut fenv: HashMap<String, Ty> = HashMap::new();
                     if let Some(sig) = self.funcs.get(name) {
                         for (n, t) in params.iter().zip(sig.params.iter()) {
@@ -2270,14 +2674,15 @@ impl<'a> Scan<'a> {
                     let info_opt = self.classes.get(name).cloned();
                     if let Some(info) = info_opt {
                         for m in body {
-                            if let Stmt::FuncDef { name: mname, params, body: mbody } = m {
+                            if let Stmt::FuncDef { name: mname, params, body: mbody, .. } = m {
                                 let mut menv = cenv.clone();
                                 if mname == "__init__" {
                                     for (n, t) in params.iter().skip(1).zip(info.init_args.iter()) {
                                         menv.insert(n.clone(), t.clone());
                                     }
                                 } else if let Some(mi) = info.methods.get(mname) {
-                                    for (n, t) in params.iter().skip(1).zip(mi.params.iter()) {
+                                    let skip = if mi.is_static { 0 } else { 1 };
+                                    for (n, t) in params.iter().skip(skip).zip(mi.params.iter()) {
                                         menv.insert(n.clone(), t.clone());
                                     }
                                 }
@@ -2290,11 +2695,21 @@ impl<'a> Scan<'a> {
                 Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Pass => {}
                 Stmt::ExprStmt(e) => self.walk_expr(e, env),
                 Stmt::Import { .. } | Stmt::FromImport { .. } => {}
-                Stmt::Try { body, except_body, .. } => {
+                Stmt::Try { body, handlers } => {
                     let mut e1 = env.clone();
                     self.walk_stmts(body, &mut e1, class);
-                    let mut e2 = env.clone();
-                    self.walk_stmts(except_body, &mut e2, class);
+                    for h in handlers {
+                        let mut e2 = env.clone();
+                        if let Some(n) = &h.name {
+                            e2.insert(n.clone(), Ty::Str);
+                        }
+                        self.walk_stmts(&h.body, &mut e2, class);
+                    }
+                }
+                Stmt::Raise { msg, .. } => {
+                    if let Some(m) = msg {
+                        self.walk_expr(m, env);
+                    }
                 }
                 Stmt::With { path, mode, as_name, body } => {
                     self.walk_expr(path, env);
@@ -2387,11 +2802,16 @@ fn scan_return_stmts(
                     }
                 }
             }
-            Stmt::Try { body, except_body, .. } => {
+            Stmt::Try { body, handlers } => {
                 let mut e1 = env.clone();
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
-                let mut e2 = env.clone();
-                scan_return_stmts(except_body, &mut e2, funcs, classes, modules, found);
+                for h in handlers {
+                    let mut e2 = env.clone();
+                    if let Some(n) = &h.name {
+                        e2.insert(n.clone(), Ty::Str);
+                    }
+                    scan_return_stmts(&h.body, &mut e2, funcs, classes, modules, found);
+                }
             }
             Stmt::With { as_name, body, .. } => {
                 let mut e1 = env.clone();
@@ -2506,9 +2926,11 @@ fn method_mutates(
             }
             Stmt::Return(Some(e)) => expr_mutates(e, self_class, known),
             Stmt::ExprStmt(e) => expr_mutates(e, self_class, known),
-            Stmt::Try { body, except_body, .. } => {
+            Stmt::Try { body, handlers } => {
                 body.iter().any(|x| stmt_mutates(x, self_class, known))
-                    || except_body.iter().any(|x| stmt_mutates(x, self_class, known))
+                    || handlers.iter().any(|h| {
+                        h.body.iter().any(|x| stmt_mutates(x, self_class, known))
+                    })
             }
             Stmt::With { body, .. } => body.iter().any(|x| stmt_mutates(x, self_class, known)),
             Stmt::Assert(e) => expr_mutates(e, self_class, known),
@@ -2604,7 +3026,13 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
     let mut raw_classes: Vec<(String, Option<String>, Vec<Stmt>)> = Vec::new();
     for s in stmts {
         match s {
-            Stmt::FuncDef { name, params, body } => {
+            Stmt::FuncDef { name, params, body, is_static } => {
+                if *is_static {
+                    return Err(format!(
+                        "@staticmethod is only supported inside a class (found on '{}')",
+                        name
+                    ));
+                }
                 raw_funcs.push((name.clone(), params.clone(), body.clone()));
             }
             Stmt::ClassDef { name, base, body } => {
@@ -2626,10 +3054,20 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             super_call: None,
             init_own: false,
             methods: Vec::new(),
+            static_methods: Vec::new(),
+            consts: Vec::new(),
         };
         for st in body {
             match st {
-                Stmt::FuncDef { name, params, body } => {
+                Stmt::FuncDef { name, params, body, is_static } => {
+                    if *is_static {
+                        rc.static_methods.push(MethodDef {
+                            name: name.clone(),
+                            params: params.clone(),
+                            body: body.clone(),
+                        });
+                        continue;
+                    }
                     if name == "__init__" {
                         if params.is_empty() || params[0] != "self" {
                             return Err(format!(
@@ -2688,9 +3126,12 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     }
                 }
                 Stmt::Pass => {}
+                Stmt::Assign { name: kname, value } => {
+                    rc.consts.push((kname.clone(), value.clone()));
+                }
                 _ => {
                     return Err(format!(
-                        "class '{}' body only supports methods and pass",
+                        "class '{}' body only supports methods, class constants (NAME = value) and pass",
                         cname
                     ))
                 }
@@ -2793,6 +3234,32 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 }
             }
         }
+        let mut consts: Vec<(String, Ty, Expr)> = base_info
+            .as_ref()
+            .map(|bi| bi.consts.clone())
+            .unwrap_or_default();
+        for (kname, kexpr) in &raw.consts {
+            let empty_funcs: HashMap<String, FuncSig> = HashMap::new();
+            let empty_mods = ModuleEnv::default();
+            let kty = infer_ty(kexpr, &HashMap::new(), &empty_funcs, classes, &empty_mods)
+                .map_err(|e| {
+                    format!(
+                        "class '{}': constant '{}' must be a literal or simple constant expression ({})",
+                        name, kname, e
+                    )
+                })?;
+            if kty == Ty::Unit {
+                return Err(format!(
+                    "class '{}': constant '{}' has no value",
+                    name, kname
+                ));
+            }
+            if let Some(pos) = consts.iter().position(|(cn, _, _)| cn == kname) {
+                consts[pos] = (kname.clone(), kty, kexpr.clone());
+            } else {
+                consts.push((kname.clone(), kty, kexpr.clone()));
+            }
+        }
         let init_params = if raw.init_own {
             raw.init_params.clone()
         } else if let Some(bi) = &base_info {
@@ -2815,6 +3282,20 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     params: vec![Ty::Int; m.params.len()],
                     ret: Ty::Unit,
                     mutates: false,
+                    is_static: false,
+                    def: m.clone(),
+                },
+            );
+            own_methods.push(m.name.clone());
+        }
+        for m in &raw.static_methods {
+            methods.insert(
+                m.name.clone(),
+                MethodInfo {
+                    params: vec![Ty::Int; m.params.len()],
+                    ret: Ty::Unit,
+                    mutates: false,
+                    is_static: true,
                     def: m.clone(),
                 },
             );
@@ -2835,6 +3316,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             init_args,
             field_inits,
             own_methods,
+            consts,
         };
         classes.insert(name.to_string(), info);
         order.push(name.to_string());
@@ -2969,8 +3451,15 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         }
                     }
                 }
+                let is_static = info
+                    .methods
+                    .get(mname)
+                    .map(|m| m.is_static)
+                    .unwrap_or(false);
                 let mut menv: HashMap<String, Ty> = HashMap::new();
-                menv.insert("self".to_string(), Ty::Class(cname.clone()));
+                if !is_static {
+                    menv.insert("self".to_string(), Ty::Class(cname.clone()));
+                }
                 for (n, t) in def.params.iter().zip(ptypes.iter()) {
                     menv.insert(n.clone(), t.clone());
                 }

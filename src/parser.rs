@@ -3,12 +3,18 @@ use crate::lexer::{self, Token};
 
 pub struct Parser {
     toks: Vec<Token>,
+    lines: Vec<usize>,
     pos: usize,
 }
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
-        Parser { toks, pos: 0 }
+        let n = toks.len();
+        Parser { toks, lines: vec![0; n], pos: 0 }
+    }
+
+    pub fn with_lines(toks: Vec<Token>, lines: Vec<usize>) -> Self {
+        Parser { toks, lines, pos: 0 }
     }
 
     pub fn parse_module(&mut self) -> Result<Vec<Stmt>, String> {
@@ -17,6 +23,28 @@ impl Parser {
             stmts.push(self.parse_stmt()?);
         }
         Ok(stmts)
+    }
+
+    fn line_at(&self, pos: usize) -> usize {
+        self.lines.get(pos).copied().unwrap_or(0)
+    }
+
+    fn cur_line(&self) -> usize {
+        self.line_at(self.pos.min(self.toks.len().saturating_sub(1)))
+    }
+
+    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+        let start_line = self.cur_line();
+        match self.parse_stmt_inner() {
+            Ok(s) => Ok(s),
+            Err(e) => {
+                if start_line > 0 && !e.starts_with("line ") {
+                    Err(format!("line {}: {}", start_line, e))
+                } else {
+                    Err(e)
+                }
+            }
+        }
     }
 
     fn peek(&self) -> &Token {
@@ -126,8 +154,35 @@ impl Parser {
         }
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_stmt_inner(&mut self) -> Result<Stmt, String> {
         match self.peek().clone() {
+            Token::At => {
+                self.next();
+                let dec = self.expect_name()?;
+                if self.at(&Token::LParen) {
+                    return Err(format!(
+                        "decorator @{} with arguments is not supported (only @staticmethod)",
+                        dec
+                    ));
+                }
+                if self.at(&Token::Newline) {
+                    self.next();
+                }
+                let inner = self.parse_stmt_inner()?;
+                match inner {
+                    Stmt::FuncDef { name, params, body, .. } => {
+                        if dec == "staticmethod" {
+                            Ok(Stmt::FuncDef { name, params, body, is_static: true })
+                        } else {
+                            Err(format!(
+                                "decorator @{} is not supported (only @staticmethod)",
+                                dec
+                            ))
+                        }
+                    }
+                    _ => Err(format!("decorator @{} must be followed by a def", dec)),
+                }
+            }
             Token::KwDef => {
                 self.next();
                 let name = self.expect_name()?;
@@ -144,7 +199,7 @@ impl Parser {
                 self.expect(&Token::RParen)?;
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
-                Ok(Stmt::FuncDef { name, params, body })
+                Ok(Stmt::FuncDef { name, params, body, is_static: false })
             }
             Token::KwClass => {
                 self.next();
@@ -285,39 +340,68 @@ impl Parser {
                 self.next();
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
-                if !self.at(&Token::KwExcept) {
-                    return Err("try must be followed by an except clause".to_string());
-                }
-                self.next();
-                let mut except_name = None;
-                if !self.at(&Token::Colon) {
-                    let e = self.parse_expr()?;
-                    match e {
-                        Expr::Name(n) => except_name = Some(n),
-                        _ => {
-                            return Err(
-                                "except clause only supports a single exception type name"
-                                    .to_string(),
-                            )
+                let mut handlers: Vec<ExceptHandler> = Vec::new();
+                while self.at(&Token::KwExcept) {
+                    self.next();
+                    let mut kind = None;
+                    let mut name = None;
+                    if !self.at(&Token::Colon) {
+                        let e = self.parse_expr()?;
+                        match e {
+                            Expr::Name(n) => kind = Some(n),
+                            Expr::Tuple(_) => {
+                                return Err(
+                                    "catching several exception types in one except clause is not supported; use separate except clauses"
+                                        .to_string(),
+                                )
+                            }
+                            _ => {
+                                return Err(
+                                    "except clause only supports a single exception type name"
+                                        .to_string(),
+                                )
+                            }
                         }
+                        if self.at(&Token::KwAs) {
+                            self.next();
+                            name = Some(self.expect_name()?);
+                        }
+                    } else if !handlers.is_empty() {
+                        return Err("a bare except must be the last except clause".to_string());
                     }
-                    if self.at(&Token::KwAs) {
-                        self.next();
-                        let _ = self.expect_name()?;
-                    }
+                    self.expect(&Token::Colon)?;
+                    let hbody = self.parse_block()?;
+                    handlers.push(ExceptHandler { kind, name, body: hbody });
                 }
-                self.expect(&Token::Colon)?;
-                let except_body = self.parse_block()?;
-                if self.at(&Token::KwExcept) || self.at(&Token::KwFinally) {
+                if handlers.is_empty() {
+                    return Err("try must be followed by at least one except clause".to_string());
+                }
+                if self.at(&Token::KwExcept) {
+                    return Err("except outside try is not valid".to_string());
+                }
+                Ok(Stmt::Try { body, handlers })
+            }
+            Token::KwRaise => {
+                self.next();
+                if self.at(&Token::Newline) {
                     return Err(
-                        "multiple except clauses and finally are not supported yet".to_string()
+                        "bare raise is not supported; use raise ValueError(\"...\")".to_string(),
                     );
                 }
-                Ok(Stmt::Try {
-                    body,
-                    except_name,
-                    except_body,
-                })
+                let kind = self.parse_dotted_name()?;
+                let msg = if self.at(&Token::LParen) {
+                    self.next();
+                    let mut m = None;
+                    if !self.at(&Token::RParen) {
+                        m = Some(self.parse_expr()?);
+                    }
+                    self.expect(&Token::RParen)?;
+                    m
+                } else {
+                    None
+                };
+                self.expect(&Token::Newline)?;
+                Ok(Stmt::Raise { kind, msg })
             }
             Token::KwWith => {
                 self.next();
@@ -354,7 +438,6 @@ impl Parser {
                 "nonlocal is not supported: pass values as arguments or return them".to_string(),
             ),
             Token::KwYield => Err("generators (yield) are not supported".to_string()),
-            Token::KwRaise => Err("raise is not supported".to_string()),
             Token::KwFinally => Err("finally is not supported yet".to_string()),
             Token::KwExcept => Err("except outside try is not valid".to_string()),
             Token::Name(_) => {

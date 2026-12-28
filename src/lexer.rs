@@ -65,6 +65,7 @@ pub enum Token {
     Comma,
     Colon,
     Dot,
+    At,
     Newline,
     Indent,
     Dedent,
@@ -73,7 +74,14 @@ pub enum Token {
 
 /// Turn indentation-based source into a flat token stream.
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
+    let (toks, _lines) = tokenize_with_lines(src)?;
+    Ok(toks)
+}
+
+/// Like tokenize, also returning the source line of each token.
+pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String> {
     let mut out: Vec<Token> = Vec::new();
+    let mut out_lines: Vec<usize> = Vec::new();
     let mut indents: Vec<usize> = vec![0];
     for (i, raw) in src.lines().enumerate() {
         let ln = i + 1;
@@ -89,25 +97,34 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
         if indent > *indents.last().unwrap() {
             indents.push(indent);
             out.push(Token::Indent);
+            out_lines.push(ln);
         } else {
             while indent < *indents.last().unwrap() {
                 indents.pop();
                 out.push(Token::Dedent);
+                out_lines.push(ln);
             }
             if indent != *indents.last().unwrap() {
                 return Err(format!("line {}: inconsistent indentation", ln));
             }
         }
         let toks = tokenize_line(trimmed, ln)?;
-        out.extend(toks);
+        for t in toks {
+            out.push(t);
+            out_lines.push(ln);
+        }
         out.push(Token::Newline);
+        out_lines.push(ln);
     }
+    let last_ln = src.lines().count().max(1);
     while indents.len() > 1 {
         indents.pop();
         out.push(Token::Dedent);
+        out_lines.push(last_ln);
     }
     out.push(Token::Eof);
-    Ok(out)
+    out_lines.push(last_ln);
+    Ok((out, out_lines))
 }
 
 /// Tokenize a single expression (used for f-string interpolation parts).
@@ -345,6 +362,7 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
             ',' => Token::Comma,
             ':' => Token::Colon,
             '.' => Token::Dot,
+            '@' => Token::At,
             _ => return Err(format!("line {}: unexpected character '{}'", ln, c)),
         };
         out.push(t);

@@ -42,6 +42,13 @@ pub enum FStrPart {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExceptHandler {
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Stmt {
     Assign {
         name: String,
@@ -91,6 +98,7 @@ pub enum Stmt {
         name: String,
         params: Vec<String>,
         body: Vec<Stmt>,
+        is_static: bool,
     },
     ClassDef {
         name: String,
@@ -112,8 +120,11 @@ pub enum Stmt {
     },
     Try {
         body: Vec<Stmt>,
-        except_name: Option<String>,
-        except_body: Vec<Stmt>,
+        handlers: Vec<ExceptHandler>,
+    },
+    Raise {
+        kind: String,
+        msg: Option<Expr>,
     },
     With {
         path: Expr,
