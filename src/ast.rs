@@ -4,7 +4,15 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    FloorDiv,
     Mod,
+    Pow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BoolOp {
+    And,
+    Or,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,12 +29,19 @@ pub enum CmpOp {
     Le,
     Gt,
     Ge,
+    In,
+    NotIn,
 }
 
 #[derive(Debug, Clone)]
 pub enum Stmt {
     Assign {
         name: String,
+        value: Expr,
+    },
+    IndexAssign {
+        obj: Expr,
+        idx: Expr,
         value: Expr,
     },
     AugAssign {
@@ -47,6 +62,7 @@ pub enum Stmt {
         var: String,
         start: Expr,
         end: Expr,
+        step: Option<Expr>,
         body: Vec<Stmt>,
     },
     ForIn {
@@ -78,6 +94,11 @@ pub enum Expr {
         l: Box<Expr>,
         r: Box<Expr>,
     },
+    BoolOp {
+        op: BoolOp,
+        l: Box<Expr>,
+        r: Box<Expr>,
+    },
     Unary {
         op: UnOp,
         e: Box<Expr>,
@@ -97,6 +118,7 @@ pub enum Expr {
         args: Vec<Expr>,
     },
     List(Vec<Expr>),
+    Dict(Vec<(Expr, Expr)>),
     Index {
         obj: Box<Expr>,
         idx: Box<Expr>,

@@ -23,13 +23,17 @@ pub enum Token {
     Plus,
     Minus,
     Star,
+    Pow,
     Slash,
+    FloorDiv,
     Percent,
     Assign,
     PlusAssign,
     MinusAssign,
     StarAssign,
+    PowAssign,
     SlashAssign,
+    FloorDivAssign,
     Eq,
     Ne,
     Lt,
@@ -40,6 +44,8 @@ pub enum Token {
     RParen,
     LBracket,
     RBracket,
+    LBrace,
+    RBrace,
     Comma,
     Colon,
     Dot,
@@ -228,6 +234,26 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
             out.push(t);
             continue;
         }
+        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            if i + 2 < chars.len() && chars[i + 2] == '=' {
+                out.push(Token::PowAssign);
+                i += 3;
+            } else {
+                out.push(Token::Pow);
+                i += 2;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            if i + 2 < chars.len() && chars[i + 2] == '=' {
+                out.push(Token::FloorDivAssign);
+                i += 3;
+            } else {
+                out.push(Token::FloorDiv);
+                i += 2;
+            }
+            continue;
+        }
         if i + 1 < chars.len() {
             let two = (c, chars[i + 1]);
             let t2 = match two {
@@ -260,6 +286,8 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
             ')' => Token::RParen,
             '[' => Token::LBracket,
             ']' => Token::RBracket,
+            '{' => Token::LBrace,
+            '}' => Token::RBrace,
             ',' => Token::Comma,
             ':' => Token::Colon,
             '.' => Token::Dot,
