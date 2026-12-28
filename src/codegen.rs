@@ -3685,6 +3685,7 @@ fn __qjson_len(v: &QJson) -> i64 {
 }
 
 fn __qjson_eq<T: QToJson>(j: &QJson, v: &T) -> bool { j == &v.qtojson() }
+fn __qjson_py(v: &QJson) -> String { v.__py() }
 
 impl QTruth for QJson { fn qtruthy(&self) -> bool { self.__truthy() } }
 impl QIsNone for QJson { fn qis_none(&self) -> bool { matches!(self, QJson::Null) } }

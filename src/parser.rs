@@ -109,6 +109,23 @@ impl Parser {
         }
     }
 
+    fn parse_assign_rhs(&mut self) -> Result<Expr, String> {
+        let first = self.parse_expr()?;
+        if self.at(&Token::Comma) {
+            let mut items = vec![first];
+            while self.at(&Token::Comma) {
+                self.next();
+                if self.at(&Token::Newline) {
+                    break;
+                }
+                items.push(self.parse_expr()?);
+            }
+            Ok(Expr::Tuple(items))
+        } else {
+            Ok(first)
+        }
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         match self.peek().clone() {
             Token::KwDef => {
@@ -358,14 +375,18 @@ impl Parser {
                         targets.push(self.expect_name()?);
                     }
                     self.expect(&Token::Assign)?;
-                    let value = self.parse_expr()?;
+                    let value = self.parse_assign_rhs()?;
                     self.expect(&Token::Newline)?;
                     return Ok(Stmt::TupleAssign { targets, value });
                 }
                 if is_assign {
                     let name = self.expect_name()?;
                     let op = self.next();
-                    let value = self.parse_expr()?;
+                    let value = if op == Token::Assign {
+                        self.parse_assign_rhs()?
+                    } else {
+                        self.parse_expr()?
+                    };
                     self.expect(&Token::Newline)?;
                     match op {
                         Token::Assign => Ok(Stmt::Assign { name, value }),
@@ -382,7 +403,7 @@ impl Parser {
                     let e = self.parse_expr()?;
                     if self.at(&Token::Assign) {
                         self.next();
-                        let value = self.parse_expr()?;
+                        let value = self.parse_assign_rhs()?;
                         self.expect(&Token::Newline)?;
                         match e {
                             Expr::Index { obj, idx } => Ok(Stmt::IndexAssign {
