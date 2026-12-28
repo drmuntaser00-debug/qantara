@@ -945,16 +945,12 @@ impl Gen {
                     }
                     self.indent += 1;
                     if let Some(nm) = &h.name {
-                        if self.env.get(nm) == Some(&Ty::Str) && self.declared.contains(nm) {
-                            self.line(&format!("{} = {}.msg.clone();", nm, qerr));
-                        } else {
-                            self.env.insert(nm.clone(), Ty::Str);
-                            self.declared.insert(nm.clone());
-                            self.line(&format!(
-                                "let mut {}: String = {}.msg.clone();",
-                                nm, qerr
-                            ));
-                        }
+                        self.env.insert(nm.clone(), Ty::Str);
+                        self.declared.insert(nm.clone());
+                        self.line(&format!(
+                            "let mut {}: String = {}.msg.clone();",
+                            nm, qerr
+                        ));
                     }
                     for st in &h.body {
                         self.gen_stmt(st)?;
@@ -2689,6 +2685,9 @@ impl Gen {
                     }
                 }
                 let parts = self.gen_args_typed(args, &m.params)?;
+                if m.is_static {
+                    return Ok(format!("{}::{}({})", cname, name, parts.join(", ")));
+                }
                 if matches!(obj, Expr::Name(n) if n == "self") {
                     return Ok(format!("self.{}({})", name, parts.join(", ")));
                 }
@@ -2775,7 +2774,13 @@ impl Gen {
                     "exists" => Ok(format!("({}).exists()", o)),
                     "is_file" => Ok(format!("({}).is_file()", o)),
                     "is_dir" => Ok(format!("({}).is_dir()", o)),
-                    "mkdir" => Ok(format!("({}).mkdir()", o)),
+                    "mkdir" => {
+                        let exist_ok = match kwargs.iter().find(|(k, _)| k == "exist_ok") {
+                            Some((_, v)) => self.gen_expr(v)?,
+                            None => "false".to_string(),
+                        };
+                        Ok(format!("({}).mkdir({})", o, exist_ok))
+                    }
                     "unlink" => Ok(format!("({}).unlink()", o)),
                     "resolve" => Ok(format!("({}).resolve()", o)),
                     _ => Err(format!("method '{}' is not supported on Path", name)),

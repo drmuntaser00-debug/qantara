@@ -2068,9 +2068,23 @@ fn method_call_ty(
                 need_args(name, args, 0)?;
                 Ok(Ty::Bool)
             }
-            "mkdir" | "unlink" => {
+            "unlink" => {
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            "mkdir" => {
+                need_args(name, args, 0)?;
+                for (k, v) in kwargs {
+                    match k.as_str() {
+                        "exist_ok" => {
+                            if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool {
+                                return Err("mkdir(exist_ok=...) needs a bool".to_string());
+                            }
+                        }
+                        other => return Err(format!("mkdir() keyword '{}' is not supported", other)),
+                    }
+                }
                 Ok(Ty::Unit)
             }
             "resolve" => {

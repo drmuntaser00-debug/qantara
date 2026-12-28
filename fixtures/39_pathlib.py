@@ -1,0 +1,17 @@
+from pathlib import Path
+p = Path("q_pl_demo.txt")
+p.write_text("hello\nworld\n")
+print(p.exists())
+print(p.name)
+print(p.suffix)
+print(p.read_text().strip())
+d = Path("q_pl_dir")
+d.mkdir(exist_ok=True)
+q = d / "note.md"
+q.write_text("note body")
+print(q.name)
+print(q.suffix)
+print(q.read_text())
+print(q.parent.name)
+q.unlink()
+print(q.exists())

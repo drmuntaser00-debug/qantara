@@ -521,6 +521,15 @@ impl<'a> Loader<'a> {
                 _ => {}
             }
         }
+        if is_main {
+            for s in stmts {
+                if let Stmt::FuncDef { name, .. } = s {
+                    if name == "main" {
+                        names.insert("main".to_string(), "main__py".to_string());
+                    }
+                }
+            }
+        }
         if !is_main {
             for s in stmts {
                 match s {
