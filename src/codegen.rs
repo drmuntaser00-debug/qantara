@@ -1047,7 +1047,7 @@ impl Gen {
                     _ => Err("augmented assignment to this index type is not supported".to_string()),
                 }
             }
-            Expr::Attr { obj, attr } => {
+            Expr::Attr { obj, name: attr } => {
                 if matches!(&**obj, Expr::Name(n) if n == "self") {
                     let cname = self
                         .cur_class
@@ -1314,7 +1314,7 @@ impl Gen {
         if t == Ty::Unit {
             return Err("print() argument has no value".to_string());
         }
-        if t == Ty::Class(_) {
+        if matches!(t, Ty::Class(_)) {
             return Err(
                 "printing a class instance directly is not supported; print its attributes"
                     .to_string(),

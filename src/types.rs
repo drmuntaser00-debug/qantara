@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Stmt, UnOp};
-use crate::ast::BoolOp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ty {
@@ -771,7 +770,7 @@ pub fn infer_ty(
                     Ok(Ty::Str)
                 }
                 Ty::Tuple(ts) => {
-                    if let Expr::Int(n) = idx {
+                    if let Expr::Int(n) = &**idx {
                         let idx2 = if *n < 0 { ts.len() as i64 + *n } else { *n };
                         if idx2 < 0 || idx2 as usize >= ts.len() {
                             return Err("tuple index out of range".to_string());
@@ -1319,11 +1318,11 @@ fn method_call_ty(
                         }
                         "key" => {
                             has_key = true;
-                            match &**v {
+                            match v {
                                 Expr::Lambda { params, body } => {
                                     let kt = infer_lambda_body(
                                         params,
-                                        body,
+                                        &**body,
                                         &[(**inner).clone()],
                                         env,
                                         funcs,
@@ -1596,7 +1595,7 @@ fn method_call_ty(
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 1)?;
                 match arg(0)? {
-                    Ty::List(other) if other == **inner => Ok(Ty::Unit),
+                    Ty::List(other) if other.as_ref() == inner.as_ref() => Ok(Ty::Unit),
                     _ => Err("deque extend() needs a list of the same type".to_string()),
                 }
             }
@@ -1893,11 +1892,11 @@ fn call_ty(
                             return Err("sorted(reverse=...) needs a bool".to_string());
                         }
                     }
-                    "key" => match &**v {
+                    "key" => match v {
                         Expr::Lambda { params, body } => {
                             let kt = infer_lambda_body(
                                 params,
-                                body,
+                                &**body,
                                 &[elem.clone()],
                                 env,
                                 funcs,
