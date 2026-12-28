@@ -4,6 +4,7 @@ pub enum Token {
     Int(i64),
     Float(f64),
     Str(String),
+    FStr(String),
     KwIf,
     KwElif,
     KwElse,
@@ -20,6 +21,21 @@ pub enum Token {
     KwNot,
     KwTrue,
     KwFalse,
+    KwNone,
+    KwClass,
+    KwImport,
+    KwFrom,
+    KwAs,
+    KwTry,
+    KwExcept,
+    KwWith,
+    KwLambda,
+    KwGlobal,
+    KwNonlocal,
+    KwIs,
+    KwYield,
+    KwRaise,
+    KwFinally,
     Plus,
     Minus,
     Star,
@@ -94,6 +110,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
     Ok(out)
 }
 
+/// Tokenize a single expression (used for f-string interpolation parts).
+pub fn tokenize_expr(src: &str) -> Result<Vec<Token>, String> {
+    let mut toks = tokenize_line(src.trim(), 0)?;
+    toks.push(Token::Eof);
+    Ok(toks)
+}
+
 fn strip_comment(line: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut quote: Option<char> = None;
@@ -128,6 +151,45 @@ fn strip_comment(line: &str) -> Result<String, String> {
         return Err("unterminated string".to_string());
     }
     Ok(out)
+}
+
+fn read_string(chars: &[char], start: usize, ln: usize) -> Result<(String, usize), String> {
+    let q = chars[start];
+    let mut i = start + 1;
+    let mut s2 = String::new();
+    loop {
+        if i >= chars.len() {
+            return Err(format!("line {}: unterminated string", ln));
+        }
+        let ch = chars[i];
+        if ch == '\\' {
+            i += 1;
+            if i >= chars.len() {
+                return Err(format!("line {}: unterminated string", ln));
+            }
+            let e = chars[i];
+            match e {
+                'n' => s2.push('\n'),
+                't' => s2.push('\t'),
+                'r' => s2.push('\r'),
+                '\\' => s2.push('\\'),
+                '\'' => s2.push('\''),
+                '"' => s2.push('"'),
+                other => {
+                    s2.push('\\');
+                    s2.push(other);
+                }
+            }
+            i += 1;
+        } else if ch == q {
+            i += 1;
+            break;
+        } else {
+            s2.push(ch);
+            i += 1;
+        }
+    }
+    Ok((s2, i))
 }
 
 fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
@@ -168,42 +230,19 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
             }
             continue;
         }
+        if (c == 'f' || c == 'F')
+            && i + 1 < chars.len()
+            && (chars[i + 1] == '"' || chars[i + 1] == '\'')
+        {
+            let (s2, ni) = read_string(&chars, i + 1, ln)?;
+            out.push(Token::FStr(s2));
+            i = ni;
+            continue;
+        }
         if c == '"' || c == '\'' {
-            let q = c;
-            i += 1;
-            let mut s2 = String::new();
-            loop {
-                if i >= chars.len() {
-                    return Err(format!("line {}: unterminated string", ln));
-                }
-                let ch = chars[i];
-                if ch == '\\' {
-                    i += 1;
-                    if i >= chars.len() {
-                        return Err(format!("line {}: unterminated string", ln));
-                    }
-                    let e = chars[i];
-                    match e {
-                        'n' => s2.push('\n'),
-                        't' => s2.push('\t'),
-                        '\\' => s2.push('\\'),
-                        '\'' => s2.push('\''),
-                        '"' => s2.push('"'),
-                        other => {
-                            s2.push('\\');
-                            s2.push(other);
-                        }
-                    }
-                    i += 1;
-                } else if ch == q {
-                    i += 1;
-                    break;
-                } else {
-                    s2.push(ch);
-                    i += 1;
-                }
-            }
+            let (s2, ni) = read_string(&chars, i, ln)?;
             out.push(Token::Str(s2));
+            i = ni;
             continue;
         }
         if c.is_alphabetic() || c == '_' {
@@ -229,6 +268,21 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
                 "not" => Token::KwNot,
                 "True" => Token::KwTrue,
                 "False" => Token::KwFalse,
+                "None" => Token::KwNone,
+                "class" => Token::KwClass,
+                "import" => Token::KwImport,
+                "from" => Token::KwFrom,
+                "as" => Token::KwAs,
+                "try" => Token::KwTry,
+                "except" => Token::KwExcept,
+                "with" => Token::KwWith,
+                "lambda" => Token::KwLambda,
+                "global" => Token::KwGlobal,
+                "nonlocal" => Token::KwNonlocal,
+                "is" => Token::KwIs,
+                "yield" => Token::KwYield,
+                "raise" => Token::KwRaise,
+                "finally" => Token::KwFinally,
                 _ => Token::Name(word),
             };
             out.push(t);

@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, Expr, Stmt, UnOp};
+use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Stmt, UnOp};
+use crate::ast::BoolOp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ty {
@@ -11,6 +12,19 @@ pub enum Ty {
     Unit,
     List(Box<Ty>),
     Dict(Box<Ty>, Box<Ty>),
+    Set(Box<Ty>),
+    Tuple(Vec<Ty>),
+    Deque(Box<Ty>),
+    DefaultDict(Box<Ty>, Box<Ty>),
+    Counter(Box<Ty>),
+    Class(String),
+    File,
+    Json,
+    Date,
+    DateTime,
+    TimeDelta,
+    Match,
+    Lambda,
 }
 
 impl Ty {
@@ -23,11 +37,79 @@ impl Ty {
             Ty::Unit => "()".to_string(),
             Ty::List(t) => format!("Vec<{}>", t.rust()),
             Ty::Dict(k, v) => format!("HashMap<{}, {}>", k.rust(), v.rust()),
+            Ty::Set(t) => format!("BTreeSet<{}>", t.rust()),
+            Ty::Tuple(ts) => {
+                if ts.is_empty() {
+                    "()".to_string()
+                } else if ts.len() == 1 {
+                    format!("({},)", ts[0].rust())
+                } else {
+                    let inner: Vec<String> = ts.iter().map(|t| t.rust()).collect();
+                    format!("({})", inner.join(", "))
+                }
+            }
+            Ty::Deque(t) => format!("VecDeque<{}>", t.rust()),
+            Ty::DefaultDict(k, v) => format!("HashMap<{}, {}>", k.rust(), v.rust()),
+            Ty::Counter(t) => format!("HashMap<{}, i64>", t.rust()),
+            Ty::Class(name) => format!("Rc<RefCell<{}>>", name),
+            Ty::File => "QFile".to_string(),
+            Ty::Json => "QJson".to_string(),
+            Ty::Date => "QDate".to_string(),
+            Ty::DateTime => "QDateTime".to_string(),
+            Ty::TimeDelta => "QTimeDelta".to_string(),
+            Ty::Match => "QMatch".to_string(),
+            Ty::Lambda => "()".to_string(),
         }
     }
 
     pub fn numeric(&self) -> bool {
         matches!(self, Ty::Int | Ty::Float)
+    }
+
+    pub fn needs_clone(&self) -> bool {
+        matches!(
+            self,
+            Ty::Str
+                | Ty::List(_)
+                | Ty::Dict(_, _)
+                | Ty::Set(_)
+                | Ty::Deque(_)
+                | Ty::DefaultDict(_, _)
+                | Ty::Counter(_)
+                | Ty::Class(_)
+                | Ty::Json
+                | Ty::Match
+        ) || matches!(self, Ty::Tuple(ts) if ts.iter().any(|t| t.needs_clone()))
+    }
+
+    pub fn default_rust(&self) -> Option<String> {
+        match self {
+            Ty::Int => Some("0i64".to_string()),
+            Ty::Float => Some("0.0".to_string()),
+            Ty::Str => Some("String::new()".to_string()),
+            Ty::Bool => Some("false".to_string()),
+            Ty::List(_) => Some("Vec::new()".to_string()),
+            Ty::Dict(_, _) | Ty::DefaultDict(_, _) | Ty::Counter(_) => {
+                Some("HashMap::new()".to_string())
+            }
+            Ty::Set(_) => Some("BTreeSet::new()".to_string()),
+            Ty::Deque(_) => Some("VecDeque::new()".to_string()),
+            Ty::Json => Some("QJson::Null".to_string()),
+            Ty::Tuple(ts) => {
+                let mut parts = Vec::new();
+                for t in ts {
+                    parts.push(t.default_rust()?);
+                }
+                if parts.is_empty() {
+                    Some("()".to_string())
+                } else if parts.len() == 1 {
+                    Some(format!("({},)", parts[0]))
+                } else {
+                    Some(format!("({})", parts.join(", ")))
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -37,322 +119,2866 @@ pub struct FuncSig {
     pub ret: Ty,
 }
 
-pub fn literal_ty(e: &Expr) -> Option<Ty> {
-    known_ty(e, &HashMap::new())
+#[derive(Debug, Clone, Default)]
+pub struct ModuleEnv {
+    /// alias -> canonical module name
+    pub aliases: HashMap<String, String>,
+    /// imported name -> (canonical module, symbol)
+    pub symbols: HashMap<String, (String, String)>,
 }
 
-pub fn known_ty(e: &Expr, env: &HashMap<String, Ty>) -> Option<Ty> {
+pub const SUPPORTED_MODULES: &[&str] = &[
+    "math",
+    "random",
+    "datetime",
+    "collections",
+    "json",
+    "re",
+    "sys",
+    "os.path",
+    "os",
+    "itertools",
+];
+
+impl ModuleEnv {
+    pub fn add_import(&mut self, module: &str, alias: Option<&str>) -> Result<(), String> {
+        if !SUPPORTED_MODULES.contains(&module) {
+            return Err(format!(
+                "unsupported import '{}': supported modules are math, random, datetime, collections, json, re, sys, os.path, itertools",
+                module
+            ));
+        }
+        if module == "os" {
+            let key = match alias {
+                Some(a) => a.to_string(),
+                None => "os".to_string(),
+            };
+            self.aliases.insert(key, "os".to_string());
+            return Ok(());
+        }
+        let key = match alias {
+            Some(a) => a.to_string(),
+            None => module.to_string(),
+        };
+        self.aliases.insert(key, module.to_string());
+        Ok(())
+    }
+
+    pub fn add_from(
+        &mut self,
+        module: &str,
+        names: &[(String, Option<String>)],
+    ) -> Result<(), String> {
+        if !SUPPORTED_MODULES.contains(&module) || module == "os" {
+            return Err(format!(
+                "unsupported import '{}': supported modules are math, random, datetime, collections, json, re, sys, os.path, itertools",
+                module
+            ));
+        }
+        for (n, alias) in names {
+            let local = alias.clone().unwrap_or_else(|| n.clone());
+            self.symbols
+                .insert(local, (module.to_string(), n.clone()));
+        }
+        Ok(())
+    }
+
+    /// Resolve a call path that may start with a from-imported name, e.g. "datetime.datetime.now".
+    pub fn resolve_call(&self, path: &str) -> Option<(String, String)> {
+        if let Some(r) = self.resolve(path) {
+            return Some(r);
+        }
+        let mut parts = path.splitn(2, '.');
+        let root = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("");
+        if let Some((module, symbol)) = self.symbols.get(root) {
+            let full_symbol = if rest.is_empty() {
+                symbol.clone()
+            } else {
+                format!("{}.{}", symbol, rest)
+            };
+            return Some((module.clone(), full_symbol));
+        }
+        None
+    }
+
+    /// Resolve a dotted path like "math.sqrt" or "os.path.join" to (module, symbol).
+    pub fn resolve(&self, path: &str) -> Option<(String, String)> {
+        let mut best: Option<(&str, &str)> = None;
+        for (alias, canonical) in &self.aliases {
+            if path == *alias {
+                let cand = (alias.as_str(), "");
+                if best.map(|(k, _)| k.len() < alias.len()).unwrap_or(true) {
+                    best = Some(cand);
+                }
+            } else if path.starts_with(alias.as_str()) && path[alias.len()..].starts_with('.') {
+                let rest = &path[alias.len() + 1..];
+                if best.map(|(k, _)| k.len() < alias.len()).unwrap_or(true) {
+                    best = Some((alias.as_str(), rest));
+                }
+            }
+            let _ = canonical;
+        }
+        let (alias, rest) = best?;
+        let canonical = self.aliases.get(alias)?.clone();
+        if canonical == "os" && rest.starts_with("path.") {
+            return Some(("os.path".to_string(), rest[5..].to_string()));
+        }
+        if canonical == "os" && rest == "path" {
+            return Some(("os".to_string(), "path".to_string()));
+        }
+        Some((canonical, rest.to_string()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MethodDef {
+    pub name: String,
+    pub params: Vec<String>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MethodInfo {
+    pub params: Vec<Ty>,
+    pub ret: Ty,
+    pub mutates: bool,
+    pub def: MethodDef,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClassInfo {
+    pub name: String,
+    pub base: Option<String>,
+    pub field_order: Vec<String>,
+    pub fields: Vec<(String, Ty)>,
+    pub methods: HashMap<String, MethodInfo>,
+    pub init_params: Vec<String>,
+    pub init_args: Vec<Ty>,
+    pub field_inits: Vec<(String, Expr)>,
+    pub own_methods: Vec<String>,
+}
+
+pub struct ProgramInfo {
+    pub funcs: HashMap<String, FuncSig>,
+    pub classes: HashMap<String, ClassInfo>,
+    pub modules: ModuleEnv,
+    pub class_order: Vec<String>,
+}
+
+pub fn path_name(e: &Expr) -> Option<String> {
     match e {
-        Expr::Int(_) => Some(Ty::Int),
-        Expr::Float(_) => Some(Ty::Float),
-        Expr::Str(_) => Some(Ty::Str),
-        Expr::Bool(_) => Some(Ty::Bool),
-        Expr::Name(n) => env.get(n).cloned(),
+        Expr::Name(n) => Some(n.clone()),
+        Expr::Attr { obj, name } => {
+            let mut p = path_name(obj)?;
+            p.push('.');
+            p.push_str(name);
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
+pub fn elem_type_of_iter(t: &Ty) -> Option<Ty> {
+    match t {
+        Ty::List(inner) => Some((**inner).clone()),
+        Ty::Set(inner) => Some((**inner).clone()),
+        Ty::Deque(inner) => Some((**inner).clone()),
+        Ty::Str => Some(Ty::Str),
+        Ty::Dict(k, _) => Some((**k).clone()),
+        Ty::DefaultDict(k, _) => Some((**k).clone()),
+        Ty::Counter(k) => Some((**k).clone()),
+        Ty::File => Some(Ty::Str),
+        _ => None,
+    }
+}
+
+fn need_args(name: &str, args: &[Expr], n: usize) -> Result<(), String> {
+    if args.len() != n {
+        Err(format!("{}() expects {} argument(s), got {}", name, n, args.len()))
+    } else {
+        Ok(())
+    }
+}
+
+fn no_kwargs(name: &str, kwargs: &[(String, Expr)]) -> Result<(), String> {
+    if !kwargs.is_empty() {
+        Err(format!("{}() does not support keyword arguments here", name))
+    } else {
+        Ok(())
+    }
+}
+
+fn infer_lambda_body(
+    lam_params: &[String],
+    body: &Expr,
+    arg_types: &[Ty],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<Ty, String> {
+    if lam_params.len() != arg_types.len() {
+        return Err(format!(
+            "lambda expects {} argument(s), got {}",
+            lam_params.len(),
+            arg_types.len()
+        ));
+    }
+    let mut lenv = env.clone();
+    for (n, t) in lam_params.iter().zip(arg_types.iter()) {
+        lenv.insert(n.clone(), t.clone());
+    }
+    infer_ty(body, &lenv, funcs, classes, modules)
+}
+
+pub fn infer_ty(
+    e: &Expr,
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<Ty, String> {
+    match e {
+        Expr::Int(_) => Ok(Ty::Int),
+        Expr::Float(_) => Ok(Ty::Float),
+        Expr::Str(_) => Ok(Ty::Str),
+        Expr::Bool(_) => Ok(Ty::Bool),
+        Expr::None => Err("None is only supported in 'is None' / 'is not None' comparisons".to_string()),
+        Expr::Name(n) => {
+            if let Some(t) = env.get(n) {
+                return Ok(t.clone());
+            }
+            if let Some((module, symbol)) = modules.symbols.get(n) {
+                if let Ok(t) = module_attr_ty(module, symbol) {
+                    return Ok(t);
+                }
+            }
+            Err(format!("unknown variable '{}'", n))
+        }
+        Expr::Lambda { .. } => Err(
+            "lambda is only supported directly as key= for sorted() or as an argument to map()/filter()"
+                .to_string(),
+        ),
+        Expr::FStr(parts) => {
+            for p in parts {
+                if let FStrPart::Expr { expr, spec } = p {
+                    let t = infer_ty(expr, env, funcs, classes, modules)?;
+                    if t == Ty::Unit {
+                        return Err("f-string expression has no value".to_string());
+                    }
+                    if let Some(sp) = spec {
+                        let ok = sp.is_empty()
+                            || sp == "d"
+                            || sp == "s"
+                            || (sp.starts_with('.')
+                                && sp.ends_with('f')
+                                && sp[1..sp.len() - 1].chars().all(|c| c.is_ascii_digit())
+                                && sp.len() > 2);
+                        if !ok {
+                            return Err(format!(
+                                "unsupported f-string format spec ':{}' (supported: :.Nf, :d, :s)",
+                                sp
+                            ));
+                        }
+                        if sp.ends_with('f') && !t.numeric() {
+                            return Err("f-string ':f' format needs a number".to_string());
+                        }
+                        if sp == "d" && t != Ty::Int {
+                            return Err("f-string ':d' format needs an int".to_string());
+                        }
+                    }
+                }
+            }
+            Ok(Ty::Str)
+        }
         Expr::Bin { op, l, r } => {
-            let a = known_ty(l, env)?;
-            let b = known_ty(r, env)?;
+            let a = infer_ty(l, env, funcs, classes, modules)?;
+            let b = infer_ty(r, env, funcs, classes, modules)?;
             match op {
                 BinOp::Div => {
                     if a.numeric() && b.numeric() {
-                        Some(Ty::Float)
+                        Ok(Ty::Float)
                     } else {
-                        None
+                        Err("division needs numbers".to_string())
                     }
                 }
                 BinOp::FloorDiv => {
                     if a == Ty::Int && b == Ty::Int {
-                        Some(Ty::Int)
+                        Ok(Ty::Int)
+                    } else if a.numeric() && b.numeric() {
+                        Err("floor division // is only supported for ints".to_string())
                     } else {
-                        None
+                        Err("floor division needs numbers".to_string())
                     }
                 }
                 BinOp::Pow => {
                     if a.numeric() && b.numeric() {
                         if a == Ty::Float || b == Ty::Float {
-                            Some(Ty::Float)
+                            Ok(Ty::Float)
                         } else {
-                            Some(Ty::Int)
+                            Ok(Ty::Int)
                         }
                     } else {
-                        None
+                        Err("power ** needs numbers".to_string())
                     }
                 }
-                BinOp::Add if a == Ty::Str && b == Ty::Str => Some(Ty::Str),
-                _ => {
+                BinOp::Add => {
+                    if a == Ty::Str && b == Ty::Str {
+                        Ok(Ty::Str)
+                    } else if a.numeric() && b.numeric() {
+                        if a == Ty::Float || b == Ty::Float {
+                            Ok(Ty::Float)
+                        } else {
+                            Ok(Ty::Int)
+                        }
+                    } else if let Ty::List(x) = &a {
+                        if let Ty::List(y) = &b {
+                            if x == y {
+                                return Ok(a);
+                            }
+                        }
+                        Err("list concatenation needs two lists of the same element type".to_string())
+                    } else if a == Ty::Date && b == Ty::TimeDelta {
+                        Ok(Ty::Date)
+                    } else if a == Ty::TimeDelta && b == Ty::Date {
+                        Ok(Ty::Date)
+                    } else if a == Ty::DateTime && b == Ty::TimeDelta {
+                        Ok(Ty::DateTime)
+                    } else if a == Ty::TimeDelta && b == Ty::DateTime {
+                        Ok(Ty::DateTime)
+                    } else if a == Ty::TimeDelta && b == Ty::TimeDelta {
+                        Ok(Ty::TimeDelta)
+                    } else {
+                        Err(format!("unsupported operation between {:?} and {:?}", a, b))
+                    }
+                }
+                BinOp::Sub => {
+                    if a == Ty::Date && b == Ty::Date {
+                        Ok(Ty::TimeDelta)
+                    } else if a == Ty::DateTime && b == Ty::DateTime {
+                        Ok(Ty::TimeDelta)
+                    } else if (a == Ty::Date || a == Ty::DateTime) && b == Ty::TimeDelta {
+                        Ok(a)
+                    } else if a == Ty::TimeDelta && b == Ty::TimeDelta {
+                        Ok(Ty::TimeDelta)
+                    } else if a.numeric() && b.numeric() {
+                        if a == Ty::Float || b == Ty::Float {
+                            Ok(Ty::Float)
+                        } else {
+                            Ok(Ty::Int)
+                        }
+                    } else {
+                        Err(format!("unsupported operation between {:?} and {:?}", a, b))
+                    }
+                }
+                BinOp::Mul => {
                     if a.numeric() && b.numeric() {
                         if a == Ty::Float || b == Ty::Float {
-                            Some(Ty::Float)
+                            Ok(Ty::Float)
                         } else {
-                            Some(Ty::Int)
+                            Ok(Ty::Int)
                         }
+                    } else if a == Ty::Str && b == Ty::Int {
+                        Ok(Ty::Str)
+                    } else if a == Ty::Int && b == Ty::Str {
+                        Ok(Ty::Str)
+                    } else if matches!(&a, Ty::List(_)) && b == Ty::Int {
+                        Ok(a)
+                    } else if a == Ty::Int && matches!(&b, Ty::List(_)) {
+                        Ok(b)
+                    } else if a == Ty::TimeDelta && b == Ty::Int {
+                        Ok(Ty::TimeDelta)
                     } else {
-                        None
+                        Err(format!("unsupported operation between {:?} and {:?}", a, b))
+                    }
+                }
+                BinOp::Mod => {
+                    if a == Ty::Int && b == Ty::Int {
+                        Ok(Ty::Int)
+                    } else if a.numeric() && b.numeric() {
+                        Ok(Ty::Float)
+                    } else {
+                        Err("modulo needs numbers".to_string())
                     }
                 }
             }
-        }
-        Expr::Unary { op, e } => match op {
-            UnOp::Not => Some(Ty::Bool),
-            UnOp::Neg => known_ty(e, env),
-        },
-        Expr::Compare { .. } => Some(Ty::Bool),
-        Expr::BoolOp { .. } => Some(Ty::Bool),
-        Expr::List(items) => {
-            let first = known_ty(items.first()?, env)?;
-            for it in &items[1..] {
-                if known_ty(it, env)? != first {
-                    return None;
-                }
-            }
-            Some(Ty::List(Box::new(first)))
-        }
-        Expr::Dict(pairs) => {
-            let (k0, v0) = pairs.first()?;
-            if known_ty(k0, env)? != Ty::Str {
-                return None;
-            }
-            let vt = known_ty(v0, env)?;
-            for (k, v) in &pairs[1..] {
-                if known_ty(k, env)? != Ty::Str || known_ty(v, env)? != vt {
-                    return None;
-                }
-            }
-            Some(Ty::Dict(Box::new(Ty::Str), Box::new(vt)))
-        }
-        Expr::Index { obj, .. } => match known_ty(obj, env)? {
-            Ty::List(t) => Some(*t),
-            Ty::Dict(_, v) => Some(*v),
-            _ => None,
-        },
-        Expr::MethodCall { obj, name, .. } => {
-            let t = known_ty(obj, env)?;
-            match (name.as_str(), &t) {
-                ("append", Ty::List(_))
-                | ("remove", Ty::List(_))
-                | ("extend", Ty::List(_))
-                | ("sort", Ty::List(_)) => Some(Ty::Unit),
-                ("pop", Ty::List(inner)) => Some((**inner).clone()),
-                ("upper", Ty::Str) | ("lower", Ty::Str) | ("replace", Ty::Str) => Some(Ty::Str),
-                ("split", Ty::Str) => Some(Ty::List(Box::new(Ty::Str))),
-                _ => None,
-            }
-        }
-        Expr::Call { name, .. } => match name.as_str() {
-            "len" => Some(Ty::Int),
-            "str" => Some(Ty::Str),
-            "int" => Some(Ty::Int),
-            "float" => Some(Ty::Float),
-            "print" => Some(Ty::Unit),
-            _ => None,
-        },
-    }
-}
-
-pub fn collect_funcs(stmts: &[Stmt]) -> HashMap<String, FuncSig> {
-    let mut defs: Vec<(String, Vec<String>, Vec<Stmt>)> = Vec::new();
-    collect_defs(stmts, &mut defs);
-    let mut env: HashMap<String, Ty> = HashMap::new();
-    let mut calls: Vec<(String, Vec<Option<Ty>>)> = Vec::new();
-    collect_calls_in_stmts(stmts, &mut env, &mut calls);
-    let mut out = HashMap::new();
-    for (name, params, body) in defs {
-        let mut ptypes = vec![Ty::Int; params.len()];
-        let mut seen = vec![false; params.len()];
-        for (cname, args) in &calls {
-            if cname != &name {
-                continue;
-            }
-            for (i, at) in args.iter().enumerate() {
-                if i < params.len() && !seen[i] {
-                    if let Some(t) = at {
-                        ptypes[i] = t.clone();
-                        seen[i] = true;
-                    }
-                }
-            }
-        }
-        let ret = infer_ret(&body, &params, &ptypes);
-        out.insert(name, FuncSig { params: ptypes, ret });
-    }
-    out
-}
-
-fn collect_defs(stmts: &[Stmt], out: &mut Vec<(String, Vec<String>, Vec<Stmt>)>) {
-    for s in stmts {
-        match s {
-            Stmt::FuncDef { name, params, body } => {
-                out.push((name.clone(), params.clone(), body.clone()));
-                collect_defs(body, out);
-            }
-            Stmt::If { body, orelse, .. } => {
-                collect_defs(body, out);
-                collect_defs(orelse, out);
-            }
-            Stmt::While { body, .. } => collect_defs(body, out),
-            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => collect_defs(body, out),
-            _ => {}
-        }
-    }
-}
-
-fn collect_calls_in_stmts(
-    stmts: &[Stmt],
-    env: &mut HashMap<String, Ty>,
-    out: &mut Vec<(String, Vec<Option<Ty>>)>,
-) {
-    for s in stmts {
-        collect_calls_in_stmt(s, env, out);
-    }
-}
-
-fn collect_calls_in_stmt(
-    s: &Stmt,
-    env: &mut HashMap<String, Ty>,
-    out: &mut Vec<(String, Vec<Option<Ty>>)>,
-) {
-    match s {
-        Stmt::Assign { name, value } => {
-            collect_calls_in_expr(value, env, out);
-            if let Some(t) = known_ty(value, env) {
-                env.insert(name.clone(), t);
-            }
-        }
-        Stmt::IndexAssign { obj, idx, value } => {
-            collect_calls_in_expr(obj, env, out);
-            collect_calls_in_expr(idx, env, out);
-            collect_calls_in_expr(value, env, out);
-        }
-        Stmt::AugAssign { value, .. } => collect_calls_in_expr(value, env, out),
-        Stmt::If { cond, body, orelse } => {
-            collect_calls_in_expr(cond, env, out);
-            collect_calls_in_stmts(body, env, out);
-            collect_calls_in_stmts(orelse, env, out);
-        }
-        Stmt::While { cond, body } => {
-            collect_calls_in_expr(cond, env, out);
-            collect_calls_in_stmts(body, env, out);
-        }
-        Stmt::ForRange {
-            var,
-            start,
-            end,
-            step,
-            body,
-        } => {
-            collect_calls_in_expr(start, env, out);
-            collect_calls_in_expr(end, env, out);
-            if let Some(st) = step {
-                collect_calls_in_expr(st, env, out);
-            }
-            env.insert(var.clone(), Ty::Int);
-            collect_calls_in_stmts(body, env, out);
-        }
-        Stmt::ForIn { var, iter, body } => {
-            collect_calls_in_expr(iter, env, out);
-            if let Some(Ty::List(inner)) = known_ty(iter, env) {
-                env.insert(var.clone(), *inner);
-            }
-            collect_calls_in_stmts(body, env, out);
-        }
-        Stmt::FuncDef { body, .. } => collect_calls_in_stmts(body, env, out),
-        Stmt::Return(Some(e)) => collect_calls_in_expr(e, env, out),
-        Stmt::ExprStmt(e) => collect_calls_in_expr(e, env, out),
-        _ => {}
-    }
-}
-
-fn collect_calls_in_expr(
-    e: &Expr,
-    env: &HashMap<String, Ty>,
-    out: &mut Vec<(String, Vec<Option<Ty>>)>,
-) {
-    match e {
-        Expr::Bin { l, r, .. } => {
-            collect_calls_in_expr(l, env, out);
-            collect_calls_in_expr(r, env, out);
         }
         Expr::BoolOp { l, r, .. } => {
-            collect_calls_in_expr(l, env, out);
-            collect_calls_in_expr(r, env, out);
+            let a = infer_ty(l, env, funcs, classes, modules)?;
+            let b = infer_ty(r, env, funcs, classes, modules)?;
+            if a == Ty::Unit || b == Ty::Unit {
+                return Err("'and'/'or' operands have no value".to_string());
+            }
+            Ok(Ty::Bool)
         }
-        Expr::Unary { e, .. } => collect_calls_in_expr(e, env, out),
-        Expr::Compare { l, r, .. } => {
-            collect_calls_in_expr(l, env, out);
-            collect_calls_in_expr(r, env, out);
-        }
-        Expr::Call { name, args } => {
-            let tys: Vec<Option<Ty>> = args.iter().map(|a| known_ty(a, env)).collect();
-            out.push((name.clone(), tys));
-            for a in args {
-                collect_calls_in_expr(a, env, out);
+        Expr::Unary { op, e } => {
+            let t = infer_ty(e, env, funcs, classes, modules)?;
+            match op {
+                UnOp::Not => {
+                    if t == Ty::Unit {
+                        Err("'not' needs a value".to_string())
+                    } else {
+                        Ok(Ty::Bool)
+                    }
+                }
+                UnOp::Neg => {
+                    if t.numeric() {
+                        Ok(t)
+                    } else {
+                        Err("unary minus needs a number".to_string())
+                    }
+                }
             }
         }
-        Expr::MethodCall { obj, args, .. } => {
-            collect_calls_in_expr(obj, env, out);
-            for a in args {
-                collect_calls_in_expr(a, env, out);
+        Expr::Compare { op, l, r } => match op {
+            CmpOp::Is | CmpOp::IsNot => {
+                let other = if matches!(&**r, Expr::None) {
+                    l
+                } else if matches!(&**l, Expr::None) {
+                    r
+                } else {
+                    return Err(
+                        "'is' / 'is not' is only supported against None in this subset".to_string(),
+                    );
+                };
+                let t = infer_ty(other, env, funcs, classes, modules)?;
+                if t == Ty::Unit {
+                    return Err("'is None' needs a value".to_string());
+                }
+                Ok(Ty::Bool)
             }
-        }
+            CmpOp::In | CmpOp::NotIn => {
+                let lt = infer_ty(l, env, funcs, classes, modules)?;
+                let rt = infer_ty(r, env, funcs, classes, modules)?;
+                match &rt {
+                    Ty::List(inner) => {
+                        if lt != **inner {
+                            return Err("'in' list element type mismatch".to_string());
+                        }
+                    }
+                    Ty::Set(inner) => {
+                        if lt != **inner {
+                            return Err("'in' set element type mismatch".to_string());
+                        }
+                    }
+                    Ty::Deque(inner) => {
+                        if lt != **inner {
+                            return Err("'in' deque element type mismatch".to_string());
+                        }
+                    }
+                    Ty::Dict(k, _) | Ty::DefaultDict(k, _) => {
+                        if lt != **k {
+                            return Err("'in' dict key type mismatch".to_string());
+                        }
+                    }
+                    Ty::Counter(k) => {
+                        if lt != **k {
+                            return Err("'in' counter key type mismatch".to_string());
+                        }
+                    }
+                    Ty::Str => {
+                        if lt != Ty::Str {
+                            return Err("'in' string needs a string on the left".to_string());
+                        }
+                    }
+                    Ty::Json => {
+                        if lt != Ty::Str {
+                            return Err("'in' json object needs a string key on the left".to_string());
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "'in' needs a list, set, dict or string on the right".to_string()
+                        )
+                    }
+                }
+                Ok(Ty::Bool)
+            }
+            _ => {
+                let a = infer_ty(l, env, funcs, classes, modules)?;
+                let b = infer_ty(r, env, funcs, classes, modules)?;
+                match op {
+                    CmpOp::Eq | CmpOp::Ne => {
+                        if a == b
+                            || (a.numeric() && b.numeric())
+                            || (a == Ty::Json && matches!(b, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::Json))
+                            || (b == Ty::Json && matches!(a, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::Json))
+                        {
+                            Ok(Ty::Bool)
+                        } else {
+                            Err(format!("cannot compare {:?} and {:?}", a, b))
+                        }
+                    }
+                    _ => {
+                        let ordered = (a.numeric() && b.numeric())
+                            || (a == Ty::Str && b == Ty::Str)
+                            || (a == Ty::Date && b == Ty::Date)
+                            || (a == Ty::DateTime && b == Ty::DateTime)
+                            || (a == Ty::TimeDelta && b == Ty::TimeDelta);
+                        if ordered {
+                            Ok(Ty::Bool)
+                        } else {
+                            Err(format!(
+                                "ordering comparison needs numbers or strings, got {:?} and {:?}",
+                                a, b
+                            ))
+                        }
+                    }
+                }
+            }
+        },
         Expr::List(items) => {
-            for it in items {
-                collect_calls_in_expr(it, env, out);
+            if items.is_empty() {
+                return Err("empty list literal is not supported yet (add at least one item)".to_string());
             }
+            let first = infer_ty(&items[0], env, funcs, classes, modules)?;
+            if first == Ty::Unit {
+                return Err("list items have no value".to_string());
+            }
+            for it in &items[1..] {
+                let t = infer_ty(it, env, funcs, classes, modules)?;
+                if t != first {
+                    return Err("list items have different types".to_string());
+                }
+            }
+            Ok(Ty::List(Box::new(first)))
+        }
+        Expr::Set(items) => {
+            if items.is_empty() {
+                return Err("empty set literal is not supported yet (add at least one item)".to_string());
+            }
+            let first = infer_ty(&items[0], env, funcs, classes, modules)?;
+            if first == Ty::Unit {
+                return Err("set items have no value".to_string());
+            }
+            if !matches!(first, Ty::Int | Ty::Str | Ty::Bool) {
+                return Err("sets only support int, string or bool items".to_string());
+            }
+            for it in &items[1..] {
+                let t = infer_ty(it, env, funcs, classes, modules)?;
+                if t != first {
+                    return Err("set items have different types".to_string());
+                }
+            }
+            Ok(Ty::Set(Box::new(first)))
+        }
+        Expr::Tuple(items) => {
+            let mut ts = Vec::new();
+            for it in items {
+                let t = infer_ty(it, env, funcs, classes, modules)?;
+                if t == Ty::Unit {
+                    return Err("tuple items have no value".to_string());
+                }
+                ts.push(t);
+            }
+            Ok(Ty::Tuple(ts))
         }
         Expr::Dict(pairs) => {
-            for (k, v) in pairs {
-                collect_calls_in_expr(k, env, out);
-                collect_calls_in_expr(v, env, out);
+            if pairs.is_empty() {
+                return Err(
+                    "empty dict literal is not supported yet (add at least one key)".to_string(),
+                );
             }
+            let (k0, v0) = &pairs[0];
+            let kt = infer_ty(k0, env, funcs, classes, modules)?;
+            if kt != Ty::Str && kt != Ty::Int {
+                return Err("dict keys must be strings or ints in this subset".to_string());
+            }
+            let vt = infer_ty(v0, env, funcs, classes, modules)?;
+            if vt == Ty::Unit {
+                return Err("dict value has no value".to_string());
+            }
+            for (k, v) in &pairs[1..] {
+                let k2 = infer_ty(k, env, funcs, classes, modules)?;
+                if k2 != kt {
+                    return Err("dict keys have different types".to_string());
+                }
+                let v2 = infer_ty(v, env, funcs, classes, modules)?;
+                if v2 != vt {
+                    return Err("dict values have different types".to_string());
+                }
+            }
+            Ok(Ty::Dict(Box::new(kt), Box::new(vt)))
+        }
+        Expr::ListComp { elem, var, iter, cond } => {
+            let is_range = matches!(&**iter, Expr::Call { name, args, kwargs } if name == "range" && kwargs.is_empty());
+            let elem_ty = if is_range {
+                if let Expr::Call { args, .. } = &**iter {
+                    if args.is_empty() || args.len() > 3 {
+                        return Err("range() takes 1 to 3 arguments".to_string());
+                    }
+                    for a in args {
+                        if infer_ty(a, env, funcs, classes, modules)? != Ty::Int {
+                            return Err("range() bounds must be integers".to_string());
+                        }
+                    }
+                }
+                Ty::Int
+            } else {
+                let ity = infer_ty(iter, env, funcs, classes, modules)?;
+                elem_type_of_iter(&ity).ok_or_else(|| {
+                    "list comprehension can only iterate over a list, set, string, dict, deque or counter"
+                        .to_string()
+                })?
+            };
+            let mut lenv = env.clone();
+            lenv.insert(var.clone(), elem_ty);
+            if let Some(c) = cond {
+                let ct = infer_ty(c, &lenv, funcs, classes, modules)?;
+                if ct == Ty::Unit {
+                    return Err("list comprehension condition has no value".to_string());
+                }
+            }
+            let out = infer_ty(elem, &lenv, funcs, classes, modules)?;
+            if out == Ty::Unit {
+                return Err("list comprehension element has no value".to_string());
+            }
+            Ok(Ty::List(Box::new(out)))
         }
         Expr::Index { obj, idx } => {
-            collect_calls_in_expr(obj, env, out);
-            collect_calls_in_expr(idx, env, out);
+            let t = infer_ty(obj, env, funcs, classes, modules)?;
+            let i = infer_ty(idx, env, funcs, classes, modules)?;
+            match t {
+                Ty::List(inner) => {
+                    if i != Ty::Int {
+                        return Err("list index must be an integer".to_string());
+                    }
+                    Ok(*inner)
+                }
+                Ty::Dict(k, v) => {
+                    if i != *k {
+                        return Err("dict key type mismatch".to_string());
+                    }
+                    Ok(*v)
+                }
+                Ty::DefaultDict(k, v) => {
+                    if i != *k {
+                        return Err("defaultdict key type mismatch".to_string());
+                    }
+                    Ok(*v)
+                }
+                Ty::Counter(k) => {
+                    if i != *k {
+                        return Err("counter key type mismatch".to_string());
+                    }
+                    Ok(Ty::Int)
+                }
+                Ty::Str => {
+                    if i != Ty::Int {
+                        return Err("string index must be an integer".to_string());
+                    }
+                    Ok(Ty::Str)
+                }
+                Ty::Tuple(ts) => {
+                    if let Expr::Int(n) = idx {
+                        let idx2 = if *n < 0 { ts.len() as i64 + *n } else { *n };
+                        if idx2 < 0 || idx2 as usize >= ts.len() {
+                            return Err("tuple index out of range".to_string());
+                        }
+                        Ok(ts[idx2 as usize].clone())
+                    } else {
+                        Err("tuple index must be an integer literal".to_string())
+                    }
+                }
+                Ty::Json => match i {
+                    Ty::Str | Ty::Int => Ok(Ty::Json),
+                    _ => Err("json index must be a string key or int index".to_string()),
+                },
+                _ => Err("indexing a non-container value".to_string()),
+            }
         }
-        _ => {}
+        Expr::Slice { obj, start, stop, step } => {
+            let t = infer_ty(obj, env, funcs, classes, modules)?;
+            for part in [start, stop, step].iter() {
+                if let Some(p) = part {
+                    let pt = infer_ty(p, env, funcs, classes, modules)?;
+                    if pt != Ty::Int {
+                        return Err("slice bounds must be integers".to_string());
+                    }
+                }
+            }
+            match t {
+                Ty::List(_) | Ty::Str => Ok(t),
+                _ => Err("slicing is supported for lists and strings only".to_string()),
+            }
+        }
+        Expr::Attr { obj, name } => {
+            if let Some(path) = path_name(e) {
+                if let Some((module, symbol)) = modules.resolve(&path) {
+                    let t = module_attr_ty(&module, &symbol)?;
+                    return Ok(t);
+                }
+            }
+            let t = infer_ty(obj, env, funcs, classes, modules)?;
+            match t {
+                Ty::Class(cname) => {
+                    let info = classes
+                        .get(&cname)
+                        .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                    info.fields
+                        .iter()
+                        .find(|(n, _)| n == name)
+                        .map(|(_, t)| t.clone())
+                        .ok_or_else(|| format!("class '{}' has no attribute '{}'", cname, name))
+                }
+                Ty::DateTime => match name.as_str() {
+                    "year" | "month" | "day" | "hour" | "minute" | "second" => Ok(Ty::Int),
+                    _ => Err(format!("datetime has no attribute '{}' in this subset", name)),
+                },
+                Ty::Date => match name.as_str() {
+                    "year" | "month" | "day" => Ok(Ty::Int),
+                    _ => Err(format!("date has no attribute '{}' in this subset", name)),
+                },
+                Ty::TimeDelta => match name.as_str() {
+                    "days" | "seconds" => Ok(Ty::Int),
+                    _ => Err(format!("timedelta has no attribute '{}' in this subset", name)),
+                },
+                _ => Err(format!("attribute '{}' is not supported on {:?}", name, t)),
+            }
+        }
+        Expr::Call { name, args, kwargs } => call_ty(name, args, kwargs, env, funcs, classes, modules),
+        Expr::MethodCall { obj, name, args, kwargs } => {
+            if let Some(path) = path_name(obj) {
+                let full = format!("{}.{}", path, name);
+                if let Some((module, symbol)) = modules.resolve_call(&full) {
+                    return module_call_ty(&module, &symbol, args, kwargs, env, funcs, classes, modules);
+                }
+            }
+            let t = infer_ty(obj, env, funcs, classes, modules)?;
+            method_call_ty(&t, name, args, kwargs, env, funcs, classes, modules)
+        }
     }
 }
 
-fn infer_ret(body: &[Stmt], params: &[String], ptypes: &[Ty]) -> Ty {
-    let mut env: HashMap<String, Ty> = HashMap::new();
-    for (n, t) in params.iter().zip(ptypes.iter()) {
-        env.insert(n.clone(), t.clone());
+pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
+    match (module, symbol) {
+        ("math", "pi") | ("math", "e") | ("math", "tau") => Ok(Ty::Float),
+        ("sys", "argv") => Ok(Ty::List(Box::new(Ty::Str))),
+        ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
+        _ => Err(format!(
+            "unsupported attribute '{}' on module '{}'",
+            symbol, module
+        )),
     }
+}
+
+pub fn module_call_ty(
+    module: &str,
+    symbol: &str,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<Ty, String> {
+    let symbol = if module == "datetime" {
+        symbol.strip_prefix("datetime.").unwrap_or(symbol)
+    } else {
+        symbol
+    };
+    let arg = |i: usize| -> Result<Ty, String> {
+        let a = args
+            .get(i)
+            .ok_or_else(|| format!("{}.{}() is missing argument {}", module, symbol, i + 1))?;
+        infer_ty(a, env, funcs, classes, modules)
+    };
+    match module {
+        "math" => {
+            no_kwargs(&format!("math.{}", symbol), kwargs)?;
+            match symbol {
+                "sqrt" | "sin" | "cos" | "tan" | "exp" | "fabs" => {
+                    need_args(symbol, args, 1)?;
+                    let t = arg(0)?;
+                    if !t.numeric() {
+                        return Err(format!("math.{}() needs a number", symbol));
+                    }
+                    Ok(Ty::Float)
+                }
+                "log" => {
+                    if args.is_empty() || args.len() > 2 {
+                        return Err("math.log() takes 1 or 2 arguments".to_string());
+                    }
+                    let t = arg(0)?;
+                    if !t.numeric() {
+                        return Err("math.log() needs a number".to_string());
+                    }
+                    if args.len() == 2 && !arg(1)?.numeric() {
+                        return Err("math.log() base must be a number".to_string());
+                    }
+                    Ok(Ty::Float)
+                }
+                "pow" => {
+                    need_args(symbol, args, 2)?;
+                    if !arg(0)?.numeric() || !arg(1)?.numeric() {
+                        return Err("math.pow() needs numbers".to_string());
+                    }
+                    Ok(Ty::Float)
+                }
+                "floor" | "ceil" => {
+                    need_args(symbol, args, 1)?;
+                    if !arg(0)?.numeric() {
+                        return Err(format!("math.{}() needs a number", symbol));
+                    }
+                    Ok(Ty::Int)
+                }
+                _ => Err(format!("math.{}() is not supported yet", symbol)),
+            }
+        }
+        "random" => {
+            no_kwargs(&format!("random.{}", symbol), kwargs)?;
+            match symbol {
+                "random" => {
+                    need_args(symbol, args, 0)?;
+                    Ok(Ty::Float)
+                }
+                "randint" => {
+                    need_args(symbol, args, 2)?;
+                    if arg(0)? != Ty::Int || arg(1)? != Ty::Int {
+                        return Err("random.randint() needs integer bounds".to_string());
+                    }
+                    Ok(Ty::Int)
+                }
+                "choice" => {
+                    need_args(symbol, args, 1)?;
+                    let t = arg(0)?;
+                    match t {
+                        Ty::List(inner) | Ty::Deque(inner) => Ok(*inner),
+                        Ty::Tuple(ts) if !ts.is_empty() => {
+                            if ts.iter().all(|x| *x == ts[0]) {
+                                Ok(ts[0].clone())
+                            } else {
+                                Err("random.choice() needs a sequence with one element type".to_string())
+                            }
+                        }
+                        _ => Err("random.choice() needs a list".to_string()),
+                    }
+                }
+                "shuffle" => {
+                    need_args(symbol, args, 1)?;
+                    let t = arg(0)?;
+                    if !matches!(t, Ty::List(_)) {
+                        return Err("random.shuffle() needs a list".to_string());
+                    }
+                    Ok(Ty::Unit)
+                }
+                "seed" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Int {
+                        return Err("random.seed() needs an integer".to_string());
+                    }
+                    Ok(Ty::Unit)
+                }
+                _ => Err(format!("random.{}() is not supported yet", symbol)),
+            }
+        }
+        "datetime" => match symbol {
+            "now" | "utcnow" => {
+                need_args(symbol, args, 0)?;
+                Ok(Ty::DateTime)
+            }
+            "today" => {
+                need_args(symbol, args, 0)?;
+                Ok(Ty::Date)
+            }
+            "date" => {
+                if kwargs.is_empty() && args.len() == 3 {
+                    for i in 0..3 {
+                        if arg(i)? != Ty::Int {
+                            return Err("date() needs integer year, month, day".to_string());
+                        }
+                    }
+                    Ok(Ty::Date)
+                } else {
+                    Err("date() takes exactly 3 integer arguments (year, month, day)".to_string())
+                }
+            }
+            "datetime" => {
+                if !kwargs.is_empty() {
+                    return Err("datetime() does not support keyword arguments here".to_string());
+                }
+                if args.len() < 3 || args.len() > 6 {
+                    return Err("datetime() takes 3 to 6 integer arguments".to_string());
+                }
+                for i in 0..args.len() {
+                    if arg(i)? != Ty::Int {
+                        return Err("datetime() arguments must be integers".to_string());
+                    }
+                }
+                Ok(Ty::DateTime)
+            }
+            "timedelta" => {
+                let mut day_ty: Option<Ty> = None;
+                if kwargs.len() == 1 && args.is_empty() {
+                    if kwargs[0].0 == "days" || kwargs[0].0 == "seconds" {
+                        let t = infer_ty(&kwargs[0].1, env, funcs, classes, modules)?;
+                        if t != Ty::Int {
+                            return Err("timedelta() needs integer values".to_string());
+                        }
+                        day_ty = Some(Ty::Int);
+                    } else {
+                        return Err(format!(
+                            "timedelta keyword '{}' is not supported (use days=)",
+                            kwargs[0].0
+                        ));
+                    }
+                } else if kwargs.is_empty() && args.len() == 1 {
+                    if arg(0)? != Ty::Int {
+                        return Err("timedelta() needs integer days".to_string());
+                    }
+                    day_ty = Some(Ty::Int);
+                } else if kwargs.is_empty() && args.is_empty() {
+                    day_ty = Some(Ty::Int);
+                } else {
+                    return Err("timedelta() supports timedelta(days=N) only".to_string());
+                }
+                if day_ty.is_none() {
+                    return Err("timedelta() supports timedelta(days=N) only".to_string());
+                }
+                Ok(Ty::TimeDelta)
+            }
+            _ => Err(format!("datetime.{}() is not supported yet", symbol)),
+        },
+        "collections" => match symbol {
+            "Counter" => {
+                no_kwargs("Counter", kwargs)?;
+                need_args("Counter", args, 1)?;
+                let t = arg(0)?;
+                match t {
+                    Ty::List(inner) => Ok(Ty::Counter(inner)),
+                    Ty::Str => Ok(Ty::Counter(Box::new(Ty::Str))),
+                    Ty::Set(inner) => Ok(Ty::Counter(inner)),
+                    _ => Err("Counter() needs a list, set or string".to_string()),
+                }
+            }
+            "defaultdict" => {
+                no_kwargs("defaultdict", kwargs)?;
+                need_args("defaultdict", args, 1)?;
+                let factory = match &args[0] {
+                    Expr::Name(n) => n.clone(),
+                    _ => {
+                        return Err(
+                            "defaultdict() needs a simple type like int, str or list".to_string()
+                        )
+                    }
+                };
+                let vty = match factory.as_str() {
+                    "int" => Ty::Int,
+                    "float" => Ty::Float,
+                    "str" => Ty::Str,
+                    "bool" => Ty::Bool,
+                    "list" => Ty::List(Box::new(Ty::Int)),
+                    _ => {
+                        return Err(
+                            "defaultdict() only supports int, float, str, bool or list".to_string()
+                        )
+                    }
+                };
+                Ok(Ty::DefaultDict(Box::new(Ty::Str), Box::new(vty)))
+            }
+            "deque" => {
+                no_kwargs("deque", kwargs)?;
+                if args.is_empty() {
+                    Ok(Ty::Deque(Box::new(Ty::Int)))
+                } else if args.len() == 1 {
+                    let t = arg(0)?;
+                    match t {
+                        Ty::List(inner) => Ok(Ty::Deque(inner)),
+                        _ => Err("deque() needs a list argument".to_string()),
+                    }
+                } else {
+                    Err("deque() takes at most 1 argument".to_string())
+                }
+            }
+            _ => Err(format!("collections.{} is not supported yet", symbol)),
+        },
+        "json" => {
+            no_kwargs(&format!("json.{}", symbol), kwargs)?;
+            match symbol {
+                "dumps" => {
+                    need_args("json.dumps", args, 1)?;
+                    let t = arg(0)?;
+                    match t {
+                        Ty::Int
+                        | Ty::Float
+                        | Ty::Str
+                        | Ty::Bool
+                        | Ty::Json
+                        | Ty::List(_)
+                        | Ty::Dict(_, _)
+                        | Ty::DefaultDict(_, _)
+                        | Ty::Counter(_) => Ok(Ty::Str),
+                        _ => Err("json.dumps() does not support this value type".to_string()),
+                    }
+                }
+                "loads" => {
+                    need_args("json.loads", args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("json.loads() needs a string".to_string());
+                    }
+                    Ok(Ty::Json)
+                }
+                _ => Err(format!("json.{}() is not supported yet", symbol)),
+            }
+        }
+        "re" => {
+            no_kwargs(&format!("re.{}", symbol), kwargs)?;
+            match symbol {
+                "findall" => {
+                    need_args("re.findall", args, 2)?;
+                    if arg(0)? != Ty::Str || arg(1)? != Ty::Str {
+                        return Err("re.findall() needs two strings".to_string());
+                    }
+                    Ok(Ty::List(Box::new(Ty::Str)))
+                }
+                "search" | "match" => {
+                    need_args(symbol, args, 2)?;
+                    if arg(0)? != Ty::Str || arg(1)? != Ty::Str {
+                        return Err(format!("re.{}() needs two strings", symbol));
+                    }
+                    Ok(Ty::Match)
+                }
+                _ => Err(format!("re.{}() is not supported yet", symbol)),
+            }
+        }
+        "sys" => {
+            no_kwargs(&format!("sys.{}", symbol), kwargs)?;
+            match symbol {
+                "exit" => {
+                    if args.len() > 1 {
+                        return Err("sys.exit() takes at most one argument".to_string());
+                    }
+                    if !args.is_empty() && arg(0)? != Ty::Int {
+                        return Err("sys.exit() needs an integer code".to_string());
+                    }
+                    Ok(Ty::Unit)
+                }
+                _ => Err(format!("sys.{}() is not supported", symbol)),
+            }
+        }
+        "os.path" => {
+            no_kwargs(&format!("os.path.{}", symbol), kwargs)?;
+            match symbol {
+                "join" => {
+                    if args.is_empty() {
+                        return Err("os.path.join() needs at least one argument".to_string());
+                    }
+                    for i in 0..args.len() {
+                        if arg(i)? != Ty::Str {
+                            return Err("os.path.join() arguments must be strings".to_string());
+                        }
+                    }
+                    Ok(Ty::Str)
+                }
+                "exists" => {
+                    need_args("os.path.exists", args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("os.path.exists() needs a string path".to_string());
+                    }
+                    Ok(Ty::Bool)
+                }
+                "basename" | "dirname" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err(format!("os.path.{}() needs a string path", symbol));
+                    }
+                    Ok(Ty::Str)
+                }
+                _ => Err(format!("os.path.{}() is not supported yet", symbol)),
+            }
+        }
+        "itertools" => {
+            no_kwargs(&format!("itertools.{}", symbol), kwargs)?;
+            match symbol {
+                "chain" => {
+                    if args.len() < 2 {
+                        return Err("itertools.chain() needs at least two iterables".to_string());
+                    }
+                    let first_iter = arg(0)?;
+                    let elem = elem_type_of_iter(&first_iter)
+                        .ok_or_else(|| "itertools.chain() needs iterables".to_string())?;
+                    for i in 1..args.len() {
+                        let t = arg(i)?;
+                        let e = elem_type_of_iter(&t)
+                            .ok_or_else(|| "itertools.chain() needs iterables".to_string())?;
+                        if e != elem {
+                            return Err("itertools.chain() iterables must share an element type".to_string());
+                        }
+                    }
+                    Ok(Ty::List(Box::new(elem)))
+                }
+                "product" => {
+                    need_args("itertools.product", args, 2)?;
+                    let a = arg(0)?;
+                    let b = arg(1)?;
+                    let ea = elem_type_of_iter(&a)
+                        .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
+                    let eb = elem_type_of_iter(&b)
+                        .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
+                    Ok(Ty::List(Box::new(Ty::Tuple(vec![ea, eb]))))
+                }
+                _ => Err(format!("itertools.{}() is not supported yet", symbol)),
+            }
+        }
+        _ => Err(format!("unsupported module '{}'", module)),
+    }
+}
+
+fn method_call_ty(
+    t: &Ty,
+    name: &str,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<Ty, String> {
+    let arg = |i: usize| -> Result<Ty, String> {
+        let a = args
+            .get(i)
+            .ok_or_else(|| format!("{}() is missing argument {}", name, i + 1))?;
+        infer_ty(a, env, funcs, classes, modules)
+    };
+    match t {
+        Ty::List(inner) => match name {
+            "append" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != **inner {
+                    return Err("append() value type does not match the list".to_string());
+                }
+                Ok(Ty::Unit)
+            }
+            "pop" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() > 1 {
+                    return Err("pop() takes at most one argument".to_string());
+                }
+                if args.len() == 1 && arg(0)? != Ty::Int {
+                    return Err("pop() index must be an integer".to_string());
+                }
+                if args.len() == 1 {
+                    Ok((**inner).clone())
+                } else {
+                    Ok((**inner).clone())
+                }
+            }
+            "remove" | "index" | "count" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != **inner {
+                    return Err(format!("{}() value type does not match the list", name));
+                }
+                if name == "remove" {
+                    Ok(Ty::Unit)
+                } else {
+                    Ok(Ty::Int)
+                }
+            }
+            "extend" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                let a = arg(0)?;
+                match a {
+                    Ty::List(other) => {
+                        if *other != **inner {
+                            return Err("extend() needs a list of the same element type".to_string());
+                        }
+                        Ok(Ty::Unit)
+                    }
+                    Ty::Set(other) => {
+                        if *other != **inner {
+                            return Err("extend() needs a list of the same element type".to_string());
+                        }
+                        Ok(Ty::Unit)
+                    }
+                    _ => Err("extend() needs a list argument".to_string()),
+                }
+            }
+            "insert" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 2)?;
+                if arg(0)? != Ty::Int || arg(1)? != **inner {
+                    return Err("insert() takes (index, value)".to_string());
+                }
+                Ok(Ty::Unit)
+            }
+            "sort" => {
+                if args.len() != 0 {
+                    return Err("sort() takes no positional arguments".to_string());
+                }
+                let mut has_key = false;
+                for (k, v) in kwargs {
+                    match k.as_str() {
+                        "reverse" => {
+                            if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool {
+                                return Err("sort(reverse=...) needs a bool".to_string());
+                            }
+                        }
+                        "key" => {
+                            has_key = true;
+                            match &**v {
+                                Expr::Lambda { params, body } => {
+                                    let kt = infer_lambda_body(
+                                        params,
+                                        body,
+                                        &[(**inner).clone()],
+                                        env,
+                                        funcs,
+                                        classes,
+                                        modules,
+                                    )?;
+                                    if !matches!(kt, Ty::Int | Ty::Float | Ty::Str) {
+                                        return Err("sort key must return int, float or str".to_string());
+                                    }
+                                }
+                                _ => return Err("sort(key=...) only supports a lambda".to_string()),
+                            }
+                        }
+                        other => return Err(format!("sort() keyword '{}' is not supported", other)),
+                    }
+                }
+                let _ = has_key;
+                match &**inner {
+                    Ty::Int | Ty::Float | Ty::Str | Ty::Tuple(_) => Ok(Ty::Unit),
+                    _ => Err("sort() is only supported for lists of numbers, strings or tuples".to_string()),
+                }
+            }
+            "reverse" | "clear" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            "copy" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(t.clone())
+            }
+            _ => Err(format!("method '{}' is not supported on lists", name)),
+        },
+        Ty::Str => match name {
+            "upper" | "lower" | "strip" | "lstrip" | "rstrip" => {
+                no_kwargs(name, kwargs)?;
+                if !args.is_empty() {
+                    if name.ends_with("strip") && args.len() == 1 {
+                        if arg(0)? != Ty::Str {
+                            return Err(format!("{}() argument must be a string", name));
+                        }
+                    } else {
+                        return Err(format!("{}() takes no arguments in this subset", name));
+                    }
+                }
+                Ok(Ty::Str)
+            }
+            "replace" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 2)?;
+                if arg(0)? != Ty::Str || arg(1)? != Ty::Str {
+                    return Err("replace() arguments must be strings".to_string());
+                }
+                Ok(Ty::Str)
+            }
+            "split" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() > 1 {
+                    return Err("split() takes at most one argument".to_string());
+                }
+                if args.len() == 1 && arg(0)? != Ty::Str {
+                    return Err("split() separator must be a string".to_string());
+                }
+                Ok(Ty::List(Box::new(Ty::Str)))
+            }
+            "join" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                let a = arg(0)?;
+                match a {
+                    Ty::List(inner) => {
+                        if *inner != Ty::Str {
+                            return Err("join() needs a list of strings".to_string());
+                        }
+                        Ok(Ty::Str)
+                    }
+                    Ty::Set(inner) => {
+                        if *inner != Ty::Str {
+                            return Err("join() needs a list of strings".to_string());
+                        }
+                        Ok(Ty::Str)
+                    }
+                    _ => Err("join() needs a list of strings".to_string()),
+                }
+            }
+            "startswith" | "endswith" | "count" | "find" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err(format!("{}() argument must be a string", name));
+                }
+                if name == "startswith" || name == "endswith" {
+                    Ok(Ty::Bool)
+                } else {
+                    Ok(Ty::Int)
+                }
+            }
+            "isdigit" | "isalpha" | "isalnum" | "isspace" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Bool)
+            }
+            "title" | "capitalize" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Str)
+            }
+            _ => Err(format!("method '{}' is not supported on strings", name)),
+        },
+        Ty::Dict(k, v) => match name {
+            "keys" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(k.clone()))
+            }
+            "values" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(v.clone()))
+            }
+            "items" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(Box::new(Ty::Tuple(vec![(**k).clone(), (**v).clone()]))))
+            }
+            "get" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() != 2 {
+                    return Err("get() needs a key and a default value in this subset".to_string());
+                }
+                if arg(0)? != **k {
+                    return Err("get() key type mismatch".to_string());
+                }
+                if arg(1)? != **v {
+                    return Err("get() default value type mismatch".to_string());
+                }
+                Ok((**v).clone())
+            }
+            "update" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != *t {
+                    return Err("update() needs a dict of the same type".to_string());
+                }
+                Ok(Ty::Unit)
+            }
+            "pop" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != **k {
+                    return Err("pop() key type mismatch".to_string());
+                }
+                Ok((**v).clone())
+            }
+            "clear" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            "copy" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(t.clone())
+            }
+            _ => Err(format!("method '{}' is not supported on dicts", name)),
+        },
+        Ty::DefaultDict(k, v) => match name {
+            "keys" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(k.clone()))
+            }
+            "values" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(v.clone()))
+            }
+            "items" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(Box::new(Ty::Tuple(vec![(**k).clone(), (**v).clone()]))))
+            }
+            "get" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() != 2 {
+                    return Err("get() needs a key and a default value in this subset".to_string());
+                }
+                if arg(0)? != **k || arg(1)? != **v {
+                    return Err("get() type mismatch".to_string());
+                }
+                Ok((**v).clone())
+            }
+            _ => Err(format!("method '{}' is not supported on defaultdict", name)),
+        },
+        Ty::Counter(k) => match name {
+            "keys" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(k.clone()))
+            }
+            "values" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(Box::new(Ty::Int)))
+            }
+            "items" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(Box::new(Ty::Tuple(vec![(**k).clone(), Ty::Int]))))
+            }
+            "most_common" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() > 1 {
+                    return Err("most_common() takes at most one argument".to_string());
+                }
+                if args.len() == 1 && arg(0)? != Ty::Int {
+                    return Err("most_common() argument must be an int".to_string());
+                }
+                Ok(Ty::List(Box::new(Ty::Tuple(vec![(**k).clone(), Ty::Int]))))
+            }
+            "get" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() != 2 {
+                    return Err("get() needs a key and a default value".to_string());
+                }
+                if arg(0)? != **k || arg(1)? != Ty::Int {
+                    return Err("get() type mismatch".to_string());
+                }
+                Ok(Ty::Int)
+            }
+            _ => Err(format!("method '{}' is not supported on Counter", name)),
+        },
+        Ty::Set(inner) => match name {
+            "add" | "remove" | "discard" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != **inner {
+                    return Err(format!("{}() value type does not match the set", name));
+                }
+                Ok(Ty::Unit)
+            }
+            "clear" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            "copy" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(t.clone())
+            }
+            _ => Err(format!("method '{}' is not supported on sets", name)),
+        },
+        Ty::Deque(inner) => match name {
+            "append" | "appendleft" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != **inner {
+                    return Err("deque append value type mismatch".to_string());
+                }
+                Ok(Ty::Unit)
+            }
+            "pop" | "popleft" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok((**inner).clone())
+            }
+            "extend" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                match arg(0)? {
+                    Ty::List(other) if other == **inner => Ok(Ty::Unit),
+                    _ => Err("deque extend() needs a list of the same type".to_string()),
+                }
+            }
+            "clear" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            _ => Err(format!("method '{}' is not supported on deque", name)),
+        },
+        Ty::File => match name {
+            "read" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Str)
+            }
+            "readline" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Str)
+            }
+            "readlines" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(Box::new(Ty::Str)))
+            }
+            "write" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err("write() needs a string".to_string());
+                }
+                Ok(Ty::Unit)
+            }
+            "close" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            _ => Err(format!("method '{}' is not supported on files", name)),
+        },
+        Ty::Class(cname) => {
+            let info = classes
+                .get(cname)
+                .ok_or_else(|| format!("unknown class '{}'", cname))?;
+            let m = info
+                .methods
+                .get(name)
+                .ok_or_else(|| format!("class '{}' has no method '{}'", cname, name))?;
+            no_kwargs(name, kwargs)?;
+            if args.len() != m.params.len() {
+                return Err(format!(
+                    "method '{}' of class '{}' expects {} argument(s), got {}",
+                    name,
+                    cname,
+                    m.params.len(),
+                    args.len()
+                ));
+            }
+            Ok(m.ret.clone())
+        }
+        Ty::Json => match name {
+            "get" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err("json get() needs a string key".to_string());
+                }
+                Ok(Ty::Json)
+            }
+            "keys" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(Box::new(Ty::Str)))
+            }
+            _ => Err(format!("method '{}' is not supported on json values", name)),
+        },
+        Ty::Match => match name {
+            "group" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() > 1 {
+                    return Err("group() takes at most one argument".to_string());
+                }
+                if args.len() == 1 {
+                    match &args[0] {
+                        Expr::Int(0) => {}
+                        _ => return Err("group() only supports group(0) in this subset".to_string()),
+                    }
+                }
+                Ok(Ty::Str)
+            }
+            "start" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Int)
+            }
+            _ => Err(format!("method '{}' is not supported on regex matches", name)),
+        },
+        Ty::DateTime => match name {
+            "strftime" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err("strftime() needs a string".to_string());
+                }
+                Ok(Ty::Str)
+            }
+            "date" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Date)
+            }
+            _ => Err(format!("method '{}' is not supported on datetime", name)),
+        },
+        Ty::Date => match name {
+            "weekday" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Int)
+            }
+            "isoformat" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Str)
+            }
+            _ => Err(format!("method '{}' is not supported on date", name)),
+        },
+        other => Err(format!("method '{}' is not supported on {:?}", name, other)),
+    }
+}
+
+fn call_ty(
+    name: &str,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<Ty, String> {
+    if let Some((module, symbol)) = modules.symbols.get(name) {
+        let (m, s) = (module.clone(), symbol.clone());
+        return module_call_ty(&m, &s, args, kwargs, env, funcs, classes, modules);
+    }
+    if let Some(info) = classes.get(name) {
+        if !kwargs.is_empty() {
+            return Err(format!("class '{}' does not support keyword arguments here", name));
+        }
+        if args.len() != info.init_args.len() {
+            return Err(format!(
+                "class '{}' expects {} constructor argument(s), got {}",
+                name,
+                info.init_args.len(),
+                args.len()
+            ));
+        }
+        return Ok(Ty::Class(name.to_string()));
+    }
+    match name {
+        "print" => {
+            for a in args {
+                let t = infer_ty(a, env, funcs, classes, modules)?;
+                if t == Ty::Unit {
+                    return Err("print() argument has no value".to_string());
+                }
+            }
+            for (k, v) in kwargs {
+                match k.as_str() {
+                    "end" | "sep" => {
+                        if infer_ty(v, env, funcs, classes, modules)? != Ty::Str {
+                            return Err(format!("print({}=...) needs a string", k));
+                        }
+                    }
+                    other => return Err(format!("print() keyword '{}' is not supported", other)),
+                }
+            }
+            Ok(Ty::Unit)
+        }
+        "len" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            match t {
+                Ty::List(_)
+                | Ty::Str
+                | Ty::Dict(_, _)
+                | Ty::DefaultDict(_, _)
+                | Ty::Counter(_)
+                | Ty::Set(_)
+                | Ty::Tuple(_)
+                | Ty::Deque(_)
+                | Ty::Json => Ok(Ty::Int),
+                _ => Err("len() needs a list, string, dict, set, tuple or json value".to_string()),
+            }
+        }
+        "str" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            if t == Ty::Unit {
+                return Err("str() argument has no value".to_string());
+            }
+            if t == Ty::File {
+                return Err("str() is not supported for files".to_string());
+            }
+            Ok(Ty::Str)
+        }
+        "int" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            match t {
+                Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Json => Ok(Ty::Int),
+                _ => Err("int() supports int, float, bool, str or json values".to_string()),
+            }
+        }
+        "float" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            match t {
+                Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Json => Ok(Ty::Float),
+                _ => Err("float() supports int, float, bool, str or json values".to_string()),
+            }
+        }
+        "bool" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            if t == Ty::Unit {
+                return Err("bool() argument has no value".to_string());
+            }
+            Ok(Ty::Bool)
+        }
+        "abs" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            if t.numeric() {
+                Ok(t)
+            } else {
+                Err("abs() needs a number".to_string())
+            }
+        }
+        "sum" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            match t {
+                Ty::List(inner) | Ty::Set(inner) => {
+                    if inner.numeric() {
+                        Ok(*inner)
+                    } else {
+                        Err("sum() needs a list of numbers".to_string())
+                    }
+                }
+                _ => Err("sum() needs a list of numbers".to_string()),
+            }
+        }
+        "min" | "max" => {
+            no_kwargs(name, kwargs)?;
+            if args.is_empty() {
+                return Err(format!("{}() needs at least one argument", name));
+            }
+            if args.len() == 1 {
+                let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+                match t {
+                    Ty::List(inner) | Ty::Set(inner) | Ty::Deque(inner) => Ok(*inner),
+                    Ty::Dict(k, _) | Ty::DefaultDict(k, _) | Ty::Counter(k) => Ok(*k),
+                    _ => Err(format!("{}() needs a non-empty list", name)),
+                }
+            } else {
+                let first = infer_ty(&args[0], env, funcs, classes, modules)?;
+                for a in &args[1..] {
+                    let t = infer_ty(a, env, funcs, classes, modules)?;
+                    if t != first {
+                        return Err(format!("{}() arguments must have the same type", name));
+                    }
+                }
+                Ok(first)
+            }
+        }
+        "sorted" => {
+            if args.len() != 1 {
+                return Err("sorted() takes exactly one positional argument".to_string());
+            }
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            let elem = elem_type_of_iter(&t)
+                .ok_or_else(|| "sorted() needs a list, set, tuple, dict or string".to_string())?;
+            for (k, v) in kwargs {
+                match k.as_str() {
+                    "reverse" => {
+                        if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool {
+                            return Err("sorted(reverse=...) needs a bool".to_string());
+                        }
+                    }
+                    "key" => match &**v {
+                        Expr::Lambda { params, body } => {
+                            let kt = infer_lambda_body(
+                                params,
+                                body,
+                                &[elem.clone()],
+                                env,
+                                funcs,
+                                classes,
+                                modules,
+                            )?;
+                            if !matches!(kt, Ty::Int | Ty::Float | Ty::Str) {
+                                return Err("sorted key must return int, float or str".to_string());
+                            }
+                        }
+                        _ => return Err("sorted(key=...) only supports a lambda".to_string()),
+                    },
+                    other => return Err(format!("sorted() keyword '{}' is not supported", other)),
+                }
+            }
+            if !matches!(elem, Ty::Int | Ty::Float | Ty::Str) {
+                return Err("sorted() is only supported for numbers and strings".to_string());
+            }
+            Ok(Ty::List(Box::new(elem)))
+        }
+        "list" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            match t {
+                Ty::List(_) => Ok(t),
+                Ty::Str => Ok(Ty::List(Box::new(Ty::Str))),
+                Ty::Set(inner) | Ty::Deque(inner) => Ok(Ty::List(inner)),
+                Ty::Tuple(ts) => {
+                    if ts.is_empty() {
+                        Err("list() of an empty tuple has no element type".to_string())
+                    } else if ts.iter().all(|x| *x == ts[0]) {
+                        Ok(Ty::List(Box::new(ts[0].clone())))
+                    } else {
+                        Err("list() of a mixed tuple is not supported".to_string())
+                    }
+                }
+                _ => Err("list() needs a list, set, tuple, deque or string".to_string()),
+            }
+        }
+        "set" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            let elem = elem_type_of_iter(&t)
+                .ok_or_else(|| "set() needs a list, set or string".to_string())?;
+            if !matches!(elem, Ty::Int | Ty::Str | Ty::Bool) {
+                return Err("sets only support int, string or bool items".to_string());
+            }
+            Ok(Ty::Set(Box::new(elem)))
+        }
+        "map" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 2)?;
+            let iter_ty = infer_ty(&args[1], env, funcs, classes, modules)?;
+            let elem = elem_type_of_iter(&iter_ty)
+                .ok_or_else(|| "map() needs an iterable".to_string())?;
+            match &args[0] {
+                Expr::Lambda { params, body } => {
+                    let out = infer_lambda_body(
+                        params,
+                        body,
+                        &[elem],
+                        env,
+                        funcs,
+                        classes,
+                        modules,
+                    )?;
+                    if out == Ty::Unit {
+                        return Err("map() lambda has no value".to_string());
+                    }
+                    Ok(Ty::List(Box::new(out)))
+                }
+                _ => Err("map() only supports a lambda as its first argument".to_string()),
+            }
+        }
+        "filter" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 2)?;
+            let iter_ty = infer_ty(&args[1], env, funcs, classes, modules)?;
+            let elem = elem_type_of_iter(&iter_ty)
+                .ok_or_else(|| "filter() needs an iterable".to_string())?;
+            match &args[0] {
+                Expr::Lambda { params, body } => {
+                    let out = infer_lambda_body(
+                        params,
+                        body,
+                        &[elem.clone()],
+                        env,
+                        funcs,
+                        classes,
+                        modules,
+                    )?;
+                    if out == Ty::Unit {
+                        return Err("filter() lambda has no value".to_string());
+                    }
+                    Ok(Ty::List(Box::new(elem)))
+                }
+                _ => Err("filter() only supports a lambda as its first argument".to_string()),
+            }
+        }
+        "input" => Err(
+            "input() is not supported: qantara translates non-interactive programs".to_string(),
+        ),
+        "enumerate" => Err(
+            "enumerate() is not supported yet; use range(len(xs)) or a counter".to_string(),
+        ),
+        "open" => Err("open() is only supported directly in 'with open(...) as name:'".to_string()),
+        "range" => Err("range() can only be used directly in a for loop or a comprehension".to_string()),
+        "zip" => Err("zip() is not supported yet".to_string()),
+        "type" => Err("type() is not supported".to_string()),
+        _ => match funcs.get(name) {
+            Some(sig) => {
+                if !kwargs.is_empty() {
+                    return Err(format!("function '{}' does not support keyword arguments", name));
+                }
+                if args.len() != sig.params.len() {
+                    return Err(format!(
+                        "function '{}' expects {} argument(s), got {}",
+                        name,
+                        sig.params.len(),
+                        args.len()
+                    ));
+                }
+                for (i, a) in args.iter().enumerate() {
+                    let t = infer_ty(a, env, funcs, classes, modules)?;
+                    if t != sig.params[i] {
+                        return Err(format!(
+                            "argument {} to '{}' has type {:?}, expected {:?}",
+                            i + 1,
+                            name,
+                            t,
+                            sig.params[i]
+                        ));
+                    }
+                }
+                Ok(sig.ret.clone())
+            }
+            None => Err(format!("unknown function '{}'", name)),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Program-wide collection: function signatures, class info, imports.
+// ---------------------------------------------------------------------------
+
+struct RawClass {
+    name: String,
+    base: Option<String>,
+    init_params: Vec<String>,
+    init_inits: Vec<(String, Expr)>,
+    super_call: Option<Vec<Expr>>,
+    init_own: bool,
+    methods: Vec<MethodDef>,
+}
+
+struct Scan<'a> {
+    funcs: &'a HashMap<String, FuncSig>,
+    classes: &'a HashMap<String, ClassInfo>,
+    modules: &'a ModuleEnv,
+    func_calls: HashMap<String, Vec<Option<Ty>>>,
+    ctor_calls: HashMap<String, Vec<Option<Ty>>>,
+    method_calls: HashMap<(String, String), Vec<Option<Ty>>>,
+}
+
+impl<'a> Scan<'a> {
+    fn ty(&self, e: &Expr, env: &HashMap<String, Ty>) -> Option<Ty> {
+        infer_ty(e, env, self.funcs, self.classes, self.modules).ok()
+    }
+
+    fn walk_expr(&mut self, e: &Expr, env: &HashMap<String, Ty>) {
+        match e {
+            Expr::Call { name, args, kwargs } => {
+                let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
+                if self.classes.contains_key(name) {
+                    self.ctor_calls.insert(name.clone(), tys);
+                } else if self.funcs.contains_key(name) {
+                    self.func_calls.insert(name.clone(), tys);
+                }
+                for a in args {
+                    self.walk_expr(a, env);
+                }
+                for (_, v) in kwargs {
+                    self.walk_expr(v, env);
+                }
+            }
+            Expr::MethodCall { obj, name, args, kwargs } => {
+                if let Some(Ty::Class(cname)) = self.ty(obj, env) {
+                    let has = self.classes.get(&cname).map(|info| info.methods.contains_key(name)).unwrap_or(false);
+                    if has {
+                        let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
+                        self.method_calls.insert((cname.clone(), name.clone()), tys);
+                    }
+                }
+                self.walk_expr(obj, env);
+                for a in args {
+                    self.walk_expr(a, env);
+                }
+                for (_, v) in kwargs {
+                    self.walk_expr(v, env);
+                }
+            }
+            Expr::Bin { l, r, .. } | Expr::BoolOp { l, r, .. } | Expr::Compare { l, r, .. } => {
+                self.walk_expr(l, env);
+                self.walk_expr(r, env);
+            }
+            Expr::Unary { e, .. } => self.walk_expr(e, env),
+            Expr::Attr { obj, .. } => self.walk_expr(obj, env),
+            Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+                for it in items {
+                    self.walk_expr(it, env);
+                }
+            }
+            Expr::Dict(pairs) => {
+                for (k, v) in pairs {
+                    self.walk_expr(k, env);
+                    self.walk_expr(v, env);
+                }
+            }
+            Expr::Index { obj, idx } => {
+                self.walk_expr(obj, env);
+                self.walk_expr(idx, env);
+            }
+            Expr::Slice { obj, start, stop, step } => {
+                self.walk_expr(obj, env);
+                if let Some(x) = start {
+                    self.walk_expr(x, env);
+                }
+                if let Some(x) = stop {
+                    self.walk_expr(x, env);
+                }
+                if let Some(x) = step {
+                    self.walk_expr(x, env);
+                }
+            }
+            Expr::ListComp { elem, var, iter, cond } => {
+                let is_range = matches!(&**iter, Expr::Call { name, kwargs, .. } if name == "range" && kwargs.is_empty());
+                if is_range {
+                    if let Expr::Call { args, .. } = &**iter {
+                        for a in args { self.walk_expr(a, env); }
+                    }
+                } else {
+                    self.walk_expr(iter, env);
+                }
+                let mut lenv = env.clone();
+                if is_range {
+                    lenv.insert(var.clone(), Ty::Int);
+                } else if let Some(t) = self.ty(iter, env).and_then(|x| elem_type_of_iter(&x)) {
+                    lenv.insert(var.clone(), t);
+                }
+                self.walk_expr(elem, &lenv);
+                if let Some(c) = cond {
+                    self.walk_expr(c, &lenv);
+                }
+            }
+            Expr::FStr(parts) => {
+                for p in parts {
+                    if let FStrPart::Expr { expr, .. } = p {
+                        self.walk_expr(expr, env);
+                    }
+                }
+            }
+            Expr::Lambda { .. } | Expr::Int(_) | Expr::Float(_) | Expr::Str(_)
+            | Expr::Bool(_) | Expr::None | Expr::Name(_) => {}
+        }
+    }
+
+    fn walk_stmts(
+        &mut self,
+        stmts: &[Stmt],
+        env: &mut HashMap<String, Ty>,
+        class: Option<&str>,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { name, value } => {
+                    self.walk_expr(value, env);
+                    if let Some(t) = self.ty(value, env) {
+                        env.insert(name.clone(), t);
+                    }
+                }
+                Stmt::TupleAssign { targets, value } => {
+                    self.walk_expr(value, env);
+                    if let Some(Ty::Tuple(ts)) = self.ty(value, env) {
+                        if ts.len() == targets.len() {
+                            for (n, t) in targets.iter().zip(ts.iter()) {
+                                env.insert(n.clone(), t.clone());
+                            }
+                        }
+                    }
+                }
+                Stmt::AttrAssign { obj, value, .. } => {
+                    self.walk_expr(obj, env);
+                    self.walk_expr(value, env);
+                }
+                Stmt::IndexAssign { obj, idx, value } => {
+                    self.walk_expr(obj, env);
+                    self.walk_expr(idx, env);
+                    self.walk_expr(value, env);
+                }
+                Stmt::AugAssign { target, value, .. } => {
+                    self.walk_expr(target, env);
+                    self.walk_expr(value, env);
+                    if let Expr::Name(n) = target {
+                        if !env.contains_key(n) {
+                            if let Some(t) = self.ty(value, env) {
+                                env.insert(n.clone(), t);
+                            }
+                        }
+                    }
+                }
+                Stmt::If { cond, body, orelse } => {
+                    self.walk_expr(cond, env);
+                    let mut e1 = env.clone();
+                    self.walk_stmts(body, &mut e1, class);
+                    let mut e2 = env.clone();
+                    self.walk_stmts(orelse, &mut e2, class);
+                }
+                Stmt::While { cond, body } => {
+                    self.walk_expr(cond, env);
+                    let mut e1 = env.clone();
+                    self.walk_stmts(body, &mut e1, class);
+                }
+                Stmt::ForRange { var, start, end, step, body } => {
+                    self.walk_expr(start, env);
+                    self.walk_expr(end, env);
+                    if let Some(st) = step {
+                        self.walk_expr(st, env);
+                    }
+                    let mut e1 = env.clone();
+                    e1.insert(var.clone(), Ty::Int);
+                    self.walk_stmts(body, &mut e1, class);
+                }
+                Stmt::ForIn { vars, iter, body } => {
+                    self.walk_expr(iter, env);
+                    let iter_ty = self.ty(iter, env);
+                    let elem = iter_ty.as_ref().and_then(elem_type_of_iter);
+                    let mut e1 = env.clone();
+                    if vars.len() == 1 {
+                        if let Some(t) = elem {
+                            e1.insert(vars[0].clone(), t);
+                        }
+                    } else if let Some(Ty::Tuple(ts)) = elem {
+                        if ts.len() == vars.len() {
+                            for (n, t) in vars.iter().zip(ts.iter()) {
+                                e1.insert(n.clone(), t.clone());
+                            }
+                        }
+                    }
+                    self.walk_stmts(body, &mut e1, class);
+                }
+                Stmt::FuncDef { name, params, body } => {
+                    let mut fenv: HashMap<String, Ty> = HashMap::new();
+                    if let Some(sig) = self.funcs.get(name) {
+                        for (n, t) in params.iter().zip(sig.params.iter()) {
+                            fenv.insert(n.clone(), t.clone());
+                        }
+                    }
+                    self.walk_stmts(body, &mut fenv, None);
+                }
+                Stmt::ClassDef { name, body, .. } => {
+                    let mut cenv: HashMap<String, Ty> = HashMap::new();
+                    cenv.insert("self".to_string(), Ty::Class(name.clone()));
+                    let info_opt = self.classes.get(name).cloned();
+                    if let Some(info) = info_opt {
+                        for m in body {
+                            if let Stmt::FuncDef { name: mname, params, body: mbody } = m {
+                                let mut menv = cenv.clone();
+                                if mname == "__init__" {
+                                    for (n, t) in params.iter().skip(1).zip(info.init_args.iter()) {
+                                        menv.insert(n.clone(), t.clone());
+                                    }
+                                } else if let Some(mi) = info.methods.get(mname) {
+                                    for (n, t) in params.iter().skip(1).zip(mi.params.iter()) {
+                                        menv.insert(n.clone(), t.clone());
+                                    }
+                                }
+                                self.walk_stmts(mbody, &mut menv, Some(name.as_str()));
+                            }
+                        }
+                    }
+                }
+                Stmt::Return(Some(e)) => self.walk_expr(e, env),
+                Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Pass => {}
+                Stmt::ExprStmt(e) => self.walk_expr(e, env),
+                Stmt::Import { .. } | Stmt::FromImport { .. } => {}
+                Stmt::Try { body, except_body, .. } => {
+                    let mut e1 = env.clone();
+                    self.walk_stmts(body, &mut e1, class);
+                    let mut e2 = env.clone();
+                    self.walk_stmts(except_body, &mut e2, class);
+                }
+                Stmt::With { path, mode, as_name, body } => {
+                    self.walk_expr(path, env);
+                    if let Some(m) = mode {
+                        self.walk_expr(m, env);
+                    }
+                    let mut e1 = env.clone();
+                    e1.insert(as_name.clone(), Ty::File);
+                    self.walk_stmts(body, &mut e1, class);
+                }
+                Stmt::Assert(e) => self.walk_expr(e, env),
+            }
+        }
+    }
+}
+
+fn infer_return(
+    body: &[Stmt],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Ty {
+    let mut env2 = env.clone();
     let mut found: Option<Ty> = None;
-    scan_ret(body, &mut env, &mut found);
+    scan_return_stmts(body, &mut env2, funcs, classes, modules, &mut found);
     found.unwrap_or(Ty::Unit)
 }
 
-fn scan_ret(stmts: &[Stmt], env: &mut HashMap<String, Ty>, found: &mut Option<Ty>) {
-    if found.is_some() {
-        return;
-    }
+fn scan_return_stmts(
+    stmts: &[Stmt],
+    env: &mut HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+    found: &mut Option<Ty>,
+) {
     for s in stmts {
         match s {
             Stmt::Assign { name, value } => {
-                if let Some(t) = known_ty(value, env) {
+                if let Ok(t) = infer_ty(value, env, funcs, classes, modules) {
                     env.insert(name.clone(), t);
                 }
             }
-            Stmt::If { body, orelse, .. } => {
-                scan_ret(body, env, found);
-                scan_ret(orelse, env, found);
-            }
-            Stmt::While { body, .. } => scan_ret(body, env, found),
-            Stmt::ForRange { var, body, .. } => {
-                env.insert(var.clone(), Ty::Int);
-                scan_ret(body, env, found);
-            }
-            Stmt::ForIn { var, iter, body } => {
-                if let Some(Ty::List(inner)) = known_ty(iter, env) {
-                    env.insert(var.clone(), *inner);
+            Stmt::TupleAssign { targets, value } => {
+                if let Ok(Ty::Tuple(ts)) = infer_ty(value, env, funcs, classes, modules) {
+                    if ts.len() == targets.len() {
+                        for (n, t) in targets.iter().zip(ts.iter()) {
+                            env.insert(n.clone(), t.clone());
+                        }
+                    }
                 }
-                scan_ret(body, env, found);
+            }
+            Stmt::If { body, orelse, .. } => {
+                let mut e1 = env.clone();
+                scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+                let mut e2 = env.clone();
+                scan_return_stmts(orelse, &mut e2, funcs, classes, modules, found);
+            }
+            Stmt::While { body, .. } => {
+                let mut e1 = env.clone();
+                scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+            }
+            Stmt::ForRange { var, body, .. } => {
+                let mut e1 = env.clone();
+                e1.insert(var.clone(), Ty::Int);
+                scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+            }
+            Stmt::ForIn { vars, iter, body } => {
+                let iter_ty = infer_ty(iter, env, funcs, classes, modules).ok();
+                let elem = iter_ty.as_ref().and_then(elem_type_of_iter);
+                let mut e1 = env.clone();
+                if vars.len() == 1 {
+                    if let Some(t) = elem {
+                        e1.insert(vars[0].clone(), t);
+                    }
+                } else if let Some(Ty::Tuple(ts)) = elem {
+                    if ts.len() == vars.len() {
+                        for (n, t) in vars.iter().zip(ts.iter()) {
+                            e1.insert(n.clone(), t.clone());
+                        }
+                    }
+                }
+                scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
             }
             Stmt::Return(Some(e)) => {
-                *found = Some(known_ty(e, env).unwrap_or(Ty::Int));
-                return;
+                if found.is_none() {
+                    if let Ok(t) = infer_ty(e, env, funcs, classes, modules) {
+                        *found = Some(t);
+                    }
+                }
+            }
+            Stmt::Try { body, except_body, .. } => {
+                let mut e1 = env.clone();
+                scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+                let mut e2 = env.clone();
+                scan_return_stmts(except_body, &mut e2, funcs, classes, modules, found);
+            }
+            Stmt::With { as_name, body, .. } => {
+                let mut e1 = env.clone();
+                e1.insert(as_name.clone(), Ty::File);
+                scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
             }
             _ => {}
         }
     }
+}
+
+fn method_mutates(
+    body: &[Stmt],
+    self_class: &str,
+    known: &HashMap<String, ClassInfo>,
+) -> bool {
+    fn expr_mutates(
+        e: &Expr,
+        self_class: &str,
+        known: &HashMap<String, ClassInfo>,
+    ) -> bool {
+        match e {
+            Expr::MethodCall { obj, name, args, kwargs } => {
+                if let Expr::Name(n) = &**obj {
+                    if n == "self" {
+                        if let Some(info) = known.get(self_class) {
+                            if let Some(m) = info.methods.get(name) {
+                                if m.mutates {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                expr_mutates(obj, self_class, known)
+                    || args.iter().any(|a| expr_mutates(a, self_class, known))
+                    || kwargs.iter().any(|(_, v)| expr_mutates(v, self_class, known))
+            }
+            Expr::Bin { l, r, .. } | Expr::BoolOp { l, r, .. } | Expr::Compare { l, r, .. } => {
+                expr_mutates(l, self_class, known) || expr_mutates(r, self_class, known)
+            }
+            Expr::Unary { e, .. } => expr_mutates(e, self_class, known),
+            Expr::Call { args, kwargs, .. } => {
+                args.iter().any(|a| expr_mutates(a, self_class, known))
+                    || kwargs.iter().any(|(_, v)| expr_mutates(v, self_class, known))
+            }
+            Expr::Attr { obj, .. } => expr_mutates(obj, self_class, known),
+            Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+                items.iter().any(|a| expr_mutates(a, self_class, known))
+            }
+            Expr::Dict(pairs) => pairs
+                .iter()
+                .any(|(k, v)| expr_mutates(k, self_class, known) || expr_mutates(v, self_class, known)),
+            Expr::Index { obj, idx } => {
+                expr_mutates(obj, self_class, known) || expr_mutates(idx, self_class, known)
+            }
+            Expr::Slice { obj, start, stop, step } => {
+                expr_mutates(obj, self_class, known)
+                    || start.as_ref().map(|x| expr_mutates(x, self_class, known)).unwrap_or(false)
+                    || stop.as_ref().map(|x| expr_mutates(x, self_class, known)).unwrap_or(false)
+                    || step.as_ref().map(|x| expr_mutates(x, self_class, known)).unwrap_or(false)
+            }
+            Expr::ListComp { elem, iter, cond, .. } => {
+                expr_mutates(elem, self_class, known)
+                    || expr_mutates(iter, self_class, known)
+                    || cond
+                        .as_ref()
+                        .map(|x| expr_mutates(x, self_class, known))
+                        .unwrap_or(false)
+            }
+            Expr::FStr(parts) => parts.iter().any(|p| match p {
+                FStrPart::Lit(_) => false,
+                FStrPart::Expr { expr, .. } => expr_mutates(expr, self_class, known),
+            }),
+            _ => false,
+        }
+    }
+    fn stmt_mutates(
+        s: &Stmt,
+        self_class: &str,
+        known: &HashMap<String, ClassInfo>,
+    ) -> bool {
+        match s {
+            Stmt::AttrAssign { obj, .. } => matches!(obj, Expr::Name(n) if n == "self"),
+            Stmt::AugAssign { target, .. } => matches!(target, Expr::Attr { obj, .. } if matches!(&**obj, Expr::Name(n) if n == "self")),
+            Stmt::Assign { value, .. } => expr_mutates(value, self_class, known),
+            Stmt::TupleAssign { value, .. } => expr_mutates(value, self_class, known),
+            Stmt::IndexAssign { obj, idx, value } => {
+                (matches!(obj, Expr::Name(n) if n == "self"))
+                    || expr_mutates(obj, self_class, known)
+                    || expr_mutates(idx, self_class, known)
+                    || expr_mutates(value, self_class, known)
+            }
+            Stmt::If { cond, body, orelse } => {
+                expr_mutates(cond, self_class, known)
+                    || body.iter().any(|x| stmt_mutates(x, self_class, known))
+                    || orelse.iter().any(|x| stmt_mutates(x, self_class, known))
+            }
+            Stmt::While { cond, body } => {
+                expr_mutates(cond, self_class, known)
+                    || body.iter().any(|x| stmt_mutates(x, self_class, known))
+            }
+            Stmt::ForRange { start, end, step, body, .. } => {
+                expr_mutates(start, self_class, known)
+                    || expr_mutates(end, self_class, known)
+                    || step.as_ref().map(|x| expr_mutates(x, self_class, known)).unwrap_or(false)
+                    || body.iter().any(|x| stmt_mutates(x, self_class, known))
+            }
+            Stmt::ForIn { iter, body, .. } => {
+                expr_mutates(iter, self_class, known)
+                    || body.iter().any(|x| stmt_mutates(x, self_class, known))
+            }
+            Stmt::Return(Some(e)) => expr_mutates(e, self_class, known),
+            Stmt::ExprStmt(e) => expr_mutates(e, self_class, known),
+            Stmt::Try { body, except_body, .. } => {
+                body.iter().any(|x| stmt_mutates(x, self_class, known))
+                    || except_body.iter().any(|x| stmt_mutates(x, self_class, known))
+            }
+            Stmt::With { body, .. } => body.iter().any(|x| stmt_mutates(x, self_class, known)),
+            Stmt::Assert(e) => expr_mutates(e, self_class, known),
+            _ => false,
+        }
+    }
+    body.iter().any(|s| stmt_mutates(s, self_class, known))
+}
+
+fn substitute_expr(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
+    match e {
+        Expr::Name(n) => map.get(n).cloned().unwrap_or_else(|| e.clone()),
+        Expr::Bin { op, l, r } => Expr::Bin {
+            op: *op,
+            l: Box::new(substitute_expr(l, map)),
+            r: Box::new(substitute_expr(r, map)),
+        },
+        Expr::BoolOp { op, l, r } => Expr::BoolOp {
+            op: *op,
+            l: Box::new(substitute_expr(l, map)),
+            r: Box::new(substitute_expr(r, map)),
+        },
+        Expr::Unary { op, e } => Expr::Unary {
+            op: *op,
+            e: Box::new(substitute_expr(e, map)),
+        },
+        Expr::Compare { op, l, r } => Expr::Compare {
+            op: *op,
+            l: Box::new(substitute_expr(l, map)),
+            r: Box::new(substitute_expr(r, map)),
+        },
+        Expr::Call { name, args, kwargs } => Expr::Call {
+            name: name.clone(),
+            args: args.iter().map(|a| substitute_expr(a, map)).collect(),
+            kwargs: kwargs
+                .iter()
+                .map(|(k, v)| (k.clone(), substitute_expr(v, map)))
+                .collect(),
+        },
+        Expr::MethodCall { obj, name, args, kwargs } => Expr::MethodCall {
+            obj: Box::new(substitute_expr(obj, map)),
+            name: name.clone(),
+            args: args.iter().map(|a| substitute_expr(a, map)).collect(),
+            kwargs: kwargs
+                .iter()
+                .map(|(k, v)| (k.clone(), substitute_expr(v, map)))
+                .collect(),
+        },
+        Expr::Attr { obj, name } => Expr::Attr {
+            obj: Box::new(substitute_expr(obj, map)),
+            name: name.clone(),
+        },
+        Expr::List(items) => Expr::List(items.iter().map(|a| substitute_expr(a, map)).collect()),
+        Expr::Tuple(items) => Expr::Tuple(items.iter().map(|a| substitute_expr(a, map)).collect()),
+        Expr::Set(items) => Expr::Set(items.iter().map(|a| substitute_expr(a, map)).collect()),
+        Expr::Dict(pairs) => Expr::Dict(
+            pairs
+                .iter()
+                .map(|(k, v)| (substitute_expr(k, map), substitute_expr(v, map)))
+                .collect(),
+        ),
+        Expr::Index { obj, idx } => Expr::Index {
+            obj: Box::new(substitute_expr(obj, map)),
+            idx: Box::new(substitute_expr(idx, map)),
+        },
+        Expr::Slice { obj, start, stop, step } => Expr::Slice {
+            obj: Box::new(substitute_expr(obj, map)),
+            start: start.as_ref().map(|x| Box::new(substitute_expr(x, map))),
+            stop: stop.as_ref().map(|x| Box::new(substitute_expr(x, map))),
+            step: step.as_ref().map(|x| Box::new(substitute_expr(x, map))),
+        },
+        _ => e.clone(),
+    }
+}
+
+pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
+    // 1. Imports
+    let mut modules = ModuleEnv::default();
+    for s in stmts {
+        match s {
+            Stmt::Import { module, alias } => {
+                modules.add_import(module, alias.as_deref())?;
+            }
+            Stmt::FromImport { module, names } => {
+                modules.add_from(module, names)?;
+            }
+            _ => {}
+        }
+    }
+
+    // 2. Raw function defs and class defs
+    let mut raw_funcs: Vec<(String, Vec<String>, Vec<Stmt>)> = Vec::new();
+    let mut raw_classes: Vec<(String, Option<String>, Vec<Stmt>)> = Vec::new();
+    for s in stmts {
+        match s {
+            Stmt::FuncDef { name, params, body } => {
+                raw_funcs.push((name.clone(), params.clone(), body.clone()));
+            }
+            Stmt::ClassDef { name, base, body } => {
+                raw_classes.push((name.clone(), base.clone(), body.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Parse raw classes
+    let mut parsed: HashMap<String, RawClass> = HashMap::new();
+    let mut class_names: Vec<String> = Vec::new();
+    for (cname, base, body) in &raw_classes {
+        let mut rc = RawClass {
+            name: cname.clone(),
+            base: base.clone(),
+            init_params: Vec::new(),
+            init_inits: Vec::new(),
+            super_call: None,
+            init_own: false,
+            methods: Vec::new(),
+        };
+        for st in body {
+            match st {
+                Stmt::FuncDef { name, params, body } => {
+                    if name == "__init__" {
+                        if params.is_empty() || params[0] != "self" {
+                            return Err(format!(
+                                "class '{}': __init__ must take self as its first parameter",
+                                cname
+                            ));
+                        }
+                        rc.init_own = true;
+                        rc.init_params = params[1..].to_vec();
+                        for st2 in body {
+                            match st2 {
+                                Stmt::AttrAssign { obj, attr, value } => {
+                                    if matches!(obj, Expr::Name(n) if n == "self") {
+                                        rc.init_inits.push((attr.clone(), value.clone()));
+                                    } else {
+                                        return Err(format!(
+                                            "class '{}': __init__ only supports simple 'self.field = value' assignments",
+                                            cname
+                                        ));
+                                    }
+                                }
+                                Stmt::ExprStmt(Expr::MethodCall { obj, name, args, kwargs }) => {
+                                    let is_super = name == "__init__"
+                                        && kwargs.is_empty()
+                                        && matches!(&**obj, Expr::Call { name, args, kwargs } if name == "super" && args.is_empty() && kwargs.is_empty());
+                                    if is_super {
+                                        rc.super_call = Some(args.clone());
+                                    } else {
+                                        return Err(format!(
+                                            "class '{}': __init__ only supports simple 'self.field = value' assignments and super().__init__(...)",
+                                            cname
+                                        ));
+                                    }
+                                }
+                                Stmt::Pass => {}
+                                _ => {
+                                    return Err(format!(
+                                        "class '{}': __init__ only supports simple 'self.field = value' assignments and super().__init__(...)",
+                                        cname
+                                    ))
+                                }
+                            }
+                        }
+                    } else {
+                        if params.is_empty() || params[0] != "self" {
+                            return Err(format!(
+                                "method '{}.{}' must take self as its first parameter",
+                                cname, name
+                            ));
+                        }
+                        rc.methods.push(MethodDef {
+                            name: name.clone(),
+                            params: params[1..].to_vec(),
+                            body: body.clone(),
+                        });
+                    }
+                }
+                Stmt::Pass => {}
+                _ => {
+                    return Err(format!(
+                        "class '{}' body only supports methods and pass",
+                        cname
+                    ))
+                }
+            }
+        }
+        parsed.insert(cname.clone(), rc);
+        class_names.push(cname.clone());
+    }
+
+    // Validate bases and build flattened skeletons (fields names, init, methods placeholders)
+    let mut classes: HashMap<String, ClassInfo> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut visiting: Vec<String> = Vec::new();
+
+    fn build_class(
+        name: &str,
+        parsed: &HashMap<String, RawClass>,
+        classes: &mut HashMap<String, ClassInfo>,
+        order: &mut Vec<String>,
+        visiting: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if classes.contains_key(name) {
+            return Ok(());
+        }
+        if visiting.iter().any(|x| x == name) {
+            return Err(format!("cyclic class inheritance involving '{}'", name));
+        }
+        let raw = parsed
+            .get(name)
+            .ok_or_else(|| format!("unknown class '{}'", name))?;
+        if let Some(b) = &raw.base {
+            if !parsed.contains_key(b) {
+                return Err(format!("class '{}' inherits from unknown class '{}'", name, b));
+            }
+            visiting.push(name.to_string());
+            build_class(b, parsed, classes, order, visiting)?;
+            visiting.pop();
+        }
+        let base_info = raw.base.as_ref().and_then(|b| classes.get(b).cloned());
+        // fields & inits
+        let mut field_order: Vec<String> = Vec::new();
+        let mut field_inits: Vec<(String, Expr)> = Vec::new();
+        if let Some(bi) = &base_info {
+            field_order.extend(bi.field_order.iter().cloned());
+            field_inits.extend(bi.field_inits.iter().cloned());
+        }
+        if raw.init_own {
+            if let Some(super_args) = &raw.super_call {
+                let base_raw = raw
+                    .base
+                    .as_ref()
+                    .and_then(|b| classes.get(b))
+                    .ok_or_else(|| {
+                        format!(
+                            "class '{}' calls super().__init__() but has no base class",
+                            name
+                        )
+                    })?;
+                if super_args.len() != base_raw.init_params.len() {
+                    return Err(format!(
+                        "class '{}': super().__init__() takes {} argument(s), got {}",
+                        name,
+                        base_raw.init_params.len(),
+                        super_args.len()
+                    ));
+                }
+                let mut map: HashMap<String, Expr> = HashMap::new();
+                for (pn, a) in base_raw.init_params.iter().zip(super_args.iter()) {
+                    map.insert(pn.clone(), substitute_expr(a, &HashMap::new()));
+                }
+                for (f, init_e) in &base_raw.field_inits {
+                    let sub = substitute_expr(init_e, &map);
+                    if let Some(pos) = field_inits.iter().position(|(n, _)| n == f) {
+                        field_inits[pos].1 = sub;
+                    } else {
+                        field_inits.push((f.clone(), sub));
+                    }
+                }
+            } else if let Some(bi) = &base_info {
+                if !bi.field_order.is_empty()
+                    && bi
+                        .field_order
+                        .iter()
+                        .any(|f| !raw.init_inits.iter().any(|(n, _)| n == f))
+                {
+                    return Err(format!(
+                        "class '{}': subclass __init__ must call super().__init__(...) to initialize base fields",
+                        name
+                    ));
+                }
+            }
+            for (f, e) in &raw.init_inits {
+                if let Some(pos) = field_inits.iter().position(|(n, _)| n == f) {
+                    field_inits[pos].1 = e.clone();
+                } else {
+                    field_inits.push((f.clone(), e.clone()));
+                }
+                if !field_order.iter().any(|n| n == f) {
+                    field_order.push(f.clone());
+                }
+            }
+        }
+        let init_params = if raw.init_own {
+            raw.init_params.clone()
+        } else if let Some(bi) = &base_info {
+            bi.init_params.clone()
+        } else {
+            Vec::new()
+        };
+        // methods
+        let mut methods: HashMap<String, MethodInfo> = HashMap::new();
+        if let Some(bi) = &base_info {
+            for (mname, mi) in &bi.methods {
+                methods.insert(mname.clone(), mi.clone());
+            }
+        }
+        let mut own_methods = Vec::new();
+        for m in &raw.methods {
+            methods.insert(
+                m.name.clone(),
+                MethodInfo {
+                    params: vec![Ty::Int; m.params.len()],
+                    ret: Ty::Unit,
+                    mutates: false,
+                    def: m.clone(),
+                },
+            );
+            own_methods.push(m.name.clone());
+        }
+        let fields: Vec<(String, Ty)> = field_order
+            .iter()
+            .map(|f| (f.clone(), Ty::Int))
+            .collect();
+        let init_args = vec![Ty::Int; init_params.len()];
+        let info = ClassInfo {
+            name: name.to_string(),
+            base: raw.base.clone(),
+            field_order,
+            fields,
+            methods,
+            init_params,
+            init_args,
+            field_inits,
+            own_methods,
+        };
+        classes.insert(name.to_string(), info);
+        order.push(name.to_string());
+        Ok(())
+    }
+
+    for n in &class_names {
+        build_class(n, &parsed, &mut classes, &mut order, &mut visiting)?;
+    }
+
+    // 4. Initial function signatures
+    let mut funcs: HashMap<String, FuncSig> = HashMap::new();
+    for (name, params, body) in &raw_funcs {
+        funcs.insert(
+            name.clone(),
+            FuncSig {
+                params: vec![Ty::Int; params.len()],
+                ret: Ty::Unit,
+            },
+        );
+        let _ = body;
+    }
+
+    // 5. Iterative inference passes
+    for _pass in 0..4 {
+        let funcs_prev = funcs.clone();
+        let classes_prev = classes.clone();
+        let mut scan = Scan {
+            funcs: &funcs_prev,
+            classes: &classes_prev,
+            modules: &modules,
+            func_calls: HashMap::new(),
+            ctor_calls: HashMap::new(),
+            method_calls: HashMap::new(),
+        };
+        let mut top_env: HashMap<String, Ty> = HashMap::new();
+        scan.walk_stmts(stmts, &mut top_env, None);
+
+        // update funcs
+        for (name, params, body) in &raw_funcs {
+            let mut ptypes = funcs
+                .get(name)
+                .map(|s| s.params.clone())
+                .unwrap_or_else(|| vec![Ty::Int; params.len()]);
+            if let Some(tys) = scan.func_calls.get(name) {
+                for (i, t) in tys.iter().enumerate() {
+                    if i < ptypes.len() {
+                        if let Some(tt) = t {
+                            ptypes[i] = tt.clone();
+                        }
+                    }
+                }
+            }
+            let mut env: HashMap<String, Ty> = HashMap::new();
+            for (n, t) in params.iter().zip(ptypes.iter()) {
+                env.insert(n.clone(), t.clone());
+            }
+            let ret = infer_return(body, &env, &funcs_prev, &classes_prev, &modules);
+            funcs.insert(
+                name.clone(),
+                FuncSig {
+                    params: ptypes,
+                    ret,
+                },
+            );
+        }
+
+        // update classes
+        let mut working = classes_prev.clone();
+        for cname in &order {
+            let mut info = working.get(cname).cloned().unwrap();
+            // init args from constructor call sites
+            if let Some(tys) = scan.ctor_calls.get(cname) {
+                for (i, t) in tys.iter().enumerate() {
+                    if i < info.init_args.len() {
+                        if let Some(tt) = t {
+                            info.init_args[i] = tt.clone();
+                        }
+                    }
+                }
+            }
+            // fields from init expressions
+            let mut env: HashMap<String, Ty> = HashMap::new();
+            for (n, t) in info.init_params.iter().zip(info.init_args.iter()) {
+                env.insert(n.clone(), t.clone());
+            }
+            let init_inits = info.field_inits.clone();
+            for (f, init_e) in &init_inits {
+                let ft = infer_ty(init_e, &env, &funcs_prev, &working, &modules)
+                    .unwrap_or(Ty::Int);
+                if let Some(slot) = info.fields.iter_mut().find(|(n, _)| n == f) {
+                    slot.1 = ft;
+                }
+            }
+            // put field types into working for self.field references in method bodies
+            working.insert(cname.clone(), info.clone());
+            // methods
+            let own = info.own_methods.clone();
+            for mname in &own {
+                let def = info.methods.get(mname).unwrap().def.clone();
+                let mut ptypes = info.methods.get(mname).unwrap().params.clone();
+                if let Some(tys) = scan.method_calls.get(&(cname.clone(), mname.clone())) {
+                    for (i, t) in tys.iter().enumerate() {
+                        if i < ptypes.len() {
+                            if let Some(tt) = t {
+                                ptypes[i] = tt.clone();
+                            }
+                        }
+                    }
+                }
+                let mut menv: HashMap<String, Ty> = HashMap::new();
+                menv.insert("self".to_string(), Ty::Class(cname.clone()));
+                for (n, t) in def.params.iter().zip(ptypes.iter()) {
+                    menv.insert(n.clone(), t.clone());
+                }
+                let ret = infer_return(&def.body, &menv, &funcs_prev, &working, &modules);
+                let mutates = method_mutates(&def.body, cname, &working);
+                if let Some(mi) = info.methods.get_mut(mname) {
+                    mi.params = ptypes;
+                    mi.ret = ret;
+                    mi.mutates = mutates;
+                }
+            }
+            working.insert(cname.clone(), info);
+        }
+        classes = working;
+    }
+
+    // Final inherited method info refresh (base methods already updated in place by passes because
+    // base entries were updated before/after copies; keep both in sync)
+    for cname in &order {
+        let info = classes.get(cname).cloned().unwrap();
+        if let Some(b) = &info.base {
+            if let Some(bi) = classes.get(b).cloned() {
+                let mut updated = info.clone();
+                for (mname, mi) in &bi.methods {
+                    if !updated.own_methods.iter().any(|x| x == mname) {
+                        updated.methods.insert(mname.clone(), mi.clone());
+                    }
+                }
+                classes.insert(cname.clone(), updated);
+            }
+        }
+    }
+
+    Ok(ProgramInfo {
+        funcs,
+        classes,
+        modules,
+        class_order: order,
+    })
 }

@@ -31,6 +31,14 @@ pub enum CmpOp {
     Ge,
     In,
     NotIn,
+    Is,
+    IsNot,
+}
+
+#[derive(Debug, Clone)]
+pub enum FStrPart {
+    Lit(String),
+    Expr { expr: Expr, spec: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -39,13 +47,22 @@ pub enum Stmt {
         name: String,
         value: Expr,
     },
+    TupleAssign {
+        targets: Vec<String>,
+        value: Expr,
+    },
+    AttrAssign {
+        obj: Expr,
+        attr: String,
+        value: Expr,
+    },
     IndexAssign {
         obj: Expr,
         idx: Expr,
         value: Expr,
     },
     AugAssign {
-        name: String,
+        target: Expr,
         op: BinOp,
         value: Expr,
     },
@@ -66,7 +83,7 @@ pub enum Stmt {
         body: Vec<Stmt>,
     },
     ForIn {
-        var: String,
+        vars: Vec<String>,
         iter: Expr,
         body: Vec<Stmt>,
     },
@@ -75,11 +92,36 @@ pub enum Stmt {
         params: Vec<String>,
         body: Vec<Stmt>,
     },
+    ClassDef {
+        name: String,
+        base: Option<String>,
+        body: Vec<Stmt>,
+    },
     Return(Option<Expr>),
     ExprStmt(Expr),
     Break,
     Continue,
     Pass,
+    Import {
+        module: String,
+        alias: Option<String>,
+    },
+    FromImport {
+        module: String,
+        names: Vec<(String, Option<String>)>,
+    },
+    Try {
+        body: Vec<Stmt>,
+        except_name: Option<String>,
+        except_body: Vec<Stmt>,
+    },
+    With {
+        path: Expr,
+        mode: Option<Expr>,
+        as_name: String,
+        body: Vec<Stmt>,
+    },
+    Assert(Expr),
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +130,7 @@ pub enum Expr {
     Float(f64),
     Str(String),
     Bool(bool),
+    None,
     Name(String),
     Bin {
         op: BinOp,
@@ -111,16 +154,41 @@ pub enum Expr {
     Call {
         name: String,
         args: Vec<Expr>,
+        kwargs: Vec<(String, Expr)>,
     },
     MethodCall {
         obj: Box<Expr>,
         name: String,
         args: Vec<Expr>,
+        kwargs: Vec<(String, Expr)>,
+    },
+    Attr {
+        obj: Box<Expr>,
+        name: String,
     },
     List(Vec<Expr>),
+    Tuple(Vec<Expr>),
+    Set(Vec<Expr>),
     Dict(Vec<(Expr, Expr)>),
+    ListComp {
+        elem: Box<Expr>,
+        var: String,
+        iter: Box<Expr>,
+        cond: Option<Box<Expr>>,
+    },
+    Lambda {
+        params: Vec<String>,
+        body: Box<Expr>,
+    },
+    FStr(Vec<FStrPart>),
     Index {
         obj: Box<Expr>,
         idx: Box<Expr>,
+    },
+    Slice {
+        obj: Box<Expr>,
+        start: Option<Box<Expr>>,
+        stop: Option<Box<Expr>>,
+        step: Option<Box<Expr>>,
     },
 }

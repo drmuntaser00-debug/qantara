@@ -31,6 +31,7 @@ fn fixtures_match_python() {
 
         let py_out = Command::new("python3")
             .arg(&py)
+            .current_dir(&tmp)
             .output()
             .expect("python3 is required for the fixture tests");
         assert!(
@@ -55,7 +56,7 @@ fn fixtures_match_python() {
             rust
         );
 
-        let rs_out = Command::new(&bin_path).output().unwrap();
+        let rs_out = Command::new(&bin_path).current_dir(&tmp).output().unwrap();
         assert_eq!(
             String::from_utf8_lossy(&rs_out.stdout),
             String::from_utf8_lossy(&py_out.stdout),
@@ -69,17 +70,27 @@ fn fixtures_match_python() {
 #[test]
 fn rejects_out_of_scope_code() {
     assert!(qantara::convert("x = [1, \"a\"]\n").is_err());
-    assert!(qantara::convert("class A:\n    pass\n").is_err());
     assert!(qantara::convert("x = f(1)\n").is_err());
     assert!(qantara::convert("x = input()\n").is_err());
     assert!(qantara::convert("a = 1\nb = 2\nok = a < b < 3\n").is_err());
     assert!(qantara::convert("x = {}\n").is_err());
     assert!(qantara::convert("for i in range(0, 5, 0):\n    print(i)\n").is_err());
     assert!(qantara::convert("for i, v in [1, 2]:\n    print(i)\n").is_err());
+    assert!(qantara::convert("global x\nx = 1\n").is_err());
+    assert!(qantara::convert("import numpy\n").is_err());
+    assert!(qantara::convert("x = lambda: 1\n").is_err());
+    assert!(qantara::convert("x = yield 1\n").is_err());
+    assert!(qantara::convert("try:\n    x = 1\nfinally:\n    y = 2\n").is_err());
 }
 
 #[test]
 fn input_error_is_clear() {
     let err = qantara::convert("name = input()\n").unwrap_err();
     assert!(err.contains("input()"), "unexpected error: {}", err);
+}
+
+#[test]
+fn unsupported_import_is_clear() {
+    let err = qantara::convert("import numpy as np\n").unwrap_err();
+    assert!(err.contains("unsupported import"), "unexpected error: {}", err);
 }

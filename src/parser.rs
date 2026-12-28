@@ -1,5 +1,5 @@
 use crate::ast::*;
-use crate::lexer::Token;
+use crate::lexer::{self, Token};
 
 pub struct Parser {
     toks: Vec<Token>,
@@ -86,6 +86,29 @@ impl Parser {
         }
     }
 
+    fn parse_dotted_name(&mut self) -> Result<String, String> {
+        let mut name = self.expect_name()?;
+        while self.at(&Token::Dot) {
+            self.next();
+            let part = self.expect_name()?;
+            name.push('.');
+            name.push_str(&part);
+        }
+        Ok(name)
+    }
+
+    fn is_aug_assign(t: &Token) -> Option<BinOp> {
+        match t {
+            Token::PlusAssign => Some(BinOp::Add),
+            Token::MinusAssign => Some(BinOp::Sub),
+            Token::StarAssign => Some(BinOp::Mul),
+            Token::SlashAssign => Some(BinOp::Div),
+            Token::FloorDivAssign => Some(BinOp::FloorDiv),
+            Token::PowAssign => Some(BinOp::Pow),
+            _ => None,
+        }
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         match self.peek().clone() {
             Token::KwDef => {
@@ -106,6 +129,28 @@ impl Parser {
                 let body = self.parse_block()?;
                 Ok(Stmt::FuncDef { name, params, body })
             }
+            Token::KwClass => {
+                self.next();
+                let name = self.expect_name()?;
+                let mut base = None;
+                if self.at(&Token::LParen) {
+                    self.next();
+                    if !self.at(&Token::RParen) {
+                        let b = self.expect_name()?;
+                        if self.at(&Token::Comma) {
+                            return Err(
+                                "multiple inheritance is not supported; only a single base class is allowed"
+                                    .to_string(),
+                            );
+                        }
+                        base = Some(b);
+                    }
+                    self.expect(&Token::RParen)?;
+                }
+                self.expect(&Token::Colon)?;
+                let body = self.parse_block()?;
+                Ok(Stmt::ClassDef { name, base, body })
+            }
             Token::KwIf => {
                 self.next();
                 let cond = self.parse_expr()?;
@@ -123,31 +168,37 @@ impl Parser {
             }
             Token::KwFor => {
                 self.next();
-                let var = self.expect_name()?;
-                if self.at(&Token::Comma) {
-                    return Err(
-                        "tuple unpacking in for loops is not supported (enumerate is not supported yet)"
-                            .to_string(),
-                    );
+                let mut vars = vec![self.expect_name()?];
+                while self.at(&Token::Comma) {
+                    self.next();
+                    vars.push(self.expect_name()?);
                 }
                 self.expect(&Token::KwIn)?;
                 let iter = self.parse_expr()?;
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
-                if let Expr::Call { name, args } = iter.clone() {
-                    if name == "range" {
-                        if args.is_empty() || args.len() > 3 {
-                            return Err("range() takes 1 to 3 arguments".to_string());
+                if vars.len() == 1 {
+                    if let Expr::Call { name, args, kwargs } = iter.clone() {
+                        if name == "range" && kwargs.is_empty() {
+                            if args.is_empty() || args.len() > 3 {
+                                return Err("range() takes 1 to 3 arguments".to_string());
+                            }
+                            let (start, end, step) = match args.len() {
+                                1 => (Expr::Int(0), args[0].clone(), None),
+                                2 => (args[0].clone(), args[1].clone(), None),
+                                _ => (args[0].clone(), args[1].clone(), Some(args[2].clone())),
+                            };
+                            return Ok(Stmt::ForRange {
+                                var: vars.remove(0),
+                                start,
+                                end,
+                                step,
+                                body,
+                            });
                         }
-                        let (start, end, step) = match args.len() {
-                            1 => (Expr::Int(0), args[0].clone(), None),
-                            2 => (args[0].clone(), args[1].clone(), None),
-                            _ => (args[0].clone(), args[1].clone(), Some(args[2].clone())),
-                        };
-                        return Ok(Stmt::ForRange { var, start, end, step, body });
                     }
                 }
-                Ok(Stmt::ForIn { var, iter, body })
+                Ok(Stmt::ForIn { vars, iter, body })
             }
             Token::KwReturn => {
                 self.next();
@@ -175,6 +226,120 @@ impl Parser {
                 self.expect(&Token::Newline)?;
                 Ok(Stmt::Continue)
             }
+            Token::KwImport => {
+                self.next();
+                let module = self.parse_dotted_name()?;
+                let alias = if self.at(&Token::KwAs) {
+                    self.next();
+                    Some(self.expect_name()?)
+                } else {
+                    None
+                };
+                self.expect(&Token::Newline)?;
+                Ok(Stmt::Import { module, alias })
+            }
+            Token::KwFrom => {
+                self.next();
+                let module = self.parse_dotted_name()?;
+                self.expect(&Token::KwImport)?;
+                let mut names = Vec::new();
+                loop {
+                    let n = self.expect_name()?;
+                    let alias = if self.at(&Token::KwAs) {
+                        self.next();
+                        Some(self.expect_name()?)
+                    } else {
+                        None
+                    };
+                    names.push((n, alias));
+                    if self.at(&Token::Comma) {
+                        self.next();
+                        if self.at(&Token::Newline) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Token::Newline)?;
+                Ok(Stmt::FromImport { module, names })
+            }
+            Token::KwTry => {
+                self.next();
+                self.expect(&Token::Colon)?;
+                let body = self.parse_block()?;
+                if !self.at(&Token::KwExcept) {
+                    return Err("try must be followed by an except clause".to_string());
+                }
+                self.next();
+                let mut except_name = None;
+                if !self.at(&Token::Colon) {
+                    let e = self.parse_expr()?;
+                    match e {
+                        Expr::Name(n) => except_name = Some(n),
+                        _ => {
+                            return Err(
+                                "except clause only supports a single exception type name"
+                                    .to_string(),
+                            )
+                        }
+                    }
+                    if self.at(&Token::KwAs) {
+                        self.next();
+                        let _ = self.expect_name()?;
+                    }
+                }
+                self.expect(&Token::Colon)?;
+                let except_body = self.parse_block()?;
+                if self.at(&Token::KwExcept) || self.at(&Token::KwFinally) {
+                    return Err(
+                        "multiple except clauses and finally are not supported yet".to_string()
+                    );
+                }
+                Ok(Stmt::Try {
+                    body,
+                    except_name,
+                    except_body,
+                })
+            }
+            Token::KwWith => {
+                self.next();
+                let path = self.parse_expr()?;
+                self.expect(&Token::KwAs)?;
+                let as_name = self.expect_name()?;
+                self.expect(&Token::Colon)?;
+                let body = self.parse_block()?;
+                match path {
+                    Expr::Call { name, args, kwargs } if name == "open" => {
+                        if kwargs.is_empty() && (args.len() == 1 || args.len() == 2) {
+                            let path_expr = args[0].clone();
+                            let mode = if args.len() == 2 {
+                                Some(args[1].clone())
+                            } else {
+                                None
+                            };
+                            Ok(Stmt::With {
+                                path: path_expr,
+                                mode,
+                                as_name,
+                                body,
+                            })
+                        } else {
+                            Err("open() takes a path and an optional mode".to_string())
+                        }
+                    }
+                    _ => Err("with statement only supports 'with open(...) as name:'".to_string()),
+                }
+            }
+            Token::KwGlobal => Err("global is not supported: pass values as arguments or return them"
+                .to_string()),
+            Token::KwNonlocal => Err(
+                "nonlocal is not supported: pass values as arguments or return them".to_string(),
+            ),
+            Token::KwYield => Err("generators (yield) are not supported".to_string()),
+            Token::KwRaise => Err("raise is not supported".to_string()),
+            Token::KwFinally => Err("finally is not supported yet".to_string()),
+            Token::KwExcept => Err("except outside try is not valid".to_string()),
             Token::Name(_) => {
                 let is_assign = matches!(
                     self.peek_at(1),
@@ -186,6 +351,17 @@ impl Parser {
                         | Token::FloorDivAssign
                         | Token::PowAssign
                 );
+                if self.peek_at(1) == &Token::Comma {
+                    let mut targets = vec![self.expect_name()?];
+                    while self.at(&Token::Comma) {
+                        self.next();
+                        targets.push(self.expect_name()?);
+                    }
+                    self.expect(&Token::Assign)?;
+                    let value = self.parse_expr()?;
+                    self.expect(&Token::Newline)?;
+                    return Ok(Stmt::TupleAssign { targets, value });
+                }
                 if is_assign {
                     let name = self.expect_name()?;
                     let op = self.next();
@@ -193,15 +369,14 @@ impl Parser {
                     self.expect(&Token::Newline)?;
                     match op {
                         Token::Assign => Ok(Stmt::Assign { name, value }),
-                        Token::PlusAssign => Ok(Stmt::AugAssign { name, op: BinOp::Add, value }),
-                        Token::MinusAssign => Ok(Stmt::AugAssign { name, op: BinOp::Sub, value }),
-                        Token::StarAssign => Ok(Stmt::AugAssign { name, op: BinOp::Mul, value }),
-                        Token::SlashAssign => Ok(Stmt::AugAssign { name, op: BinOp::Div, value }),
-                        Token::FloorDivAssign => {
-                            Ok(Stmt::AugAssign { name, op: BinOp::FloorDiv, value })
-                        }
-                        Token::PowAssign => Ok(Stmt::AugAssign { name, op: BinOp::Pow, value }),
-                        _ => Err("unexpected assignment operator".to_string()),
+                        other => match Self::is_aug_assign(&other) {
+                            Some(bop) => Ok(Stmt::AugAssign {
+                                target: Expr::Name(name),
+                                op: bop,
+                                value,
+                            }),
+                            None => Err("unexpected assignment operator".to_string()),
+                        },
                     }
                 } else {
                     let e = self.parse_expr()?;
@@ -215,18 +390,22 @@ impl Parser {
                                 idx: *idx,
                                 value,
                             }),
+                            Expr::Attr { obj, name } => Ok(Stmt::AttrAssign {
+                                obj: *obj,
+                                attr: name,
+                                value,
+                            }),
                             _ => Err("unsupported assignment target".to_string()),
                         }
-                    } else if matches!(
-                        self.peek(),
-                        Token::PlusAssign
-                            | Token::MinusAssign
-                            | Token::StarAssign
-                            | Token::SlashAssign
-                            | Token::FloorDivAssign
-                            | Token::PowAssign
-                    ) {
-                        Err("augmented assignment to an element is not supported yet".to_string())
+                    } else if let Some(bop) = Self::is_aug_assign(self.peek()) {
+                        self.next();
+                        let value = self.parse_expr()?;
+                        self.expect(&Token::Newline)?;
+                        Ok(Stmt::AugAssign {
+                            target: e,
+                            op: bop,
+                            value,
+                        })
                     } else {
                         self.expect(&Token::Newline)?;
                         Ok(Stmt::ExprStmt(e))
@@ -291,6 +470,13 @@ impl Parser {
             Token::Ge => Some(CmpOp::Ge),
             Token::KwIn => Some(CmpOp::In),
             Token::KwNot if self.peek_at(1) == &Token::KwIn => Some(CmpOp::NotIn),
+            Token::KwIs => {
+                if self.peek_at(1) == &Token::KwNot {
+                    Some(CmpOp::IsNot)
+                } else {
+                    Some(CmpOp::Is)
+                }
+            }
             _ => None,
         }
     }
@@ -305,6 +491,10 @@ impl Parser {
             CmpOp::NotIn => {
                 self.next();
                 self.expect(&Token::KwIn)?;
+            }
+            CmpOp::IsNot => {
+                self.next();
+                self.expect(&Token::KwNot)?;
             }
             _ => {
                 self.next();
@@ -397,36 +587,115 @@ impl Parser {
         }
     }
 
+    fn parse_args(&mut self) -> Result<(Vec<Expr>, Vec<(String, Expr)>), String> {
+        let mut args = Vec::new();
+        let mut kwargs = Vec::new();
+        while !self.at(&Token::RParen) {
+            if let Token::Name(n) = self.peek().clone() {
+                if self.peek_at(1) == &Token::Assign {
+                    self.next();
+                    self.next();
+                    let v = self.parse_expr()?;
+                    kwargs.push((n, v));
+                    if self.at(&Token::Comma) {
+                        self.next();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            args.push(self.parse_expr()?);
+            if self.at(&Token::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        self.expect(&Token::RParen)?;
+        Ok((args, kwargs))
+    }
+
     fn parse_postfix(&mut self) -> Result<Expr, String> {
         let mut e = self.parse_atom()?;
         loop {
             if self.at(&Token::LBracket) {
                 self.next();
-                let idx = self.parse_expr()?;
-                self.expect(&Token::RBracket)?;
-                e = Expr::Index {
-                    obj: Box::new(e),
-                    idx: Box::new(idx),
-                };
+                if self.at(&Token::Colon) {
+                    self.next();
+                    let stop = if self.at(&Token::RBracket) || self.at(&Token::Colon) {
+                        None
+                    } else {
+                        Some(Box::new(self.parse_expr()?))
+                    };
+                    let step = if self.at(&Token::Colon) {
+                        self.next();
+                        if self.at(&Token::RBracket) {
+                            None
+                        } else {
+                            Some(Box::new(self.parse_expr()?))
+                        }
+                    } else {
+                        None
+                    };
+                    self.expect(&Token::RBracket)?;
+                    e = Expr::Slice {
+                        obj: Box::new(e),
+                        start: None,
+                        stop,
+                        step,
+                    };
+                } else {
+                    let first = self.parse_expr()?;
+                    if self.at(&Token::Colon) {
+                        self.next();
+                        let stop = if self.at(&Token::RBracket) || self.at(&Token::Colon) {
+                            None
+                        } else {
+                            Some(Box::new(self.parse_expr()?))
+                        };
+                        let step = if self.at(&Token::Colon) {
+                            self.next();
+                            if self.at(&Token::RBracket) {
+                                None
+                            } else {
+                                Some(Box::new(self.parse_expr()?))
+                            }
+                        } else {
+                            None
+                        };
+                        self.expect(&Token::RBracket)?;
+                        e = Expr::Slice {
+                            obj: Box::new(e),
+                            start: Some(Box::new(first)),
+                            stop,
+                            step,
+                        };
+                    } else {
+                        self.expect(&Token::RBracket)?;
+                        e = Expr::Index {
+                            obj: Box::new(e),
+                            idx: Box::new(first),
+                        };
+                    }
+                }
             } else if self.at(&Token::Dot) {
                 self.next();
                 let name = self.expect_name()?;
-                self.expect(&Token::LParen)?;
-                let mut args = Vec::new();
-                while !self.at(&Token::RParen) {
-                    args.push(self.parse_expr()?);
-                    if self.at(&Token::Comma) {
-                        self.next();
-                    } else {
-                        break;
-                    }
+                if self.at(&Token::LParen) {
+                    self.next();
+                    let (args, kwargs) = self.parse_args()?;
+                    e = Expr::MethodCall {
+                        obj: Box::new(e),
+                        name,
+                        args,
+                        kwargs,
+                    };
+                } else {
+                    e = Expr::Attr {
+                        obj: Box::new(e),
+                        name,
+                    };
                 }
-                self.expect(&Token::RParen)?;
-                e = Expr::MethodCall {
-                    obj: Box::new(e),
-                    name,
-                    args,
-                };
             } else {
                 break;
             }
@@ -448,6 +717,10 @@ impl Parser {
                 self.next();
                 Ok(Expr::Str(s))
             }
+            Token::FStr(s) => {
+                self.next();
+                parse_fstring(&s)
+            }
             Token::KwTrue => {
                 self.next();
                 Ok(Expr::Bool(true))
@@ -456,63 +729,254 @@ impl Parser {
                 self.next();
                 Ok(Expr::Bool(false))
             }
+            Token::KwNone => {
+                self.next();
+                Ok(Expr::None)
+            }
+            Token::KwLambda => {
+                self.next();
+                let mut params = Vec::new();
+                while !self.at(&Token::Colon) {
+                    params.push(self.expect_name()?);
+                    if self.at(&Token::Comma) {
+                        self.next();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&Token::Colon)?;
+                let body = self.parse_expr()?;
+                Ok(Expr::Lambda {
+                    params,
+                    body: Box::new(body),
+                })
+            }
             Token::Name(n) => {
                 self.next();
                 if self.at(&Token::LParen) {
                     self.next();
-                    let mut args = Vec::new();
-                    while !self.at(&Token::RParen) {
-                        args.push(self.parse_expr()?);
-                        if self.at(&Token::Comma) {
-                            self.next();
-                        } else {
-                            break;
-                        }
-                    }
-                    self.expect(&Token::RParen)?;
-                    Ok(Expr::Call { name: n, args })
+                    let (args, kwargs) = self.parse_args()?;
+                    Ok(Expr::Call {
+                        name: n,
+                        args,
+                        kwargs,
+                    })
                 } else {
                     Ok(Expr::Name(n))
                 }
             }
             Token::LParen => {
                 self.next();
-                let e = self.parse_expr()?;
-                self.expect(&Token::RParen)?;
-                Ok(e)
+                if self.at(&Token::RParen) {
+                    self.next();
+                    return Ok(Expr::Tuple(Vec::new()));
+                }
+                let first = self.parse_expr()?;
+                if self.at(&Token::Comma) {
+                    let mut items = vec![first];
+                    while self.at(&Token::Comma) {
+                        self.next();
+                        if self.at(&Token::RParen) {
+                            break;
+                        }
+                        items.push(self.parse_expr()?);
+                    }
+                    self.expect(&Token::RParen)?;
+                    Ok(Expr::Tuple(items))
+                } else {
+                    self.expect(&Token::RParen)?;
+                    Ok(first)
+                }
             }
             Token::LBracket => {
                 self.next();
-                let mut items = Vec::new();
-                while !self.at(&Token::RBracket) {
-                    items.push(self.parse_expr()?);
+                if self.at(&Token::RBracket) {
+                    self.next();
+                    return Ok(Expr::List(Vec::new()));
+                }
+                let first = self.parse_expr()?;
+                if self.at(&Token::KwFor) {
+                    self.next();
+                    let var = self.expect_name()?;
                     if self.at(&Token::Comma) {
+                        return Err(
+                            "tuple unpacking in a comprehension is not supported yet".to_string()
+                        );
+                    }
+                    self.expect(&Token::KwIn)?;
+                    let iter = self.parse_expr()?;
+                    let cond = if self.at(&Token::KwIf) {
                         self.next();
+                        Some(Box::new(self.parse_expr()?))
                     } else {
+                        None
+                    };
+                    self.expect(&Token::RBracket)?;
+                    return Ok(Expr::ListComp {
+                        elem: Box::new(first),
+                        var,
+                        iter: Box::new(iter),
+                        cond,
+                    });
+                }
+                let mut items = vec![first];
+                while self.at(&Token::Comma) {
+                    self.next();
+                    if self.at(&Token::RBracket) {
                         break;
                     }
+                    items.push(self.parse_expr()?);
                 }
                 self.expect(&Token::RBracket)?;
                 Ok(Expr::List(items))
             }
             Token::LBrace => {
                 self.next();
-                let mut pairs = Vec::new();
-                while !self.at(&Token::RBrace) {
-                    let k = self.parse_expr()?;
-                    self.expect(&Token::Colon)?;
-                    let v = self.parse_expr()?;
-                    pairs.push((k, v));
-                    if self.at(&Token::Comma) {
-                        self.next();
-                    } else {
-                        break;
-                    }
+                if self.at(&Token::RBrace) {
+                    self.next();
+                    return Ok(Expr::Dict(Vec::new()));
                 }
-                self.expect(&Token::RBrace)?;
-                Ok(Expr::Dict(pairs))
+                let first = self.parse_expr()?;
+                if self.at(&Token::Colon) {
+                    let mut pairs = Vec::new();
+                    self.next();
+                    let v = self.parse_expr()?;
+                    pairs.push((first, v));
+                    while self.at(&Token::Comma) {
+                        self.next();
+                        if self.at(&Token::RBrace) {
+                            break;
+                        }
+                        let k = self.parse_expr()?;
+                        self.expect(&Token::Colon)?;
+                        let val = self.parse_expr()?;
+                        pairs.push((k, val));
+                    }
+                    self.expect(&Token::RBrace)?;
+                    Ok(Expr::Dict(pairs))
+                } else {
+                    let mut items = vec![first];
+                    while self.at(&Token::Comma) {
+                        self.next();
+                        if self.at(&Token::RBrace) {
+                            break;
+                        }
+                        items.push(self.parse_expr()?);
+                    }
+                    self.expect(&Token::RBrace)?;
+                    Ok(Expr::Set(items))
+                }
             }
             other => Err(format!("unsupported expression starting with {:?}", other)),
         }
     }
+}
+
+fn parse_fstring(content: &str) -> Result<Expr, String> {
+    let chars: Vec<char> = content.chars().collect();
+    let mut parts: Vec<FStrPart> = Vec::new();
+    let mut lit = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '{' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                lit.push('{');
+                i += 2;
+                continue;
+            }
+            if !lit.is_empty() {
+                parts.push(FStrPart::Lit(std::mem::take(&mut lit)));
+            }
+            i += 1;
+            let start = i;
+            let mut depth = 0i32;
+            let mut quote: Option<char> = None;
+            let mut escaped = false;
+            let mut colon_at: Option<usize> = None;
+            let mut end: Option<usize> = None;
+            while i < chars.len() {
+                let ch = chars[i];
+                if let Some(q) = quote {
+                    if escaped {
+                        escaped = false;
+                    } else if ch == '\\' {
+                        escaped = true;
+                    } else if ch == q {
+                        quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                match ch {
+                    '\'' | '"' => {
+                        quote = Some(ch);
+                        i += 1;
+                    }
+                    '(' | '[' | '{' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    ')' | ']' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    '}' => {
+                        if depth == 0 {
+                            end = Some(i);
+                            break;
+                        }
+                        depth -= 1;
+                        i += 1;
+                    }
+                    ':' if depth == 0 && colon_at.is_none() => {
+                        colon_at = Some(i);
+                        i += 1;
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            let end = match end {
+                Some(e) => e,
+                None => return Err("f-string: missing '}'".to_string()),
+            };
+            let expr_end = colon_at.unwrap_or(end);
+            let expr_src: String = chars[start..expr_end].iter().collect();
+            let spec = colon_at.map(|ci| {
+                let s: String = chars[ci + 1..end].iter().collect();
+                s
+            });
+            let expr_src = expr_src.trim();
+            if expr_src.is_empty() {
+                return Err("f-string: empty expression in '{}'".to_string());
+            }
+            let toks = lexer::tokenize_expr(expr_src)?;
+            let mut p = Parser::new(toks);
+            let expr = p.parse_expr()?;
+            if !p.at(&Token::Eof) {
+                return Err(format!(
+                    "f-string: could not parse expression '{}'",
+                    expr_src
+                ));
+            }
+            parts.push(FStrPart::Expr { expr, spec });
+            i = end + 1;
+        } else if c == '}' {
+            if i + 1 < chars.len() && chars[i + 1] == '}' {
+                lit.push('}');
+                i += 2;
+            } else {
+                return Err("f-string: single '}' is not allowed".to_string());
+            }
+        } else {
+            lit.push(c);
+            i += 1;
+        }
+    }
+    if !lit.is_empty() {
+        parts.push(FStrPart::Lit(lit));
+    }
+    Ok(Expr::FStr(parts))
 }
