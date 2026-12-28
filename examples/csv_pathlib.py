@@ -19,9 +19,7 @@ def main():
     print("rows:", len(data))
     header = data[0]
     print("columns:", header[0], header[1])
-    scores = []
-    for row in data[1:]:
-        scores.append(float(row[1]))
+    scores = [float(row[1]) for row in data[1:]]
     print(f"mean: {statistics.mean(scores):.2f}")
     print("max score:", max(scores))
     print("first score:", data[1][1])

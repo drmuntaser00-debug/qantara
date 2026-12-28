@@ -467,8 +467,8 @@ impl<'a> Loader<'a> {
     }
 
     fn load_module(&mut self, name: &str) -> Result<Vec<Stmt>, String> {
-        if let Some(v) = self.cache.get(name) {
-            return Ok(v.clone());
+        if self.cache.contains_key(name) {
+            return Ok(Vec::new());
         }
         if self.loading.iter().any(|x| x == name) {
             return Err(format!("circular local import involving '{}'", name));
