@@ -1,0 +1,73 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
+}
+
+#[test]
+fn fixtures_match_python() {
+    let dir = fixture_dir();
+    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("fixtures folder")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().map(|x| x == "py").unwrap_or(false))
+        .collect();
+    entries.sort();
+    assert!(!entries.is_empty(), "no fixtures found");
+
+    let tmp = std::env::temp_dir().join(format!("qantara_test_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+
+    for py in entries {
+        let name = py.file_stem().unwrap().to_string_lossy().to_string();
+        let src = fs::read_to_string(&py).unwrap();
+        let rust = qantara::convert(&src).unwrap_or_else(|e| panic!("{}: convert failed: {}", name, e));
+        let rs_path = tmp.join(format!("{}.rs", name));
+        let bin_path = tmp.join(&name);
+        fs::write(&rs_path, &rust).unwrap();
+
+        let py_out = Command::new("python3")
+            .arg(&py)
+            .output()
+            .expect("python3 is required for the fixture tests");
+        assert!(
+            py_out.status.success(),
+            "{}: python3 failed: {}",
+            name,
+            String::from_utf8_lossy(&py_out.stderr)
+        );
+
+        let rc = Command::new("rustc")
+            .arg("--edition=2021")
+            .arg(&rs_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("rustc is required for the fixture tests");
+        assert!(
+            rc.status.success(),
+            "{}: rustc failed:\n{}\n--- generated ---\n{}",
+            name,
+            String::from_utf8_lossy(&rc.stderr),
+            rust
+        );
+
+        let rs_out = Command::new(&bin_path).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&rs_out.stdout),
+            String::from_utf8_lossy(&py_out.stdout),
+            "{}: output differs from python\n--- generated ---\n{}",
+            name,
+            rust
+        );
+    }
+}
+
+#[test]
+fn rejects_out_of_scope_code() {
+    assert!(qantara::convert("x = [1, \"a\"]\n").is_err());
+    assert!(qantara::convert("class A:\n    pass\n").is_err());
+    assert!(qantara::convert("x = f(1)\n").is_err());
+}
