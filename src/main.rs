@@ -93,33 +93,24 @@ fn main() {
     let result = if path == "-" {
         qantara::convert(&src)
     } else {
-        qantara::convert_project(&src, Path::new(&path))
+        qantara::convert_file(&src, Path::new(&path))
     };
     match result {
-        Ok(stmts) => {
-            let code = match qantara::codegen::generate(&stmts) {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("error: {}", e);
+        Ok(code) => match out_path {
+            Some(p) => {
+                if Path::new(&p).is_dir() {
+                    eprintln!(
+                        "error: -o expects a .rs file, not a directory: qantara merges everything into one Rust file"
+                    );
+                    process::exit(2);
+                }
+                if let Err(e) = fs::write(&p, code) {
+                    eprintln!("cannot write {}: {}", p, e);
                     process::exit(1);
                 }
-            };
-            match out_path {
-                Some(p) => {
-                    if Path::new(&p).is_dir() {
-                        eprintln!(
-                            "error: -o expects a .rs file, not a directory: qantara merges everything into one Rust file"
-                        );
-                        process::exit(2);
-                    }
-                    if let Err(e) = fs::write(&p, code) {
-                        eprintln!("cannot write {}: {}", p, e);
-                        process::exit(1);
-                    }
-                }
-                None => print!("{}", code),
             }
-        }
+            None => print!("{}", code),
+        },
         Err(e) => {
             eprintln!("error: {}", e);
             process::exit(1);
