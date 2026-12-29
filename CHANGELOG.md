@@ -1,5 +1,16 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.18.0 — 2026-12-29
+
+- الشريحة الرابعة من IR: الأصناف والدوال والمولّدات وlambda بقت عقد IR حقيقية:
+  - `IrStmt::ClassDef(IrClassDef)` مع عناصر الجسم (`IrClassItem`: حقول dataclass، ثوابت الصنف، طرق `IrMethod` بمعاملات `IrParam` وقيم افتراضية و`*args`/`**kwargs` وkeyword-only وdecorators static/property)، والـdocstring، و`field_inits` بترتيبها، وflag الـ`@dataclass`. `@lru_cache` المحلل يختزله لدالة عادية زي المسار القديم فمفيش أثر للمولّد.
+  - `IrStmt::FuncDef(IrFuncDef)` للدوال العلوية، و`IrStmt::Yield` للمولّدات، و`IrExprKind::Lambda` للتعبيرات lambda (مع إعادة بناء AST لمسار sorted(key=)/map/filter المطابق بالبايت).
+- `src/ir/lower.rs`: تحويل الأصناف وطرقها بأجسام محوَّلة لـIR بإضافة `self` وبارامترات الطريقة للأنواع، وتهيئات الحقول ببيئة `__init__`، والدوال العلوية بمعاملاتها، وyield وlambda، مع اختبارات وحدة جديدة للصنف/الطريقة/decorators والقيم الافتراضية وlambda وFuncDef المولّد.
+- `src/codegen/func.rs` و`src/codegen/ir_emit.rs`: إصدار الأصناف والطرق والدوال والمولّدات وyield وlambda من IR بنفس نص `codegen/func.rs` القديم بالضبط (نفس الأسماء المؤقتة وترتيب الطرق والوراثة و`__super_*`)، مع `gen_class_ir` و`gen_lowered_stmt`؛ المعالجة لكل جملة على حدة مطابقة للمسار القديم.
+- `src/ir/opt.rs`: المحسّن بيمشي جوه أجسام الطرق والدوال (طي/إزالة جملة جملة من غير قص بين الجمل)، و`Yield`/`Lambda`/`FuncDef`/`ClassDef` عقد جديدة في `optimize_stmt`/`optimize_expr`.
+- لسه على المسار القديم (`Legacy`): الدوال المحلية غير العلوية (جوه دوال)، و`with` بوضع غير حرفي. المولّدات (yield) اتنقلت لـIR بنجاح.
+- كل الـfixtures (68) + الأخطاء + multifile + package_demo + 200 موديول صناعي و`tests/golden/INDEX.md` مطابقة بالبايت بدون أي تغيير، واختبارات الوحدة 31 والإجمالي 68 اختبار كلهم ناجحين، وCI أخضر (test + bench)، وCargo.toml/Cargo.lock إلى 0.18.0.
+
 ## v0.17.0 — 2026-12-29
 
 - الشريحة الثالثة من طبقة IR: الجمل المتبقية الكبيرة بقت عقد IR حقيقية بدل `Legacy`:

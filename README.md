@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.17.0. التحويل يمر بثلاث مراحل:
+نسخة v0.18.0. التحويل يمر بثلاث مراحل:
 
 1. تحليل Python إلى شجرة الكود (AST) عبر lexer و parser خاصين بالأداة (بدون تبعيات خارجية)
 2. استنتاج الأنواع وبناء بيئة الرموز (دوال، أصناف، ثوابت الأصناف، وحدات مستوردة، حزم محلية)
@@ -28,15 +28,15 @@
 | `src/codegen/mod.rs` | حالة التوليد `Gen` والدالة العامة `generate` |
 | `src/codegen/stmt.rs` | توليد الجمل (`if`, `for`, `while`, `try`, `match`, ...) |
 | `src/codegen/expr.rs` | توليد التعبيرات وطرق الأنواع |
-| `src/codegen/func.rs` | توليد الدوال والأصناف |
+| `src/codegen/func.rs` | توليد الأصناف من IR: البنية والمُنشئ والطرق والوراثة و`__super_*` بنفس المسار القديم |
 | `src/codegen/builtins.rs` | الدوال المدمجة (`len`, `sorted`, `map`, ...) |
 | `src/codegen/lib_std.rs` | استدعاءات وخصائص المكتبات القياسية |
 | `src/codegen/runtime.rs` | الدوال المساعدة الثابتة المضمّنة في الكود المولّد |
 | `src/codegen/helpers.rs` | اختيار الدوال المساعدة الحيّة: تحليل نص المكتبة المساعدة إلى عناصر وحساب إغلاق الاعتماديات وإخراج المستخدم فقط |
-| `src/ir/mod.rs` | طبقة التمثيل الوسيط: عقد `IrExpr` و`IrStmt` المكتوبة الأنواع مع بديل `Legacy`؛ تغطي الآن النداءات والطرق والخصائص والفهرسة والشرائح والمقارنات وboolop وf-strings وlist comprehensions و`+=` و`for-in`، وجمل `Try` (مع `IrExceptHandler`) و`With` و`Match` (مع `IrMatchCase`) و`Raise` و`Assert` |
-| `src/ir/lower.rs` | تحويل AST → IR مع الأنواع المحلولة لكل عقدة (تعبيرات، إسناد، `+=`، شروط، حلقات range وfor-in، return، جمل نداء، try/except/else/finally، raise، assert، with open، match/case مع حراساتها) |
-| `src/ir/opt.rs` | محسّن IR: طيّ الثوابت الحرفية وإزالة `if` الحرفي و`while False` والكود الميت (مستوى `basic`)، ويمشي داخل try/with/match/work على أجسامها |
-| `src/codegen/ir_emit.rs` | توليد Rust من IR (بما فيه try/with/match/raise/assert) مع رجوع تلقائي للمسار القديم لغير المدعوم (أصناف، مولدات yield، دوال محلية، lambda)، وناتج مطابق بالبايت للمسار القديم |
+| `src/ir/mod.rs` | طبقة التمثيل الوسيط: عقد `IrExpr` و`IrStmt` المكتوبة الأنواع مع بديل `Legacy`؛ تغطي الآن النداءات والطرق والخصائص والفهرسة والشرائح والمقارنات وboolop وf-strings وlist comprehensions و`+=` و`for-in`، وجمل `Try` (مع `IrExceptHandler`) و`With` و`Match` (مع `IrMatchCase`) و`Raise` و`Assert`، والأصناف (`IrClassDef` مع `IrClassItem` و`IrMethod` و`IrParam`) والدوال (`IrFuncDef`) و`Yield` و`Lambda` |
+| `src/ir/lower.rs` | تحويل AST → IR مع الأنواع المحلولة لكل عقدة (تعبيرات، إسناد، `+=`، شروط، حلقات range وfor-in، return، جمل نداء، try/except/else/finally، raise، assert، with open، match/case مع حراساتها، أصناف وطرق بأجسامها وdecorators وقيم افتراضية و*args/**kwargs، دوال علوية ومولّدات وyield، lambda) |
+| `src/ir/opt.rs` | محسّن IR: طيّ الثوابت الحرفية وإزالة `if` الحرفي و`while False` والكود الميت (مستوى `basic`)، ويمشي داخل try/with/match/work على أجسامها وأجسام الطرق والدوال |
+| `src/codegen/ir_emit.rs` | توليد Rust من IR (بما فيه try/with/match/raise/assert والأصناف والدوال والمولّدات وyield وlambda) مع رجوع تلقائي للمسار القديم لغير المدعوم (دوال محلية، with بوضع غير حرفي)، وناتج مطابق بالبايت للمسار القديم |
 | `src/project.rs` | دمج المشاريع متعددة الملفات |
 | `src/diag.rs` | التشخيصات المنظمة |
 | `src/mcp.rs` و`src/http.rs` و`src/json.rs` | خادم MCP وHTTP |
@@ -312,11 +312,18 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 - try/except مبني على catch_unwind حول كتل try، فيلتقط ما يُرفع داخل الكتلة فقط ولا يلتقط abort.
 - match/case يدعم الأنماط الحرفية و`_` والتقاط متغير (لازم يكون آخر حالة) و`1 | 2` والحارس `if`؛ أنماط التسلسل/الأصناف/القاموس وأنماط `None` مرفوضة برسالة واضحة، ونوع النمط لازم يطابق نوع الموضوع.
 - الوسائط الافتراضية والـ `*args` في الدوال العلوية فقط (لا في طرق الأصناف)، وقيم الافتراضي حروف بسيطة (int/float/str/bool)، ونوع `*args` واحد يُستنتج من مواضع النداء.
-- غير معالَج بعد: big ints، async/await، decorators مخصصة (المدعوم: @staticmethod/@property/@dataclass/@lru_cache)، أنماط match المتقدمة. في طبقة IR لسه الأصناف ومولدات yield والدوال المحلية وlambda على المسار القديم (`Legacy`)، وwith بعدة عناصر غير مدعومة في المحلل أصلًا.
+- غير معالَج بعد: big ints، async/await، decorators مخصصة (المدعوم: @staticmethod/@property/@dataclass/@lru_cache)، أنماط match المتقدمة. في طبقة IR لسه الدوال المحلية جوه الدوال و`with` بوضع غير حرفي على المسار القديم (`Legacy`)، وwith بعدة عناصر غير مدعومة في المحلل أصلًا.
 
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.18.0
+
+- الشريحة الرابعة من IR: `IrStmt::ClassDef(IrClassDef)` بعناصر الجسم (حقول dataclass، ثوابت الصنف، طرق `IrMethod` بمعاملات `IrParam` وقيم افتراضية و`*args`/`**kwargs` وdecorators static/property)، والـdocstring، وتهيئات الحقول، و`IrStmt::FuncDef(IrFuncDef)` للدوال العلوية، و`IrStmt::Yield` للمولّدات، و`IrExprKind::Lambda` للتعبيرات lambda.
+- `src/ir/lower.rs` بيحوّلها مع أنواعها (`self` والبارامترات للطرق، بارامترات `__init__` لتهيئات الحقول) + اختبارات وحدة جديدة للصنف والطرق والقيم الافتراضية وlambda والدوال المولّدة.
+- `src/codegen/func.rs` و`src/codegen/ir_emit.rs` بيصدرونها من IR بنفس نص المسار القديم بالبايت (نفس الأسماء المؤقتة وترتيب الطرق والوراثة و`__super_*`)، والمحسّن بيمشي جوه أجسام الطرق والدوال.
+- لسه `Legacy`: الدوال المحلية جوه الدوال و`with` بوضع غير حرفي. كل الـfixtures والـgolden كما هي، و68 اختبار كلهم ناجحين، وCI أخضر، وCargo إلى 0.18.0.
 
 ## ما الجديد في v0.17.0
 
