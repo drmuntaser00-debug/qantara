@@ -282,7 +282,7 @@ fn http_transport_initialize_list_convert_and_health() {
     );
     let (status, _, body) = http_roundtrip(port, &health_req);
     assert_eq!(status, 200, "health status");
-    assert_eq!(body.trim(): "ok");
+    assert_eq!(body.trim(), "ok");
 
     // GET /mcp -> 405
     let get_mcp = format!(
