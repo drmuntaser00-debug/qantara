@@ -1,6 +1,6 @@
 use crate::ast::{BinOp, Stmt, UnOp};
 use crate::ir::{IrExpr, IrExprKind, IrStmt, Lowerer};
-use crate::types::{module_attr_ty, Ty};
+use crate::types::{elem_type_of_iter, module_attr_ty, Ty};
 
 use super::*;
 
@@ -56,8 +56,13 @@ impl Gen {
         match s {
             IrStmt::Legacy(st) => self.gen_stmt_legacy(st),
             IrStmt::Assign { name, value } => {
-                if let IrExprKind::Legacy(ast) = &value.kind {
-                    if self.try_gen_partial(name, ast)? {
+                let partial_ast = match &value.kind {
+                    IrExprKind::Legacy(ast) => Some((**ast).clone()),
+                    IrExprKind::Call { .. } => value.to_ast(),
+                    _ => None,
+                };
+                if let Some(ast) = partial_ast {
+                    if self.try_gen_partial(name, &ast)? {
                         return Ok(());
                     }
                 }
@@ -82,6 +87,15 @@ impl Gen {
                     self.line(&format!("let mut {}: {} = {};", name, ty.rust(), val));
                 }
                 Ok(())
+            }
+            IrStmt::AugAssign { target, op, value } => {
+                let target_ast = target.to_ast().ok_or_else(|| {
+                    "internal IR: augmented assignment target cannot be reconstructed".to_string()
+                })?;
+                let value_ast = value.to_ast().ok_or_else(|| {
+                    "internal IR: augmented assignment value cannot be reconstructed".to_string()
+                })?;
+                self.gen_aug_assign(&target_ast, *op, &value_ast)
             }
             IrStmt::If {
                 cond,
@@ -198,6 +212,54 @@ impl Gen {
                 }
                 Ok(())
             }
+            IrStmt::ForIn { vars, iter, body } => {
+                let ity = self.ir_ty(iter)?;
+                let iter_ast = iter.to_ast().ok_or_else(|| {
+                    "internal IR: for loop iterable cannot be reconstructed".to_string()
+                })?;
+                let vec_code = self.to_vec_expr(&iter_ast, &ity)?;
+                let elem = elem_type_of_iter(&ity)
+                    .ok_or_else(|| "for loop: unsupported iterable type".to_string())?;
+                let old_vars: Vec<(String, Option<Ty>)> = vars
+                    .iter()
+                    .map(|v| (v.clone(), self.env.get(v).cloned()))
+                    .collect();
+                if vars.len() == 1 {
+                    self.env.insert(vars[0].clone(), elem);
+                    self.line(&format!("for {} in {} {{", vars[0], vec_code));
+                    self.block_ir(body)?;
+                    self.line("}");
+                } else {
+                    let ts = match &elem {
+                        Ty::Tuple(ts) if ts.len() == vars.len() => ts.clone(),
+                        _ => {
+                            return Err(
+                                "tuple unpacking in a for loop needs a list of tuples with the same length"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    for (v, t) in vars.iter().zip(ts.iter()) {
+                        self.env.insert(v.clone(), t.clone());
+                    }
+                    let pat: Vec<String> =
+                        vars.iter().map(|v| format!("mut {}", v)).collect();
+                    self.line(&format!("for ({}) in {} {{", pat.join(", "), vec_code));
+                    self.block_ir(body)?;
+                    self.line("}");
+                }
+                for (v, old) in old_vars {
+                    match old {
+                        Some(t) => {
+                            self.env.insert(v, t);
+                        }
+                        None => {
+                            self.env.remove(&v);
+                        }
+                    }
+                }
+                Ok(())
+            }
             IrStmt::Return(opt) => match opt {
                 Some(e) => {
                     let t = self.ir_ty(e)?;
@@ -234,22 +296,41 @@ impl Gen {
                 self.line("// pass");
                 Ok(())
             }
-            IrStmt::Expr(e) => {
-                if let IrExprKind::Legacy(ast) = &e.kind {
-                    self.gen_expr_stmt(ast)
-                } else {
+            IrStmt::Expr(e) => match &e.kind {
+                IrExprKind::Legacy(ast) => self.gen_expr_stmt(ast),
+                IrExprKind::Call { .. } | IrExprKind::MethodCall { .. } => {
+                    let ast = e.to_ast().ok_or_else(|| {
+                        "internal IR: expression statement cannot be reconstructed".to_string()
+                    })?;
+                    self.gen_expr_stmt(&ast)
+                }
+                _ => {
                     let _t = self.ir_ty(e)?;
                     let code = self.gen_expr_ir(e)?;
                     self.line(&format!("let _ = {};", code));
                     Ok(())
                 }
-            }
+            },
         }
     }
 
     pub(crate) fn gen_expr_ir(&mut self, e: &IrExpr) -> Result<String, String> {
         match &e.kind {
             IrExprKind::Legacy(ast) => self.gen_expr(ast),
+            IrExprKind::BoolOp { .. }
+            | IrExprKind::Compare { .. }
+            | IrExprKind::Call { .. }
+            | IrExprKind::MethodCall { .. }
+            | IrExprKind::Attr { .. }
+            | IrExprKind::Index { .. }
+            | IrExprKind::Slice { .. }
+            | IrExprKind::FStr(_)
+            | IrExprKind::ListComp { .. } => {
+                let ast = e.to_ast().ok_or_else(|| {
+                    "internal IR: expression cannot be reconstructed".to_string()
+                })?;
+                self.gen_expr(&ast)
+            }
             IrExprKind::Int(n) => Ok(format!("{}", n)),
             IrExprKind::Float(f) => Ok(format!("{:?}", f)),
             IrExprKind::Str(s) => Ok(format!("String::from({:?})", s)),
