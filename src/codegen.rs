@@ -115,6 +115,29 @@ fn stmt_has_try(s: &Stmt) -> bool {
     }
 }
 
+fn is_num_arith(t: &Ty) -> bool {
+    matches!(t, Ty::Int | Ty::Float | Ty::Bool)
+}
+
+fn as_f64_code(ty: &Ty, code: &str) -> String {
+    match ty {
+        Ty::Float => format!("(({}) as f64)", code),
+        Ty::Bool => format!("((({}) as i64) as f64)", code),
+        _ => format!("(({}) as f64)", code),
+    }
+}
+
+fn arith_kind_int(t: &Ty) -> bool {
+    matches!(t, Ty::Int | Ty::Bool)
+}
+
+fn as_i64_code(ty: &Ty, code: &str) -> String {
+    match ty {
+        Ty::Bool => format!("(({}) as i64)", code),
+        _ => format!("({})", code),
+    }
+}
+
 fn bin_sym(op: BinOp) -> &'static str {
     match op {
         BinOp::Add => "+",
@@ -1525,7 +1548,12 @@ impl Gen {
                 if *vty != Ty::Int {
                     return Err("integer augmented assignment needs an int".to_string());
                 }
-                Ok(format!("({} {} {})", cur_code, bin_sym(op), rhs))
+                let helper = match op {
+                    BinOp::Add => "__qadd",
+                    BinOp::Sub => "__qsub",
+                    _ => "__qmul",
+                };
+                Ok(format!("{}({}, {})", helper, cur_code, rhs))
             }
             (Ty::Int, BinOp::FloorDiv) => {
                 if *vty != Ty::Int {
@@ -1563,7 +1591,11 @@ impl Gen {
                 } else {
                     format!("({})", rhs)
                 };
-                Ok(format!("({} {} {})", cur_code, bin_sym(op), r))
+                if op == BinOp::Div {
+                    Ok(format!("__qdiv({}, {})", cur_code, r))
+                } else {
+                    Ok(format!("({} {} {})", cur_code, bin_sym(op), r))
+                }
             }
             (Ty::Float, BinOp::Pow) => {
                 if !vty.numeric() {
@@ -2064,16 +2096,32 @@ impl Gen {
                         } else if lt == Ty::Path && rt == Ty::Path {
                             Ok(format!("__qpath_div(&({}), &(({}).__str()))", a, b))
                         } else {
-                            Ok(format!("((({} as f64) / ({} as f64)))", a, b))
+                            Ok(format!(
+                                "__qdiv({}, {})",
+                                as_f64_code(&lt, &a),
+                                as_f64_code(&rt, &b)
+                            ))
                         }
                     }
-                    BinOp::FloorDiv => Ok(format!("__qfloordiv({}, {})", a, b)),
+                    BinOp::FloorDiv => Ok(format!(
+                        "__qfloordiv({}, {})",
+                        as_i64_code(&lt, &a),
+                        as_i64_code(&rt, &b)
+                    )),
                     BinOp::Pow => {
                         let out_ty = self.expr_ty(e)?;
                         if out_ty == Ty::Float {
-                            Ok(format!("(({} as f64).powf({} as f64))", a, b))
+                            Ok(format!(
+                                "(({}).powf({}))",
+                                as_f64_code(&lt, &a),
+                                as_f64_code(&rt, &b)
+                            ))
                         } else {
-                            Ok(format!("__qpow({}, {})", a, b))
+                            Ok(format!(
+                                "__qpow({}, {})",
+                                as_i64_code(&lt, &a),
+                                as_i64_code(&rt, &b)
+                            ))
                         }
                     }
                     BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor => {
@@ -2100,10 +2148,18 @@ impl Gen {
                                 _ => return Err("% formatting needs a literal string on the left".to_string()),
                             };
                             self.emit_percent_format(&tmpl, r)
-                        } else if lt == Ty::Int && rt == Ty::Int {
-                            Ok(format!("__qmod({}, {})", a, b))
+                        } else if arith_kind_int(&lt) && arith_kind_int(&rt) {
+                            Ok(format!(
+                                "__qmod({}, {})",
+                                as_i64_code(&lt, &a),
+                                as_i64_code(&rt, &b)
+                            ))
                         } else {
-                            Ok(format!("__qmodf({} as f64, {} as f64)", a, b))
+                            Ok(format!(
+                                "__qmodf({}, {})",
+                                as_f64_code(&lt, &a),
+                                as_f64_code(&rt, &b)
+                            ))
                         }
                     }
                     BinOp::Add => {
@@ -2124,15 +2180,22 @@ impl Gen {
                             Ok(format!("__qdt_add({}, {})", b, a))
                         } else if lt == Ty::TimeDelta && rt == Ty::TimeDelta {
                             Ok(format!("__qtd_add({}, {})", a, b))
-                        } else {
-                            let sym = bin_sym(*op);
-                            if lt == Ty::Int && rt == Ty::Float {
-                                Ok(format!("(({} as f64) {} {})", a, sym, b))
-                            } else if lt == Ty::Float && rt == Ty::Int {
-                                Ok(format!("({} {} ({} as f64))", a, sym, b))
+                        } else if is_num_arith(&lt) && is_num_arith(&rt) {
+                            if lt == Ty::Float || rt == Ty::Float {
+                                Ok(format!(
+                                    "({} + {})",
+                                    as_f64_code(&lt, &a),
+                                    as_f64_code(&rt, &b)
+                                ))
                             } else {
-                                Ok(format!("({} {} {})", a, sym, b))
+                                Ok(format!(
+                                    "__qadd({}, {})",
+                                    as_i64_code(&lt, &a),
+                                    as_i64_code(&rt, &b)
+                                ))
                             }
+                        } else {
+                            Err(format!("unsupported binary + between {:?} and {:?}", lt, rt))
                         }
                     }
                     BinOp::Sub => {
@@ -2151,15 +2214,22 @@ impl Gen {
                             Ok(format!("__qdt_sub_td({}, {})", a, b))
                         } else if lt == Ty::TimeDelta && rt == Ty::TimeDelta {
                             Ok(format!("__qtd_sub({}, {})", a, b))
-                        } else {
-                            let sym = "-";
-                            if lt == Ty::Int && rt == Ty::Float {
-                                Ok(format!("(({} as f64) {} {})", a, sym, b))
-                            } else if lt == Ty::Float && rt == Ty::Int {
-                                Ok(format!("({} {} ({} as f64))", a, sym, b))
+                        } else if is_num_arith(&lt) && is_num_arith(&rt) {
+                            if lt == Ty::Float || rt == Ty::Float {
+                                Ok(format!(
+                                    "({} - {})",
+                                    as_f64_code(&lt, &a),
+                                    as_f64_code(&rt, &b)
+                                ))
                             } else {
-                                Ok(format!("({} {} {})", a, sym, b))
+                                Ok(format!(
+                                    "__qsub({}, {})",
+                                    as_i64_code(&lt, &a),
+                                    as_i64_code(&rt, &b)
+                                ))
                             }
+                        } else {
+                            Err(format!("unsupported binary - between {:?} and {:?}", lt, rt))
                         }
                     }
                     BinOp::Mul => {
@@ -2173,27 +2243,51 @@ impl Gen {
                             Ok(format!("__qlist_repeat(&({}), {})", b, a))
                         } else if lt == Ty::TimeDelta && rt == Ty::Int {
                             Ok(format!("__qtd_mul({}, {})", a, b))
-                        } else {
-                            let sym = "*";
-                            if lt == Ty::Int && rt == Ty::Float {
-                                Ok(format!("(({} as f64) {} {})", a, sym, b))
-                            } else if lt == Ty::Float && rt == Ty::Int {
-                                Ok(format!("({} {} ({} as f64))", a, sym, b))
+                        } else if is_num_arith(&lt) && is_num_arith(&rt) {
+                            if lt == Ty::Float || rt == Ty::Float {
+                                Ok(format!(
+                                    "({} * {})",
+                                    as_f64_code(&lt, &a),
+                                    as_f64_code(&rt, &b)
+                                ))
                             } else {
-                                Ok(format!("({} {} {})", a, sym, b))
+                                Ok(format!(
+                                    "__qmul({}, {})",
+                                    as_i64_code(&lt, &a),
+                                    as_i64_code(&rt, &b)
+                                ))
                             }
+                        } else {
+                            Err(format!("unsupported binary * between {:?} and {:?}", lt, rt))
                         }
                     }
                 }
             }
             Expr::BoolOp { op, l, r } => {
-                let a = self.gen_cond(l)?;
-                let b = self.gen_cond(r)?;
+                let out_ty = self.expr_ty(e)?;
                 let sym = match op {
                     BoolOp::And => "&&",
                     BoolOp::Or => "||",
                 };
-                Ok(format!("({} {} {})", a, sym, b))
+                if out_ty == Ty::Bool {
+                    let a = self.gen_cond(l)?;
+                    let b = self.gen_cond(r)?;
+                    Ok(format!("({} {} {})", a, sym, b))
+                } else {
+                    let a = self.gen_expr(l)?;
+                    let b = self.gen_expr(r)?;
+                    let lv = self.fresh("__lv");
+                    match op {
+                        BoolOp::And => Ok(format!(
+                            "{{ let {} = ({}); if __qtruthy(&{}) {{ ({}) }} else {{ {} }} }}",
+                            lv, a, lv, b, lv
+                        )),
+                        BoolOp::Or => Ok(format!(
+                            "{{ let {} = ({}); if __qtruthy(&{}) {{ {} }} else {{ ({}) }} }}",
+                            lv, a, lv, lv, b
+                        )),
+                    }
+                }
             }
             Expr::Unary { op, e } => match op {
                 UnOp::Not => {
@@ -2201,8 +2295,13 @@ impl Gen {
                     Ok(format!("(!({}))", v))
                 }
                 UnOp::Neg => {
+                    let t = self.expr_ty(e)?;
                     let v = self.gen_expr(e)?;
-                    Ok(format!("(-({}))", v))
+                    match t {
+                        Ty::Bool => Ok(format!("(-(({}) as i64))", v)),
+                        Ty::Int => Ok(format!("__qneg({})", v)),
+                        _ => Ok(format!("(-({}))", v)),
+                    }
                 }
             },
             Expr::Compare { op, l, r } => self.gen_compare(*op, l, r),
@@ -2733,7 +2832,7 @@ impl Gen {
                 let t = self.expr_ty(&args[0])?;
                 let a = self.gen_expr(&args[0])?;
                 match t {
-                    Ty::Int => Ok(format!("((({}) as i64).abs())", a)),
+                    Ty::Int => Ok(format!("__qabs({})", a)),
                     _ => Ok(format!("((({}) as f64).abs())", a)),
                 }
             }
@@ -2745,7 +2844,28 @@ impl Gen {
                     Ty::Set(inner) => (*inner).clone(),
                     _ => return Err("sum() needs a list of numbers".to_string()),
                 };
-                if args.len() == 2 {
+                if inner == Ty::Int || inner == Ty::Bool {
+                    let elem_cast = if inner == Ty::Bool {
+                        "if *__x { 1i64 } else { 0i64 }"
+                    } else {
+                        "*__x"
+                    };
+                    if args.len() == 2 {
+                        let st = self.gen_expr(&args[1])?;
+                        Ok(format!(
+                            "({a}).iter().fold((({st}) as i64), |__acc, __x| __qadd(__acc, {elem_cast}))",
+                            a = a,
+                            st = st,
+                            elem_cast = elem_cast
+                        ))
+                    } else {
+                        Ok(format!(
+                            "({a}).iter().fold(0i64, |__acc, __x| __qadd(__acc, {elem_cast}))",
+                            a = a,
+                            elem_cast = elem_cast
+                        ))
+                    }
+                } else if args.len() == 2 {
                     let st = self.gen_expr(&args[1])?;
                     Ok(format!(
                         "(({}) + ({a}).iter().sum::<{it}>())",
@@ -4961,28 +5081,101 @@ fn __qinsert_idx(len: usize, i: i64) -> usize {
     }
 }
 
+fn __qadd(a: i64, b: i64) -> i64 {
+    match a.checked_add(b) {
+        Some(v) => v,
+        None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+    }
+}
+
+fn __qsub(a: i64, b: i64) -> i64 {
+    match a.checked_sub(b) {
+        Some(v) => v,
+        None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+    }
+}
+
+fn __qmul(a: i64, b: i64) -> i64 {
+    match a.checked_mul(b) {
+        Some(v) => v,
+        None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+    }
+}
+
+fn __qneg(a: i64) -> i64 {
+    match a.checked_neg() {
+        Some(v) => v,
+        None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+    }
+}
+
+fn __qabs(a: i64) -> i64 {
+    match a.checked_abs() {
+        Some(v) => v,
+        None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+    }
+}
+
+fn __qdiv(a: f64, b: f64) -> f64 {
+    if b == 0.0 {
+        __qraise("ZeroDivisionError", "float division by zero".to_string());
+    }
+    a / b
+}
+
 fn __qfloordiv(a: i64, b: i64) -> i64 {
-    if b == 0 { panic!("division by zero"); }
-    let q = a / b;
-    let r = a % b;
-    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+    if b == 0 {
+        __qraise("ZeroDivisionError", "integer division or modulo by zero".to_string());
+    }
+    let q = match a.checked_div(b) {
+        Some(v) => v,
+        None => __qraise("OverflowError", "integer division overflow".to_string()),
+    };
+    let r = a.checked_rem(b).unwrap_or(0);
+    if r != 0 && ((r < 0) != (b < 0)) {
+        match q.checked_sub(1) {
+            Some(v) => v,
+            None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+        }
+    } else {
+        q
+    }
 }
 
 fn __qmod(a: i64, b: i64) -> i64 {
-    if b == 0 { panic!("modulo by zero"); }
-    let r = a % b;
-    if r != 0 && ((r < 0) != (b < 0)) { r + b } else { r }
+    if b == 0 {
+        __qraise("ZeroDivisionError", "integer division or modulo by zero".to_string());
+    }
+    let r = a.checked_rem(b).unwrap_or(0);
+    if r != 0 && ((r < 0) != (b < 0)) {
+        match r.checked_add(b) {
+            Some(v) => v,
+            None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+        }
+    } else {
+        r
+    }
 }
 
 fn __qmodf(a: f64, b: f64) -> f64 {
-    if b == 0.0 { panic!("modulo by zero"); }
+    if b == 0.0 {
+        __qraise("ZeroDivisionError", "float modulo".to_string());
+    }
     let r = a % b;
     if r != 0.0 && ((r < 0.0) != (b < 0.0)) { r + b } else { r }
 }
 
 fn __qpow(a: i64, b: i64) -> i64 {
-    if b < 0 { panic!("negative exponent for integer power"); }
-    a.pow(b as u32)
+    if b < 0 {
+        __qraise("ValueError", "negative exponent for integer power".to_string());
+    }
+    if b > u32::MAX as i64 {
+        __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string());
+    }
+    match a.checked_pow(b as u32) {
+        Some(v) => v,
+        None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+    }
 }
 
 fn __qslice(len: usize, start: Option<i64>, stop: Option<i64>, step: Option<i64>) -> Vec<usize> {

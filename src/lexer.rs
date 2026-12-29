@@ -246,9 +246,16 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
                     .map_err(|_| format!("line {}: bad number {}", ln, text))?;
                 out.push(Token::Float(v));
             } else {
-                let v: i64 = text
-                    .parse()
-                    .map_err(|_| format!("line {}: bad number {}", ln, text))?;
+                let v: i64 = text.parse().map_err(|_| {
+                    if text.chars().all(|c| c.is_ascii_digit()) {
+                        format!(
+                            "line {}: integer literal {} does not fit in i64; big integers are not supported yet",
+                            ln, text
+                        )
+                    } else {
+                        format!("line {}: bad number {}", ln, text)
+                    }
+                })?;
                 out.push(Token::Int(v));
             }
             continue;

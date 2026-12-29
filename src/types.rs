@@ -584,6 +584,14 @@ fn infer_lambda_body(
     infer_ty(body, &lenv, funcs, classes, modules)
 }
 
+fn arith_kind(t: &Ty) -> Option<Ty> {
+    match t {
+        Ty::Int | Ty::Bool => Some(Ty::Int),
+        Ty::Float => Some(Ty::Float),
+        _ => None,
+    }
+}
+
 pub fn infer_ty(
     e: &Expr,
     env: &HashMap<String, Ty>,
@@ -651,23 +659,23 @@ pub fn infer_ty(
                 BinOp::Div => {
                     if a == Ty::Path && (b == Ty::Str || b == Ty::Path) {
                         Ok(Ty::Path)
-                    } else if a.numeric() && b.numeric() {
+                    } else if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
                         Ok(Ty::Float)
                     } else {
                         Err("division needs numbers".to_string())
                     }
                 }
                 BinOp::FloorDiv => {
-                    if a == Ty::Int && b == Ty::Int {
+                    if let (Some(Ty::Int), Some(Ty::Int)) = (arith_kind(&a), arith_kind(&b)) {
                         Ok(Ty::Int)
-                    } else if a.numeric() && b.numeric() {
+                    } else if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
                         Err("floor division // is only supported for ints".to_string())
                     } else {
                         Err("floor division needs numbers".to_string())
                     }
                 }
                 BinOp::Pow => {
-                    if a.numeric() && b.numeric() {
+                    if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
                         if a == Ty::Float || b == Ty::Float {
                             Ok(Ty::Float)
                         } else {
@@ -680,7 +688,7 @@ pub fn infer_ty(
                 BinOp::Add => {
                     if a == Ty::Str && b == Ty::Str {
                         Ok(Ty::Str)
-                    } else if a.numeric() && b.numeric() {
+                    } else if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
                         if a == Ty::Float || b == Ty::Float {
                             Ok(Ty::Float)
                         } else {
@@ -720,7 +728,7 @@ pub fn infer_ty(
                         Ok(a)
                     } else if a == Ty::TimeDelta && b == Ty::TimeDelta {
                         Ok(Ty::TimeDelta)
-                    } else if a.numeric() && b.numeric() {
+                    } else if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
                         if a == Ty::Float || b == Ty::Float {
                             Ok(Ty::Float)
                         } else {
@@ -731,7 +739,7 @@ pub fn infer_ty(
                     }
                 }
                 BinOp::Mul => {
-                    if a.numeric() && b.numeric() {
+                    if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
                         if a == Ty::Float || b == Ty::Float {
                             Ok(Ty::Float)
                         } else {
@@ -758,14 +766,14 @@ pub fn infer_ty(
                     }
                 }
                 BinOp::Mod => {
-                    if a == Ty::Int && b == Ty::Int {
+                    if let (Some(Ty::Int), Some(Ty::Int)) = (arith_kind(&a), arith_kind(&b)) {
                         Ok(Ty::Int)
                     } else if a == Ty::Str {
                         if b == Ty::Unit {
                             return Err("% formatting needs a value on the right".to_string());
                         }
                         Ok(Ty::Str)
-                    } else if a.numeric() && b.numeric() {
+                    } else if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
                         Ok(Ty::Float)
                     } else {
                         Err("modulo needs numbers".to_string())
@@ -779,7 +787,11 @@ pub fn infer_ty(
             if a == Ty::Unit || b == Ty::Unit {
                 return Err("'and'/'or' operands have no value".to_string());
             }
-            Ok(Ty::Bool)
+            if a == b {
+                Ok(a)
+            } else {
+                Ok(Ty::Bool)
+            }
         }
         Expr::Unary { op, e } => {
             let t = infer_ty(e, env, funcs, classes, modules)?;
@@ -792,7 +804,9 @@ pub fn infer_ty(
                     }
                 }
                 UnOp::Neg => {
-                    if t.numeric() {
+                    if t == Ty::Bool {
+                        Ok(Ty::Int)
+                    } else if t.numeric() {
                         Ok(t)
                     } else {
                         Err("unary minus needs a number".to_string())
