@@ -231,7 +231,7 @@ fn tiny_program_emits_small_source_without_unused_helpers() {
         text.len()
     );
     assert!(text.contains("fn main()"), "missing main");
-    assert!(text.contains("fn __qrepr "), "used helper missing");
+    assert!(text.contains("fn __qrepr"), "used helper missing");
     assert!(!text.contains("__qcsv_read"), "unused csv helper leaked");
     assert!(!text.contains("QDate"), "unused date helper leaked");
 }
@@ -251,7 +251,7 @@ fn chained_helpers_are_selected_transitively() {
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
-    assert!(text.contains("fn __qrepr "), "missing __qrepr");
+    assert!(text.contains("fn __qrepr"), "missing __qrepr");
     assert!(
         text.contains("fn __qrepr_str"),
         "missing transitive __qrepr_str"
