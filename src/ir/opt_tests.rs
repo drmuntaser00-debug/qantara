@@ -107,14 +107,14 @@ fn leaves_division_by_zero_overflow_and_bad_pow_alone() {
 #[test]
 fn folds_float_and_mixed_numeric_arithmetic() {
     let e = optimize_expr(&bin(BinOp::Add, flt(1.5), flt(2.5), Ty::Float));
-    assert!(matches!(&e.kind, IrExprKind::Float(v) if v == 4.0));
+    assert!(matches!(&e.kind, IrExprKind::Float(v) if *v == 4.0));
     assert_eq!(e.ty, Ty::Float);
 
     let e = optimize_expr(&bin(BinOp::Div, int(5), int(2), Ty::Float));
-    assert!(matches!(&e.kind, IrExprKind::Float(v) if v == 2.5));
+    assert!(matches!(&e.kind, IrExprKind::Float(v) if *v == 2.5));
 
     let e = optimize_expr(&bin(BinOp::Mul, int(2), flt(1.25), Ty::Float));
-    assert!(matches!(&e.kind, IrExprKind::Float(v) if v == 2.5));
+    assert!(matches!(&e.kind, IrExprKind::Float(v) if *v == 2.5));
 
     // نوع غير متوقع: لا يُطوى.
     let e = optimize_expr(&bin(BinOp::Add, flt(1.0), flt(2.0), Ty::Int));
