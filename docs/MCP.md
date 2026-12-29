@@ -67,3 +67,47 @@ Edit `.cursor/mcp.json` in a project or `~/.cursor/mcp.json` globally:
 
 Restart the app, then ask e.g. "convert examples/prices.py to Rust and verify
 the output matches Python".
+
+
+## Streamable HTTP transport (claude.ai / ChatGPT connectors)
+
+`qantara-mcp --http [addr:port]` serves MCP over minimal HTTP/1.1 (std only,
+default `127.0.0.1:8765`, one request per connection):
+
+- `POST /mcp`: JSON-RPC 2.0 message body (or a JSON array batch), responds with
+  `application/json`; notifications get `202 Accepted` with an empty body.
+- `GET /mcp`: `405 Method Not Allowed` (`Allow: POST, OPTIONS`).
+- `OPTIONS /mcp`: `204` preflight with CORS headers.
+- `GET /health`: `200` with body `ok`.
+- Request body limit: 2 MB (`413` beyond that).
+
+Security:
+
+- Binds to `127.0.0.1` by default. Behind a tunnel or reverse proxy (run by you,
+  e.g. `cloudflared tunnel --url http://127.0.0.1:8765` or `ngrok http 8765`)
+  claude.ai / ChatGPT can reach it over HTTPS at `https://<host>/mcp`.
+- Set `QANTARA_MCP_TOKEN` to require `Authorization: Bearer <token>` (or
+  `?token=<token>`); other requests get `401`.
+- `Origin` header is validated: only `localhost`, `127.0.0.1` and `[::1]`
+  origins are allowed, others get `403` unless `QANTARA_MCP_ALLOW_ORIGIN` is set
+  (a single origin or `*`).
+- Remote connector config example:
+
+```json
+{
+  "mcpServers": {
+    "qantara": {
+      "url": "https://your-tunnel-host.example/mcp"
+    }
+  }
+}
+```
+
+Quick check:
+
+```bash
+./target/release/qantara-mcp --http 127.0.0.1:8765
+curl -s http://127.0.0.1:8765/health
+curl -s -X POST http://127.0.0.1:8765/mcp -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+```
