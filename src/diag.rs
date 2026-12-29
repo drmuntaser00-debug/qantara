@@ -57,6 +57,8 @@ pub fn classify(message: &str) -> &'static str {
         "missing",
         "unexpected character",
         "unexpected end",
+        "unsupported expression starting",
+        "unsupported statement starting",
     ] {
         if m.contains(kw) {
             return "E001";
