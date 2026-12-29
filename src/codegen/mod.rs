@@ -9,12 +9,11 @@ use crate::types::{
 mod builtins;
 mod expr;
 mod func;
+mod helpers;
 mod ir_emit;
 mod lib_std;
 mod runtime;
 mod stmt;
-
-use runtime::HELPERS;
 
 #[derive(Clone)]
 pub(crate) struct PartialDef {
@@ -155,14 +154,6 @@ pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
         }
         stmts.iter().any(func_has_try)
     };
-    g.out
-        .push_str("#![allow(unused_mut, unused_variables, dead_code, unused_imports, non_snake_case, unreachable_patterns, unused_parens)]\n\n");
-    g.out
-        .push_str("use std::collections::{HashMap, BTreeSet, VecDeque};\n");
-    g.out.push_str("use std::rc::Rc;\nuse std::cell::RefCell;\n");
-    g.out.push_str("use std::io::Write;\n\n");
-    g.out.push_str(HELPERS);
-    g.out.push('\n');
     let order = g.class_order.clone();
     for cname in &order {
         let info = g.classes.get(cname).cloned().unwrap();
@@ -188,7 +179,17 @@ pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
         }
     }
     g.out.push_str("}\n");
-    Ok(g.out)
+    let body = std::mem::take(&mut g.out);
+    let helpers_txt = helpers::select_helpers(&body);
+    let mut out = String::new();
+    out.push_str("#![allow(unused_mut, unused_variables, dead_code, unused_imports, non_snake_case, unreachable_patterns, unused_parens)]\n\n");
+    out.push_str("use std::collections::{HashMap, BTreeSet, VecDeque};\n");
+    out.push_str("use std::rc::Rc;\nuse std::cell::RefCell;\n");
+    out.push_str("use std::io::Write;\n\n");
+    out.push_str(&helpers_txt);
+    out.push('\n');
+    out.push_str(&body);
+    Ok(out)
 }
 
 pub(crate) fn escape_str_lit(s: &str) -> String {
