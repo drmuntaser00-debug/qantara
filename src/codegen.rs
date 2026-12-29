@@ -2199,8 +2199,8 @@ impl Gen {
                 // Python's 'and'/'or' return one of their operands, not a bool.
                 // Bind the left operand once so side effects are not duplicated and
                 // preserve Python's short-circuit evaluation of the right operand.
-                let left = self.gen_expr(l)?;
-                let right = self.gen_expr(r)?;
+                let left = self.copy_val(&left_ty, self.gen_expr(l)?);
+                let right = self.copy_val(&right_ty, self.gen_expr(r)?);
                 let temp = self.fresh("__qbool");
                 let result = match op {
                     BoolOp::And => format!(
