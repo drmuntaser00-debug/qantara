@@ -1,5 +1,14 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.9.0 (2026-12-29) — Lexer ودوال أغنى وmatch/case وtry/else
+- lexer: نصوص بثلاث علامات اقتباس (`"""..."""` و`'''...'''`) متعددة الأسطر، واستمرار الأسطر بشرطة خلفية، والاستمرار الضمني داخل `()` و`[]` و`{}` مع التعليقات.
+- دوال: وسائط افتراضية (int/float/str/bool)، وسائط بالاسم في النداء، `*args` بنوع واحد يُستنتج من مواضع النداء ويُمثَّل `Vec<T>`، تجاهل تعليقات الأنواع `x: int` و`-> str`، `/` موضعية فقط، ورفض `**kwargs` برسالة واضحة.
+- match/case: أنماط حرفية (int/float/str/bool)، `_`، التقاط متغير كآخر حالة، `case 1 | 2:`، والحارس `if`؛ رفض أنماط التسلسل/الأصناف بوضوح.
+- try/except/else: كتلة `else` تُنفَّذ عند عدم حدوث استثناء (مع `finally` أيضاً).
+- decorators: يبقى المدعوم `@staticmethod` و`@property` و`@dataclass` و`@lru_cache`، وأي decorator مخصص مرفوض برسالة واضحة.
+- أمثلة واختبارات: fixture 61_lexer_continuation و62_func_defaults و63_match_case و64_try_else و`examples/multiline_config.py`، وتحديث `tests/golden/INDEX.md`.
+- تحديث README (الميزات والقيود) وCargo.toml/Cargo.lock إلى 0.9.0.
+
 ## v0.8.0 (2026-12-29) — تشخيصات أفضل وHTTP لـ MCP
 - تشخيصات منظمة للأخطاء: ملف + سطر + عمود (1-based) + سطر الكود + مؤشر `^` + كود الخطأ (E001 صياغة، E010 ميزة غير مدعومة، E020 أنواع، E030 عام) + رسالة + سطر `help` مقترح، وتُطبع كبلوك مقروء في CLI.
 - علم `--json-diagnostics` (و`--error-format json`) يطبع كل خطأ ككائن JSON واحد فيه `file`, `line`, `column`, `end_column`, `code`, `message`, `source_line`, `help`.

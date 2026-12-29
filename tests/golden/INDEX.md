@@ -63,5 +63,9 @@
 58_stdlib_v5 3a600341b0a9bf5d 419
 59_logic_values 4f8da85d5efa8347 105
 60_bool_arith 4a2d4ad0e5257782 48
+61_lexer_continuation 89ec451705222dfa 37
+62_func_defaults 6705ca86041ef13c 66
+63_match_case e2acdac82bda4a93 48
+64_try_else 7517724ceb3d90e7 32
 multifile a1e7a632138c9210 12
 package_demo c0ef1ca76c4c388d 18

@@ -30,8 +30,8 @@ struct Xform {
     shadow: Vec<String>,
 }
 
-fn collect_locals(body: &[Stmt], params: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = params.to_vec();
+fn collect_locals(body: &[Stmt], params: &[Param]) -> Vec<String> {
+    let mut out: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
     fn walk(ss: &[Stmt], out: &mut Vec<String>) {
         for s in ss {
             match s {
@@ -55,7 +55,7 @@ fn collect_locals(body: &[Stmt], params: &[String]) -> Vec<String> {
                     out.push(as_name.clone());
                     walk(body, out);
                 }
-                Stmt::Try { body, handlers, finally } => {
+                Stmt::Try { body, handlers, orelse, finally } => {
                     walk(body, out);
                     for h in handlers {
                         if let Some(n) = &h.name {
@@ -63,7 +63,18 @@ fn collect_locals(body: &[Stmt], params: &[String]) -> Vec<String> {
                         }
                         walk(&h.body, out);
                     }
+                    walk(orelse, out);
                     walk(finally, out);
+                }
+                Stmt::Match { cases, .. } => {
+                    for c in cases {
+                        for p in &c.patterns {
+                            if let Pattern::Capture(n) = p {
+                                out.push(n.clone());
+                            }
+                        }
+                        walk(&c.body, out);
+                    }
                 }
                 Stmt::AnnAssign { name, .. } => out.push(name.clone()),
                 Stmt::FuncDef { name, .. } => out.push(name.clone()),
@@ -426,7 +437,7 @@ impl Xform {
                 }
                 Stmt::Return(e) => out.push(Stmt::Return(e.as_ref().map(|x| self.expr(x)))),
                 Stmt::ExprStmt(e) => out.push(Stmt::ExprStmt(self.expr(e))),
-                Stmt::Try { body, handlers, finally } => out.push(Stmt::Try {
+                Stmt::Try { body, handlers, orelse, finally } => out.push(Stmt::Try {
                     body: self.stmts(body),
                     handlers: handlers
                         .iter()
@@ -442,8 +453,29 @@ impl Xform {
                             }
                         })
                         .collect(),
+                    orelse: self.stmts(orelse),
                     finally: self.stmts(finally),
                 }),
+                Stmt::Match { subject, cases } => {
+                    let mut out_cases = Vec::new();
+                    for c in cases {
+                        let mut child = self.clone();
+                        for p in &c.patterns {
+                            if let Pattern::Capture(n) = p {
+                                child.shadow.push(n.clone());
+                            }
+                        }
+                        out_cases.push(MatchCase {
+                            patterns: c.patterns.clone(),
+                            guard: c.guard.as_ref().map(|g| child.expr(g)),
+                            body: child.stmts(&c.body),
+                        });
+                    }
+                    out.push(Stmt::Match {
+                        subject: self.expr(subject),
+                        cases: out_cases,
+                    });
+                }
                 Stmt::With {
                     path,
                     mode,

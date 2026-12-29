@@ -1,9 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Stmt, UnOp};
+use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
 use crate::types::{
-    collect_program, elem_type_of_iter, infer_ty, module_attr_ty, path_name, stmts_have_yield,
-    ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
+    bind_user_call, collect_program, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
+    stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
 };
 
 #[derive(Clone)]
@@ -105,6 +105,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
 fn stmt_has_try(s: &Stmt) -> bool {
     match s {
         Stmt::Try { .. } => true,
+        Stmt::Match { cases, .. } => cases.iter().any(|c| c.body.iter().any(stmt_has_try)),
         Stmt::If { body, orelse, .. } => {
             body.iter().any(stmt_has_try) || orelse.iter().any(stmt_has_try)
         }
@@ -968,10 +969,19 @@ impl Gen {
                         name
                     ));
                 }
+                if params.len() != sig.params.len() {
+                    return Err(format!("function '{}': parameter count mismatch", name));
+                }
                 let ps: Vec<String> = params
                     .iter()
                     .zip(sig.params.iter())
-                    .map(|(n, t)| format!("mut {}: {}", n, t.rust()))
+                    .map(|(p, t)| {
+                        if p.vararg {
+                            format!("mut {}: Vec<{}>", p.name, t.rust())
+                        } else {
+                            format!("mut {}: {}", p.name, t.rust())
+                        }
+                    })
                     .collect();
                 self.line(&format!("fn {}({}) -> {} {{", name, ps.join(", "), sig.ret.rust()));
                 let saved_env = std::mem::take(&mut self.env);
@@ -985,9 +995,14 @@ impl Gen {
                 self.cur_ret = sig.ret.clone();
                 self.cur_class = None;
                 self.cur_def_class = None;
-                for (n, t) in params.iter().zip(sig.params.iter()) {
-                    self.env.insert(n.clone(), t.clone());
-                    self.declared.insert(n.clone());
+                for (p, t) in params.iter().zip(sig.params.iter()) {
+                    let pt = if p.vararg {
+                        Ty::List(Box::new(t.clone()))
+                    } else {
+                        t.clone()
+                    };
+                    self.env.insert(p.name.clone(), pt);
+                    self.declared.insert(p.name.clone());
                 }
                 self.indent += 1;
                 if is_gen {
@@ -1083,11 +1098,12 @@ impl Gen {
                 self.line("// pass");
                 Ok(())
             }
-            Stmt::Try { body, handlers, finally } => {
+            Stmt::Try { body, handlers, orelse, finally } => {
                 self.check_try_body(body, &HashSet::new())?;
                 for h in handlers {
                     self.check_try_body(&h.body, &HashSet::new())?;
                 }
+                self.check_try_body(orelse, &HashSet::new())?;
                 self.check_try_body(finally, &HashSet::new())?;
                 let tmp = self.fresh("__try");
                 self.line(&format!(
@@ -1101,59 +1117,75 @@ impl Gen {
                 self.indent -= 1;
                 self.line("}));");
                 let needs_finally = !finally.is_empty();
+                let perr = self.fresh("__perr");
+                let pend = self.fresh("__pending");
                 if needs_finally {
-                    let pend = self.fresh("__pending");
                     self.line(&format!(
                         "let mut {}: Option<Box<dyn std::any::Any + Send>> = None;",
                         pend
                     ));
-                    let perr = self.fresh("__perr");
-                    self.line(&format!("if let Err({}) = {} {{", perr, tmp));
-                    self.indent += 1;
-                    let qerr = self.fresh("__qerr");
-                    self.line(&format!("let {} = __qerror_of(&{});", qerr, perr));
-                    let mut first = true;
-                    for h in handlers {
-                        let cond = if h.kinds.is_empty() {
-                            "true".to_string()
-                        } else {
-                            let parts: Vec<String> = h
-                                .kinds
-                                .iter()
-                                .map(|k| format!("__qmatch(&{}, \"{}\")", qerr, escape_str_lit(k)))
-                                .collect();
-                            format!("({})", parts.join(" || "))
-                        };
-                        if first {
-                            self.line(&format!("if {} {{", cond));
-                            first = false;
-                        } else {
-                            self.line(&format!("}} else if {} {{", cond));
-                        }
-                        self.indent += 1;
-                        self.exc_stack.push(qerr.clone());
-                        if let Some(nm) = &h.name {
-                            self.env.insert(nm.clone(), Ty::Str);
-                            self.declared.insert(nm.clone());
-                            self.line(&format!("let mut {}: String = {}.msg.clone();", nm, qerr));
-                        }
-                        for st in &h.body {
-                            self.gen_stmt(st)?;
-                        }
-                        self.exc_stack.pop();
-                        self.indent -= 1;
-                    }
-                    if !first {
-                        self.line("} else {");
-                        self.indent += 1;
-                        self.line(&format!("{} = Some({});", pend, perr));
-                        self.indent -= 1;
-                        self.line("}");
+                }
+                self.line(&format!("if let Err({}) = {} {{", perr, tmp));
+                self.indent += 1;
+                let qerr = self.fresh("__qerr");
+                self.line(&format!("let {} = __qerror_of(&{});", qerr, perr));
+                let mut first = true;
+                for h in handlers {
+                    let cond = if h.kinds.is_empty() {
+                        "true".to_string()
                     } else {
+                        let parts: Vec<String> = h
+                            .kinds
+                            .iter()
+                            .map(|k| format!("__qmatch(&{}, \"{}\")", qerr, escape_str_lit(k)))
+                            .collect();
+                        format!("({})", parts.join(" || "))
+                    };
+                    if first {
+                        self.line(&format!("if {} {{", cond));
+                        first = false;
+                    } else {
+                        self.line(&format!("}} else if {} {{", cond));
+                    }
+                    self.indent += 1;
+                    self.exc_stack.push(qerr.clone());
+                    if let Some(nm) = &h.name {
+                        self.env.insert(nm.clone(), Ty::Str);
+                        self.declared.insert(nm.clone());
+                        self.line(&format!("let mut {}: String = {}.msg.clone();", nm, qerr));
+                    }
+                    for st in &h.body {
+                        self.gen_stmt(st)?;
+                    }
+                    self.exc_stack.pop();
+                    self.indent -= 1;
+                }
+                if !first {
+                    self.line("} else {");
+                    self.indent += 1;
+                    if needs_finally {
                         self.line(&format!("{} = Some({});", pend, perr));
+                    } else {
+                        self.line(&format!("std::panic::resume_unwind({});", perr));
                     }
                     self.indent -= 1;
                     self.line("}");
+                } else {
+                    if needs_finally {
+                        self.line(&format!("{} = Some({});", pend, perr));
+                    } else {
+                        self.line(&format!("std::panic::resume_unwind({});", perr));
+                    }
+                }
+                self.indent -= 1;
+                self.line("} else {");
+                self.indent += 1;
+                for st in orelse {
+                    self.gen_stmt(st)?;
+                }
+                self.indent -= 1;
+                self.line("}");
+                if needs_finally {
                     for st in finally {
                         self.gen_stmt(st)?;
                     }
@@ -1163,55 +1195,148 @@ impl Gen {
                     self.line(&format!("std::panic::resume_unwind({});", pp));
                     self.indent -= 1;
                     self.line("}");
-                } else {
-                    let perr = self.fresh("__perr");
-                    self.line(&format!("if let Err({}) = {} {{", perr, tmp));
-                    self.indent += 1;
-                    let qerr = self.fresh("__qerr");
-                    self.line(&format!("let {} = __qerror_of(&{});", qerr, perr));
-                    let mut first = true;
-                    for h in handlers {
-                        let cond = if h.kinds.is_empty() {
+                }
+                Ok(())
+            }
+            Stmt::Match { subject, cases } => {
+                let sty = self.expr_ty(subject)?;
+                if sty == Ty::Unit {
+                    return Err("match subject has no value".to_string());
+                }
+                let scode = self.gen_expr(subject)?;
+                let tmp = self.fresh("__match");
+                let init = self.copy_val(&sty, scode);
+                self.line(&format!("let {}: {} = {};", tmp, sty.rust(), init));
+                for (ci, c) in cases.iter().enumerate() {
+                    let is_capture =
+                        c.patterns.len() == 1 && matches!(c.patterns[0], Pattern::Capture(_));
+                    let is_wild =
+                        c.patterns.len() == 1 && matches!(c.patterns[0], Pattern::Wildcard);
+                    if is_capture && ci + 1 != cases.len() {
+                        return Err(
+                            "capture pattern 'case name:' must be the last case".to_string()
+                        );
+                    }
+                    let mut lit_parts: Vec<String> = Vec::new();
+                    for p in &c.patterns {
+                        match p {
+                            Pattern::Int(v) => {
+                                if sty != Ty::Int {
+                                    return Err(format!(
+                                        "match pattern type mismatch: subject is {:?}, pattern is int",
+                                        sty
+                                    ));
+                                }
+                                lit_parts.push(format!("({} == {}i64)", tmp, v));
+                            }
+                            Pattern::Float(v) => {
+                                if sty != Ty::Float && sty != Ty::Int {
+                                    return Err(format!(
+                                        "match pattern type mismatch: subject is {:?}, pattern is float",
+                                        sty
+                                    ));
+                                }
+                                lit_parts.push(format!("(({} as f64) == {:?}f64)", tmp, v));
+                            }
+                            Pattern::Str(s) => {
+                                if sty != Ty::Str {
+                                    return Err(format!(
+                                        "match pattern type mismatch: subject is {:?}, pattern is str",
+                                        sty
+                                    ));
+                                }
+                                lit_parts.push(format!(
+                                    "({}.as_str() == \"{}\")",
+                                    tmp,
+                                    escape_str_lit(s)
+                                ));
+                            }
+                            Pattern::Bool(b) => {
+                                if sty != Ty::Bool {
+                                    return Err(format!(
+                                        "match pattern type mismatch: subject is {:?}, pattern is bool",
+                                        sty
+                                    ));
+                                }
+                                lit_parts.push(format!(
+                                    "({} == {})",
+                                    tmp,
+                                    if *b { "true" } else { "false" }
+                                ));
+                            }
+                            Pattern::Wildcard | Pattern::Capture(_) => {}
+                        }
+                    }
+                    let cond = if is_capture {
+                        "true".to_string()
+                    } else {
+                        let base = if is_wild {
                             "true".to_string()
                         } else {
-                            let parts: Vec<String> = h
-                                .kinds
-                                .iter()
-                                .map(|k| format!("__qmatch(&{}, \"{}\")", qerr, escape_str_lit(k)))
-                                .collect();
-                            format!("({})", parts.join(" || "))
+                            format!("({})", lit_parts.join(" || "))
                         };
-                        if first {
-                            self.line(&format!("if {} {{", cond));
-                            first = false;
+                        if let Some(g) = &c.guard {
+                            let gc = self.gen_cond(g)?;
+                            if is_wild {
+                                gc
+                            } else {
+                                format!("({}) && ({})", base, gc)
+                            }
                         } else {
-                            self.line(&format!("}} else if {} {{", cond));
+                            base
                         }
-                        self.indent += 1;
-                        self.exc_stack.push(qerr.clone());
-                        if let Some(nm) = &h.name {
-                            self.env.insert(nm.clone(), Ty::Str);
-                            self.declared.insert(nm.clone());
-                            self.line(&format!("let mut {}: String = {}.msg.clone();", nm, qerr));
+                    };
+                    if ci == 0 {
+                        self.line(&format!("if {} {{", cond));
+                    } else {
+                        self.line(&format!("}} else if {} {{", cond));
+                    }
+                    self.indent += 1;
+                    if is_capture {
+                        if let Pattern::Capture(nm) = &c.patterns[0] {
+                            let val = self.copy_val(&sty, tmp.clone());
+                            if self.declared.contains(nm) {
+                                let old = self.env.get(nm).cloned().unwrap_or(Ty::Int);
+                                if old != sty {
+                                    return Err(format!(
+                                        "variable '{}' changes type ({:?} -> {:?}); needs manual review",
+                                        nm, old, sty
+                                    ));
+                                }
+                                self.line(&format!("{} = {};", nm, val));
+                            } else {
+                                self.env.insert(nm.clone(), sty.clone());
+                                self.declared.insert(nm.clone());
+                                self.line(&format!(
+                                    "let mut {}: {} = {};",
+                                    nm,
+                                    sty.rust(),
+                                    val
+                                ));
+                            }
                         }
-                        for st in &h.body {
+                        if let Some(g) = &c.guard {
+                            let gc = self.gen_cond(g)?;
+                            self.line(&format!("if {} {{", gc));
+                            self.indent += 1;
+                            for st in &c.body {
+                                self.gen_stmt(st)?;
+                            }
+                            self.indent -= 1;
+                            self.line("}");
+                        } else {
+                            for st in &c.body {
+                                self.gen_stmt(st)?;
+                            }
+                        }
+                    } else {
+                        for st in &c.body {
                             self.gen_stmt(st)?;
                         }
-                        self.exc_stack.pop();
-                        self.indent -= 1;
-                    }
-                    if !first {
-                        self.line("} else {");
-                        self.indent += 1;
-                        self.line(&format!("std::panic::resume_unwind({});", perr));
-                        self.indent -= 1;
-                        self.line("}");
-                    } else {
-                        self.line(&format!("std::panic::resume_unwind({});", perr));
                     }
                     self.indent -= 1;
-                    self.line("}");
                 }
+                self.line("}");
                 Ok(())
             }
             Stmt::Raise { kind, msg } => {
@@ -1341,12 +1466,18 @@ impl Gen {
                     }
                     self.check_try_body(body, &lv)?;
                 }
-                Stmt::Try { body, handlers, finally } => {
+                Stmt::Try { body, handlers, orelse, finally } => {
                     self.check_try_body(body, local_vars)?;
                     for h in handlers {
                         self.check_try_body(&h.body, local_vars)?;
                     }
+                    self.check_try_body(orelse, local_vars)?;
                     self.check_try_body(finally, local_vars)?;
+                }
+                Stmt::Match { cases, .. } => {
+                    for c in cases {
+                        self.check_try_body(&c.body, local_vars)?;
+                    }
                 }
                 Stmt::Yield(_) | Stmt::AnnAssign { .. } => {}
                 Stmt::With { as_name, body, .. } => {
@@ -2804,7 +2935,7 @@ impl Gen {
                 let a = self.gen_expr(&args[0])?;
                 match t {
                     Ty::Str => Ok(format!(
-                        "({}).trim().parse::<i64>().unwrap_or_else(|_| panic!(\"invalid literal for int()\"))",
+                        "({}).trim().parse::<i64>().unwrap_or_else(|_| __qraise(\"ValueError\", \"invalid literal for int()\".to_string()))",
                         a
                     )),
                     Ty::Float => Ok(format!("({} as i64)", a)),
@@ -2818,7 +2949,7 @@ impl Gen {
                 let a = self.gen_expr(&args[0])?;
                 match t {
                     Ty::Str => Ok(format!(
-                        "({}).trim().parse::<f64>().unwrap_or_else(|_| panic!(\"could not convert string to float\"))",
+                        "({}).trim().parse::<f64>().unwrap_or_else(|_| __qraise(\"ValueError\", \"could not convert string to float\".to_string()))",
                         a
                     )),
                     Ty::Bool => Ok(format!("(if {} {{ 1.0 }} else {{ 0.0 }})", a)),
@@ -3066,15 +3197,31 @@ impl Gen {
             "type" => Err(format!("{}() is not supported", name)),
             _ => match self.funcs.get(name).cloned() {
                 Some(sig) => {
-                    if args.len() != sig.params.len() {
-                        return Err(format!(
-                            "function '{}' expects {} argument(s), got {}",
-                            name,
-                            sig.params.len(),
-                            args.len()
-                        ));
+                    let bound = bind_user_call(
+                        name,
+                        &sig,
+                        args,
+                        kwargs,
+                        &self.env,
+                        &self.funcs,
+                        &self.classes,
+                        &self.modules,
+                    )?;
+                    let mut parts: Vec<String> = Vec::new();
+                    for (i, e) in bound.fixed.iter().enumerate() {
+                        let t = sig.params[i].clone();
+                        let code = self.gen_expr(e)?;
+                        parts.push(self.copy_val(&t, code));
                     }
-                    let parts = self.gen_args_typed(args, &sig.params)?;
+                    if let Some(vi) = sig.vararg {
+                        let et = sig.params[vi].clone();
+                        let mut items: Vec<String> = Vec::new();
+                        for e in &bound.extras {
+                            let code = self.gen_expr(e)?;
+                            items.push(self.copy_val(&et, code));
+                        }
+                        parts.push(format!("vec![{}]", items.join(", ")));
+                    }
                     Ok(format!("{}({})", name, parts.join(", ")))
                 }
                 None => Err(format!("unknown function '{}'", name)),

@@ -36,6 +36,9 @@ pub enum Token {
     KwYield,
     KwRaise,
     KwFinally,
+    KwMatch,
+    KwCase,
+    Arrow,
     Plus,
     Minus,
     Star,
@@ -84,113 +87,79 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
     Ok(toks)
 }
 
-/// Like tokenize, also returning the source line of each token.
-pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String> {
-    let mut out: Vec<Token> = Vec::new();
-    let mut out_lines: Vec<usize> = Vec::new();
-    let mut indents: Vec<usize> = vec![0];
-    for (i, raw) in src.lines().enumerate() {
-        let ln = i + 1;
-        if raw.contains('\t') {
-            return Err(format!("line {}: tab indentation is not supported, use spaces", ln));
-        }
-        let line = strip_comment(raw).map_err(|e| format!("line {}: {}", ln, e))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if indent > *indents.last().unwrap() {
-            indents.push(indent);
-            out.push(Token::Indent);
-            out_lines.push(ln);
-        } else {
-            while indent < *indents.last().unwrap() {
-                indents.pop();
-                out.push(Token::Dedent);
-                out_lines.push(ln);
-            }
-            if indent != *indents.last().unwrap() {
-                return Err(format!("line {}: inconsistent indentation", ln));
-            }
-        }
-        let toks = tokenize_line(trimmed, ln)?;
-        for t in toks {
-            out.push(t);
-            out_lines.push(ln);
-        }
-        out.push(Token::Newline);
-        out_lines.push(ln);
-    }
-    let last_ln = src.lines().count().max(1);
-    while indents.len() > 1 {
-        indents.pop();
-        out.push(Token::Dedent);
-        out_lines.push(last_ln);
-    }
-    out.push(Token::Eof);
-    out_lines.push(last_ln);
-    Ok((out, out_lines))
+fn is_keyword(word: &str) -> Option<Token> {
+    Some(match word {
+        "if" => Token::KwIf,
+        "elif" => Token::KwElif,
+        "else" => Token::KwElse,
+        "while" => Token::KwWhile,
+        "for" => Token::KwFor,
+        "in" => Token::KwIn,
+        "def" => Token::KwDef,
+        "return" => Token::KwReturn,
+        "pass" => Token::KwPass,
+        "break" => Token::KwBreak,
+        "continue" => Token::KwContinue,
+        "and" => Token::KwAnd,
+        "or" => Token::KwOr,
+        "not" => Token::KwNot,
+        "True" => Token::KwTrue,
+        "False" => Token::KwFalse,
+        "None" => Token::KwNone,
+        "class" => Token::KwClass,
+        "import" => Token::KwImport,
+        "from" => Token::KwFrom,
+        "as" => Token::KwAs,
+        "try" => Token::KwTry,
+        "except" => Token::KwExcept,
+        "with" => Token::KwWith,
+        "lambda" => Token::KwLambda,
+        "global" => Token::KwGlobal,
+        "nonlocal" => Token::KwNonlocal,
+        "is" => Token::KwIs,
+        "yield" => Token::KwYield,
+        "raise" => Token::KwRaise,
+        "finally" => Token::KwFinally,
+        _ => return None,
+    })
 }
 
-/// Tokenize a single expression (used for f-string interpolation parts).
-pub fn tokenize_expr(src: &str) -> Result<Vec<Token>, String> {
-    let mut toks = tokenize_line(src.trim(), 0)?;
-    toks.push(Token::Eof);
-    Ok(toks)
-}
-
-fn strip_comment(line: &str) -> Result<String, String> {
-    let mut out = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for c in line.chars() {
-        if escaped {
-            out.push(c);
-            escaped = false;
-            continue;
-        }
-        match quote {
-            Some(q) => {
-                out.push(c);
-                if c == '\\' {
-                    escaped = true;
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None => {
-                if c == '#' {
-                    break;
-                }
-                if c == '\'' || c == '"' {
-                    quote = Some(c);
-                }
-                out.push(c);
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err("unterminated string".to_string());
-    }
-    Ok(out)
-}
-
-fn read_string(chars: &[char], start: usize, ln: usize) -> Result<(String, usize), String> {
+fn read_quoted(
+    chars: &[char],
+    start: usize,
+    ln: &mut usize,
+    triple: bool,
+) -> Result<(String, usize), String> {
     let q = chars[start];
-    let mut i = start + 1;
+    let mut i = start + if triple { 3 } else { 1 };
     let mut s2 = String::new();
     loop {
         if i >= chars.len() {
-            return Err(format!("line {}: unterminated string", ln));
+            return Err(format!("line {}: unterminated string", *ln));
         }
         let ch = chars[i];
-        if ch == '\\' {
+        if triple && ch == q && i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q {
+            i += 3;
+            break;
+        }
+        if !triple && ch == q {
             i += 1;
-            if i >= chars.len() {
-                return Err(format!("line {}: unterminated string", ln));
+            break;
+        }
+        if ch == '\n' {
+            if !triple {
+                return Err(format!("line {}: unterminated string", *ln));
             }
-            let e = chars[i];
+            s2.push('\n');
+            *ln += 1;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' {
+            if i + 1 >= chars.len() {
+                return Err(format!("line {}: unterminated string", *ln));
+            }
+            let e = chars[i + 1];
             match e {
                 'n' => s2.push('\n'),
                 't' => s2.push('\t'),
@@ -198,32 +167,131 @@ fn read_string(chars: &[char], start: usize, ln: usize) -> Result<(String, usize
                 '\\' => s2.push('\\'),
                 '\'' => s2.push('\''),
                 '"' => s2.push('"'),
+                '\n' => {
+                    s2.push('\n');
+                    if triple {
+                        *ln += 1;
+                    }
+                }
                 other => {
                     s2.push('\\');
                     s2.push(other);
                 }
             }
-            i += 1;
-        } else if ch == q {
-            i += 1;
-            break;
-        } else {
-            s2.push(ch);
-            i += 1;
+            i += 2;
+            continue;
         }
+        s2.push(ch);
+        i += 1;
     }
     Ok((s2, i))
 }
 
-fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
-    let chars: Vec<char> = s.chars().collect();
+/// Like tokenize, also returning the source line of each token.
+///
+/// Handles triple-quoted strings (with multi-line content), backslash line
+/// continuation and implicit continuation inside (), [] and {}.
+pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String> {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out: Vec<Token> = Vec::new();
+    let mut out_lines: Vec<usize> = Vec::new();
+    let mut indents: Vec<usize> = vec![0];
     let mut i = 0usize;
-    let mut out = Vec::new();
+    let mut ln = 1usize;
+    let mut at_line_start = true;
+    let mut brackets: Vec<(char, usize)> = Vec::new();
+
     while i < chars.len() {
+        if at_line_start {
+            let line_no = ln;
+            let mut j = i;
+            let mut indent = 0usize;
+            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t' || chars[j] == '\r') {
+                if chars[j] == '\t' {
+                    return Err(format!(
+                        "line {}: tab indentation is not supported, use spaces",
+                        ln
+                    ));
+                }
+                if chars[j] == ' ' {
+                    indent += 1;
+                }
+                j += 1;
+            }
+            if j >= chars.len() {
+                i = j;
+                break;
+            }
+            if chars[j] == '\n' {
+                i = j + 1;
+                ln += 1;
+                continue;
+            }
+            if chars[j] == '#' {
+                i = j;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+                if i < chars.len() {
+                    i += 1;
+                    ln += 1;
+                }
+                continue;
+            }
+            if indent > *indents.last().unwrap() {
+                indents.push(indent);
+                out.push(Token::Indent);
+                out_lines.push(line_no);
+            } else {
+                while indent < *indents.last().unwrap() {
+                    indents.pop();
+                    out.push(Token::Dedent);
+                    out_lines.push(line_no);
+                }
+                if indent != *indents.last().unwrap() {
+                    return Err(format!("line {}: inconsistent indentation", line_no));
+                }
+            }
+            i = j;
+            at_line_start = false;
+            continue;
+        }
+
         let c = chars[i];
-        if c == ' ' {
+        if c == '\n' {
+            if !brackets.is_empty() {
+                i += 1;
+                ln += 1;
+            } else {
+                out.push(Token::Newline);
+                out_lines.push(ln);
+                i += 1;
+                ln += 1;
+                at_line_start = true;
+            }
+            continue;
+        }
+        if c == '\r' || c == ' ' || c == '\t' {
             i += 1;
             continue;
+        }
+        if c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\\' {
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == '\r' {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '\n' {
+                i = j + 1;
+                ln += 1;
+                continue;
+            }
+            return Err(format!("line {}: unexpected '\\'", ln));
         }
         if c.is_ascii_digit() {
             let start = i;
@@ -232,7 +300,11 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
                 let d = chars[i];
                 if d.is_ascii_digit() {
                     i += 1;
-                } else if d == '.' && !has_dot && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                } else if d == '.'
+                    && !has_dot
+                    && i + 1 < chars.len()
+                    && chars[i + 1].is_ascii_digit()
+                {
                     has_dot = true;
                     i += 1;
                 } else {
@@ -258,20 +330,26 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
                 })?;
                 out.push(Token::Int(v));
             }
+            out_lines.push(ln);
             continue;
         }
         if (c == 'f' || c == 'F')
             && i + 1 < chars.len()
             && (chars[i + 1] == '"' || chars[i + 1] == '\'')
         {
-            let (s2, ni) = read_string(&chars, i + 1, ln)?;
+            let q = chars[i + 1];
+            let triple = i + 3 < chars.len() && chars[i + 2] == q && chars[i + 3] == q;
+            let (s2, ni) = read_quoted(&chars, i + 1, &mut ln, triple)?;
             out.push(Token::FStr(s2));
+            out_lines.push(ln);
             i = ni;
             continue;
         }
         if c == '"' || c == '\'' {
-            let (s2, ni) = read_string(&chars, i, ln)?;
+            let triple = i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c;
+            let (s2, ni) = read_quoted(&chars, i, &mut ln, triple)?;
             out.push(Token::Str(s2));
+            out_lines.push(ln);
             i = ni;
             continue;
         }
@@ -281,41 +359,9 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
                 i += 1;
             }
             let word: String = chars[start..i].iter().collect();
-            let t = match word.as_str() {
-                "if" => Token::KwIf,
-                "elif" => Token::KwElif,
-                "else" => Token::KwElse,
-                "while" => Token::KwWhile,
-                "for" => Token::KwFor,
-                "in" => Token::KwIn,
-                "def" => Token::KwDef,
-                "return" => Token::KwReturn,
-                "pass" => Token::KwPass,
-                "break" => Token::KwBreak,
-                "continue" => Token::KwContinue,
-                "and" => Token::KwAnd,
-                "or" => Token::KwOr,
-                "not" => Token::KwNot,
-                "True" => Token::KwTrue,
-                "False" => Token::KwFalse,
-                "None" => Token::KwNone,
-                "class" => Token::KwClass,
-                "import" => Token::KwImport,
-                "from" => Token::KwFrom,
-                "as" => Token::KwAs,
-                "try" => Token::KwTry,
-                "except" => Token::KwExcept,
-                "with" => Token::KwWith,
-                "lambda" => Token::KwLambda,
-                "global" => Token::KwGlobal,
-                "nonlocal" => Token::KwNonlocal,
-                "is" => Token::KwIs,
-                "yield" => Token::KwYield,
-                "raise" => Token::KwRaise,
-                "finally" => Token::KwFinally,
-                _ => Token::Name(word),
-            };
+            let t = is_keyword(&word).unwrap_or(Token::Name(word));
             out.push(t);
+            out_lines.push(ln);
             continue;
         }
         if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
@@ -326,6 +372,7 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
                 out.push(Token::Pow);
                 i += 2;
             }
+            out_lines.push(ln);
             continue;
         }
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
@@ -336,6 +383,7 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
                 out.push(Token::FloorDiv);
                 i += 2;
             }
+            out_lines.push(ln);
             continue;
         }
         if i + 1 < chars.len() {
@@ -347,6 +395,7 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
                 ('>', '=') => Some(Token::Ge),
                 ('+', '=') => Some(Token::PlusAssign),
                 ('-', '=') => Some(Token::MinusAssign),
+                ('-', '>') => Some(Token::Arrow),
                 ('*', '=') => Some(Token::StarAssign),
                 ('/', '=') => Some(Token::SlashAssign),
                 ('|', '=') => Some(Token::PipeAssign),
@@ -356,6 +405,7 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
             };
             if let Some(t) = t2 {
                 out.push(t);
+                out_lines.push(ln);
                 i += 2;
                 continue;
             }
@@ -384,8 +434,53 @@ fn tokenize_line(s: &str, ln: usize) -> Result<Vec<Token>, String> {
             '@' => Token::At,
             _ => return Err(format!("line {}: unexpected character '{}'", ln, c)),
         };
+        match t {
+            Token::LParen | Token::LBracket | Token::LBrace => {
+                let ch = match t {
+                    Token::LParen => '(',
+                    Token::LBracket => '[',
+                    _ => '{',
+                };
+                brackets.push((ch, ln));
+            }
+            Token::RParen | Token::RBracket | Token::RBrace => {
+                brackets.pop();
+            }
+            _ => {}
+        }
         out.push(t);
+        out_lines.push(ln);
         i += 1;
     }
+
+    if let Some((ch, oln)) = brackets.last() {
+        return Err(format!(
+            "line {}: unexpected end of input: '{}' is never closed",
+            oln, ch
+        ));
+    }
+    while indents.len() > 1 {
+        indents.pop();
+        out.push(Token::Dedent);
+        out_lines.push(ln);
+    }
+    out.push(Token::Eof);
+    out_lines.push(ln);
+    Ok((out, out_lines))
+}
+
+/// Tokenize a single expression (used for f-string interpolation parts).
+pub fn tokenize_expr(src: &str) -> Result<Vec<Token>, String> {
+    let (toks, _lines) = tokenize_with_lines(src.trim())?;
+    let mut out: Vec<Token> = toks
+        .into_iter()
+        .filter(|t| {
+            !matches!(
+                t,
+                Token::Newline | Token::Indent | Token::Dedent | Token::Eof
+            )
+        })
+        .collect();
+    out.push(Token::Eof);
     Ok(out)
 }

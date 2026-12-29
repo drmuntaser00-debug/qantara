@@ -114,6 +114,194 @@ impl Parser {
         }
     }
 
+    fn looks_like_match_stmt(&self) -> bool {
+        let mut depth = 0i32;
+        let mut k = self.pos + 1;
+        while k < self.toks.len() {
+            match &self.toks[k] {
+                Token::LParen | Token::LBracket | Token::LBrace => depth += 1,
+                Token::RParen | Token::RBracket | Token::RBrace => {
+                    if depth > 0 {
+                        depth -= 1;
+                    }
+                }
+                Token::Newline | Token::Eof => return false,
+                Token::Assign if depth == 0 => return false,
+                Token::Colon if depth == 0 => return true,
+                _ => {}
+            }
+            k += 1;
+        }
+        false
+    }
+
+    fn skip_annotation(&mut self) -> Result<(), String> {
+        let mut depth = 0i32;
+        loop {
+            match self.peek() {
+                Token::LParen | Token::LBracket | Token::LBrace => {
+                    depth += 1;
+                    self.next();
+                }
+                Token::RParen | Token::RBracket | Token::RBrace => {
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                    depth -= 1;
+                    self.next();
+                }
+                Token::Comma | Token::Assign if depth == 0 => return Ok(()),
+                Token::Eof => return Ok(()),
+                Token::Colon if depth == 0 => return Ok(()),
+                _ => {
+                    self.next();
+                }
+            }
+        }
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        match self.peek().clone() {
+            Token::Name(n) if n == "_" => {
+                self.next();
+                Ok(Pattern::Wildcard)
+            }
+            Token::Name(n) => {
+                self.next();
+                if self.at(&Token::LParen) || self.at(&Token::LBracket) {
+                    return Err(
+                        "class and sequence patterns are not supported; use literals, names, _ or '1 | 2'"
+                            .to_string(),
+                    );
+                }
+                if self.at(&Token::Dot) {
+                    return Err(
+                        "dotted value patterns are not supported; use literals, names, _ or '1 | 2'"
+                            .to_string(),
+                    );
+                }
+                Ok(Pattern::Capture(n))
+            }
+            Token::Int(v) => {
+                self.next();
+                Ok(Pattern::Int(v))
+            }
+            Token::Float(v) => {
+                self.next();
+                Ok(Pattern::Float(v))
+            }
+            Token::Str(s) => {
+                self.next();
+                Ok(Pattern::Str(s))
+            }
+            Token::KwTrue => {
+                self.next();
+                Ok(Pattern::Bool(true))
+            }
+            Token::KwFalse => {
+                self.next();
+                Ok(Pattern::Bool(false))
+            }
+            Token::Minus => {
+                self.next();
+                match self.peek().clone() {
+                    Token::Int(v) => {
+                        self.next();
+                        Ok(Pattern::Int(-v))
+                    }
+                    Token::Float(v) => {
+                        self.next();
+                        Ok(Pattern::Float(-v))
+                    }
+                    other => Err(format!(
+                        "unsupported match pattern starting with {:?}",
+                        other
+                    )),
+                }
+            }
+            Token::LBracket | Token::LParen | Token::LBrace => Err(
+                "class and sequence patterns are not supported; use literals, names, _ or '1 | 2'"
+                    .to_string(),
+            ),
+            Token::KwNone => Err("None patterns are not supported".to_string()),
+            other => Err(format!(
+                "unsupported match pattern starting with {:?}",
+                other
+            )),
+        }
+    }
+
+    fn parse_params(&mut self) -> Result<Vec<Param>, String> {
+        let mut params: Vec<Param> = Vec::new();
+        let mut seen_default = false;
+        let mut seen_star = false;
+        while !self.at(&Token::RParen) {
+            if self.at(&Token::Slash) {
+                self.next();
+                if self.at(&Token::Comma) {
+                    self.next();
+                    continue;
+                }
+                break;
+            }
+            if self.at(&Token::Pow) {
+                return Err("**kwargs is not supported yet".to_string());
+            }
+            let mut vararg = false;
+            if self.at(&Token::Star) {
+                self.next();
+                if self.at(&Token::Comma) || self.at(&Token::RParen) {
+                    return Err("bare '*' keyword-only parameters are not supported".to_string());
+                }
+                if seen_star {
+                    return Err("only one *args parameter is allowed".to_string());
+                }
+                seen_star = true;
+                vararg = true;
+            }
+            let name = self.expect_name()?;
+            if self.at(&Token::Colon) {
+                self.next();
+                self.skip_annotation()?;
+            }
+            let default = if self.at(&Token::Assign) {
+                if vararg {
+                    return Err("*args cannot have a default value".to_string());
+                }
+                self.next();
+                let e = self.parse_expr()?;
+                Some(e)
+            } else {
+                None
+            };
+            if vararg {
+                if default.is_some() {
+                    return Err("*args cannot have a default value".to_string());
+                }
+            } else if default.is_some() {
+                seen_default = true;
+            } else if seen_default {
+                return Err(
+                    "non-default argument follows default argument".to_string(),
+                );
+            }
+            params.push(Param { name, default, vararg });
+            if self.at(&Token::Comma) {
+                self.next();
+            } else {
+                break;
+            }
+        }
+        if seen_star {
+            if let Some(last) = params.last() {
+                if !last.vararg {
+                    return Err("*args must be the last parameter".to_string());
+                }
+            }
+        }
+        Ok(params)
+    }
+
     fn parse_dotted_name(&mut self) -> Result<String, String> {
         let mut name = self.expect_name()?;
         while self.at(&Token::Dot) {
@@ -243,19 +431,61 @@ impl Parser {
                 self.next();
                 let name = self.expect_name()?;
                 self.expect(&Token::LParen)?;
-                let mut params = Vec::new();
-                while !self.at(&Token::RParen) {
-                    params.push(self.expect_name()?);
-                    if self.at(&Token::Comma) {
-                        self.next();
-                    } else {
-                        break;
-                    }
-                }
+                let params = self.parse_params()?;
                 self.expect(&Token::RParen)?;
+                if self.at(&Token::Arrow) {
+                    self.next();
+                    self.skip_annotation()?;
+                }
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
                 Ok(Stmt::FuncDef { name, params, body, is_static: false, is_property: false })
+            }
+            Token::Name(ref kw) if kw == "match" && self.looks_like_match_stmt() => {
+                self.next();
+                let subject = self.parse_expr()?;
+                self.expect(&Token::Colon)?;
+                self.expect(&Token::Newline)?;
+                self.expect(&Token::Indent)?;
+                let mut cases: Vec<MatchCase> = Vec::new();
+                while !self.at(&Token::Dedent) && !self.at(&Token::Eof) {
+                    match self.peek().clone() {
+                        Token::Name(ref c) if c == "case" => {
+                            self.next();
+                        }
+                        other => {
+                            return Err(format!("expected 'case', found {:?}", other));
+                        }
+                    }
+                    let mut patterns = vec![self.parse_pattern()?];
+                    while self.at(&Token::Pipe) {
+                        self.next();
+                        patterns.push(self.parse_pattern()?);
+                    }
+                    if patterns.len() > 1 {
+                        for p in &patterns {
+                            if let Pattern::Capture(_) = p {
+                                return Err(
+                                    "OR patterns may only contain literals or _".to_string(),
+                                );
+                            }
+                        }
+                    }
+                    let guard = if self.at(&Token::KwIf) {
+                        self.next();
+                        Some(self.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    self.expect(&Token::Colon)?;
+                    let body = self.parse_block()?;
+                    cases.push(MatchCase { patterns, guard, body });
+                }
+                self.expect(&Token::Dedent)?;
+                if cases.is_empty() {
+                    return Err("match block has no case clauses".to_string());
+                }
+                Ok(Stmt::Match { subject, cases })
             }
             Token::KwClass => {
                 self.next();
@@ -334,7 +564,7 @@ impl Parser {
                     self.next();
                     Ok(Stmt::Return(None))
                 } else {
-                    let e = self.parse_expr()?;
+                    let e = self.parse_assign_rhs()?;
                     self.expect(&Token::Newline)?;
                     Ok(Stmt::Return(Some(e)))
                 }
@@ -445,8 +675,14 @@ impl Parser {
                     let hbody = self.parse_block()?;
                     handlers.push(ExceptHandler { kinds, name, body: hbody });
                 }
+                let mut orelse = Vec::new();
                 if self.at(&Token::KwElse) {
-                    return Err("try/else is not supported; put the else code after the try block".to_string());
+                    if handlers.is_empty() {
+                        return Err("try/else needs at least one except clause".to_string());
+                    }
+                    self.next();
+                    self.expect(&Token::Colon)?;
+                    orelse = self.parse_block()?;
                 }
                 let mut finally = Vec::new();
                 if self.at(&Token::KwFinally) {
@@ -463,7 +699,7 @@ impl Parser {
                 if self.at(&Token::KwFinally) {
                     return Err("finally outside try is not valid".to_string());
                 }
-                Ok(Stmt::Try { body, handlers, finally })
+                Ok(Stmt::Try { body, handlers, orelse, finally })
             }
             Token::KwRaise => {
                 self.next();
@@ -533,6 +769,11 @@ impl Parser {
                 "nonlocal is not supported: pass values as arguments or return them".to_string(),
             ),
             Token::KwExcept => Err("except outside try is not valid".to_string()),
+            Token::Str(_) if self.peek_at(1) == &Token::Newline => {
+                self.next();
+                self.next();
+                Ok(Stmt::Pass)
+            }
             Token::Name(_) => {
                 if self.peek_at(1) == &Token::Colon {
                     let name = self.expect_name()?;

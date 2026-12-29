@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Stmt, UnOp};
+use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Param, Pattern, Stmt, UnOp};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArgDefault {
@@ -154,10 +154,21 @@ impl Ty {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum DefVal {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+}
+
 #[derive(Clone)]
 pub struct FuncSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
+    pub param_names: Vec<String>,
+    pub defaults: Vec<Option<DefVal>>,
+    pub vararg: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -514,6 +525,143 @@ fn no_kwargs(name: &str, kwargs: &[(String, Expr)]) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+pub fn def_val_of(e: &Expr) -> Result<DefVal, String> {
+    match e {
+        Expr::Int(n) => Ok(DefVal::Int(*n)),
+        Expr::Float(f) => Ok(DefVal::Float(*f)),
+        Expr::Str(s) => Ok(DefVal::Str(s.clone())),
+        Expr::Bool(b) => Ok(DefVal::Bool(*b)),
+        Expr::Unary { op: UnOp::Neg, e } => match &**e {
+            Expr::Int(n) => Ok(DefVal::Int(-*n)),
+            Expr::Float(f) => Ok(DefVal::Float(-*f)),
+            _ => Err(
+                "default argument values must be simple literals (int, float, str, bool)"
+                    .to_string(),
+            ),
+        },
+        _ => Err(
+            "default argument values must be simple literals (int, float, str, bool)".to_string(),
+        ),
+    }
+}
+
+pub fn def_val_ty(d: &DefVal) -> Ty {
+    match d {
+        DefVal::Int(_) => Ty::Int,
+        DefVal::Float(_) => Ty::Float,
+        DefVal::Str(_) => Ty::Str,
+        DefVal::Bool(_) => Ty::Bool,
+    }
+}
+
+pub fn def_val_to_expr(d: &DefVal) -> Expr {
+    match d {
+        DefVal::Int(n) => Expr::Int(*n),
+        DefVal::Float(f) => Expr::Float(*f),
+        DefVal::Str(s) => Expr::Str(s.clone()),
+        DefVal::Bool(b) => Expr::Bool(*b),
+    }
+}
+
+pub struct BoundCall {
+    pub fixed: Vec<Expr>,
+    pub extras: Vec<Expr>,
+}
+
+pub fn bind_user_call(
+    name: &str,
+    sig: &FuncSig,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<BoundCall, String> {
+    let vararg = sig.vararg;
+    let fixed_n = if vararg.is_some() {
+        sig.params.len().saturating_sub(1)
+    } else {
+        sig.params.len()
+    };
+    let mut slots: Vec<Option<Expr>> = vec![None; fixed_n];
+    let mut extras: Vec<Expr> = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if i < fixed_n {
+            slots[i] = Some(a.clone());
+        } else if vararg.is_some() {
+            extras.push(a.clone());
+        } else {
+            return Err(format!(
+                "function '{}' expects at most {} argument(s), got {}",
+                name,
+                fixed_n,
+                args.len()
+            ));
+        }
+    }
+    for (k, v) in kwargs {
+        if let Some(j) = sig.param_names.iter().take(fixed_n).position(|n| n == k) {
+            if slots[j].is_some() {
+                return Err(format!(
+                    "function '{}': multiple values for argument '{}'",
+                    name, k
+                ));
+            }
+            slots[j] = Some(v.clone());
+        } else {
+            let is_var = match vararg {
+                Some(vi) => sig.param_names.get(vi).map(|n| n == k).unwrap_or(false),
+                None => false,
+            };
+            if is_var {
+                return Err(format!("function '{}': cannot pass *{} by keyword", name, k));
+            }
+            return Err(format!(
+                "function '{}' got an unexpected keyword argument '{}'",
+                name, k
+            ));
+        }
+    }
+    let mut fixed: Vec<Expr> = Vec::new();
+    for j in 0..fixed_n {
+        let e = match &slots[j] {
+            Some(e) => e.clone(),
+            None => {
+                if let Some(Some(d)) = sig.defaults.get(j) {
+                    def_val_to_expr(d)
+                } else {
+                    return Err(format!(
+                        "function '{}' is missing required argument '{}'",
+                        name, sig.param_names[j]
+                    ));
+                }
+            }
+        };
+        let t = infer_ty(&e, env, funcs, classes, modules)?;
+        if t != sig.params[j] {
+            return Err(format!(
+                "argument '{}' to function '{}' has type {:?}, expected {:?}",
+                sig.param_names[j], name, t, sig.params[j]
+            ));
+        }
+        fixed.push(e);
+    }
+    if let Some(vi) = vararg {
+        let vt = &sig.params[vi];
+        for a in &extras {
+            let t = infer_ty(a, env, funcs, classes, modules)?;
+            if t != *vt {
+                return Err(format!(
+                    "extra argument to function '{}' has type {:?}, expected {:?} (all *{} values must share one type)",
+                    name, t, vt, sig.param_names[vi]
+                ));
+            }
+        }
+    }
+    Ok(BoundCall { fixed, extras })
 }
 
 fn key_fn_ty(
@@ -3321,29 +3469,7 @@ fn call_ty(
         "type" => Err("type() is not supported".to_string()),
         _ => match funcs.get(name) {
             Some(sig) => {
-                if !kwargs.is_empty() {
-                    return Err(format!("function '{}' does not support keyword arguments", name));
-                }
-                if args.len() != sig.params.len() {
-                    return Err(format!(
-                        "function '{}' expects {} argument(s), got {}",
-                        name,
-                        sig.params.len(),
-                        args.len()
-                    ));
-                }
-                for (i, a) in args.iter().enumerate() {
-                    let t = infer_ty(a, env, funcs, classes, modules)?;
-                    if t != sig.params[i] {
-                        return Err(format!(
-                            "argument {} to '{}' has type {:?}, expected {:?}",
-                            i + 1,
-                            name,
-                            t,
-                            sig.params[i]
-                        ));
-                    }
-                }
+                bind_user_call(name, sig, args, kwargs, env, funcs, classes, modules)?;
                 Ok(sig.ret.clone())
             }
             None => Err(format!("unknown function '{}'", name)),
@@ -3387,8 +3513,45 @@ impl<'a> Scan<'a> {
                 let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
                 if self.classes.contains_key(name) {
                     self.ctor_calls.insert(name.clone(), tys);
-                } else if self.funcs.contains_key(name) {
-                    self.func_calls.insert(name.clone(), tys);
+                } else if let Some(sig) = self.funcs.get(name) {
+                    let fixed_n = if sig.vararg.is_some() {
+                        sig.params.len().saturating_sub(1)
+                    } else {
+                        sig.params.len()
+                    };
+                    let mut slots: Vec<Option<Ty>> = vec![None; sig.params.len()];
+                    for (i, t) in tys.iter().enumerate() {
+                        let idx = if i < fixed_n {
+                            i
+                        } else if let Some(vi) = sig.vararg {
+                            vi
+                        } else {
+                            continue;
+                        };
+                        if let Some(tt) = t {
+                            slots[idx] = Some(tt.clone());
+                        }
+                    }
+                    for (k, v) in kwargs {
+                        if let Some(j) = sig
+                            .param_names
+                            .iter()
+                            .take(fixed_n)
+                            .position(|n| n == k)
+                        {
+                            if let Some(tt) = self.ty(v, env) {
+                                slots[j] = Some(tt);
+                            }
+                        }
+                    }
+                    if let Some(prev) = self.func_calls.get(name) {
+                        for i in 0..slots.len().min(prev.len()) {
+                            if slots[i].is_none() {
+                                slots[i] = prev[i].clone();
+                            }
+                        }
+                    }
+                    self.func_calls.insert(name.clone(), slots);
                 }
                 for a in args {
                     self.walk_expr(a, env);
@@ -3577,8 +3740,13 @@ impl<'a> Scan<'a> {
                 Stmt::FuncDef { name, params, body, .. } => {
                     let mut fenv: HashMap<String, Ty> = HashMap::new();
                     if let Some(sig) = self.funcs.get(name) {
-                        for (n, t) in params.iter().zip(sig.params.iter()) {
-                            fenv.insert(n.clone(), t.clone());
+                        for (p, t) in params.iter().zip(sig.params.iter()) {
+                            let pt = if p.vararg {
+                                Ty::List(Box::new(t.clone()))
+                            } else {
+                                t.clone()
+                            };
+                            fenv.insert(p.name.clone(), pt);
                         }
                     }
                     self.walk_stmts(body, &mut fenv, None);
@@ -3592,18 +3760,36 @@ impl<'a> Scan<'a> {
                             if let Stmt::FuncDef { name: mname, params, body: mbody, .. } = m {
                                 let mut menv = cenv.clone();
                                 if mname == "__init__" {
-                                    for (n, t) in params.iter().skip(1).zip(info.init_args.iter()) {
-                                        menv.insert(n.clone(), t.clone());
+                                    for (p, t) in params.iter().skip(1).zip(info.init_args.iter()) {
+                                        menv.insert(p.name.clone(), t.clone());
                                     }
                                 } else if let Some(mi) = info.methods.get(mname) {
                                     let skip = if mi.is_static { 0 } else { 1 };
-                                    for (n, t) in params.iter().skip(skip).zip(mi.params.iter()) {
-                                        menv.insert(n.clone(), t.clone());
+                                    for (p, t) in params.iter().skip(skip).zip(mi.params.iter()) {
+                                        menv.insert(p.name.clone(), t.clone());
                                     }
                                 }
                                 self.walk_stmts(mbody, &mut menv, Some(name.as_str()));
                             }
                         }
+                    }
+                }
+                Stmt::Match { subject, cases } => {
+                    self.walk_expr(subject, env);
+                    let st = self.ty(subject, env);
+                    for c in cases {
+                        let mut e2 = env.clone();
+                        if let Some(t) = &st {
+                            for p in &c.patterns {
+                                if let Pattern::Capture(n) = p {
+                                    e2.insert(n.clone(), t.clone());
+                                }
+                            }
+                        }
+                        if let Some(g) = &c.guard {
+                            self.walk_expr(g, &e2);
+                        }
+                        self.walk_stmts(&c.body, &mut e2, class);
                     }
                 }
                 Stmt::Return(Some(e)) => self.walk_expr(e, env),
@@ -3625,7 +3811,7 @@ impl<'a> Scan<'a> {
                     self.walk_expr(e, env);
                 }
                 Stmt::Import { .. } | Stmt::FromImport { .. } => {}
-                Stmt::Try { body, handlers, finally } => {
+                Stmt::Try { body, handlers, orelse, finally } => {
                     let mut e1 = env.clone();
                     self.walk_stmts(body, &mut e1, class);
                     for h in handlers {
@@ -3635,6 +3821,8 @@ impl<'a> Scan<'a> {
                         }
                         self.walk_stmts(&h.body, &mut e2, class);
                     }
+                    let mut e4 = env.clone();
+                    self.walk_stmts(orelse, &mut e4, class);
                     let mut e3 = env.clone();
                     self.walk_stmts(finally, &mut e3, class);
                 }
@@ -3682,12 +3870,20 @@ pub fn stmts_have_yield(stmts: &[Stmt]) -> bool {
             Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
                 if stmts_have_yield(body) { return true; }
             }
-            Stmt::Try { body, handlers, finally } => {
-                if stmts_have_yield(body) || stmts_have_yield(finally) {
+            Stmt::Try { body, handlers, orelse, finally } => {
+                if stmts_have_yield(body)
+                    || stmts_have_yield(orelse)
+                    || stmts_have_yield(finally)
+                {
                     return true;
                 }
                 for h in handlers {
                     if stmts_have_yield(&h.body) { return true; }
+                }
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases {
+                    if stmts_have_yield(&c.body) { return true; }
                 }
             }
             Stmt::With { body, .. } => {
@@ -3714,12 +3910,20 @@ pub fn stmts_have_return(stmts: &[Stmt]) -> bool {
             Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
                 if stmts_have_return(body) { return true; }
             }
-            Stmt::Try { body, handlers, finally } => {
-                if stmts_have_return(body) || stmts_have_return(finally) {
+            Stmt::Try { body, handlers, orelse, finally } => {
+                if stmts_have_return(body)
+                    || stmts_have_return(orelse)
+                    || stmts_have_return(finally)
+                {
                     return true;
                 }
                 for h in handlers {
                     if stmts_have_return(&h.body) { return true; }
+                }
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases {
+                    if stmts_have_return(&c.body) { return true; }
                 }
             }
             Stmt::With { body, .. } => {
@@ -3804,7 +4008,7 @@ fn first_yield_ty(
                     return Some(t);
                 }
             }
-            Stmt::Try { body, handlers, finally } => {
+            Stmt::Try { body, handlers, orelse, finally } => {
                 if let Some(t) = first_yield_ty(body, &e, funcs, classes, modules) {
                     return Some(t);
                 }
@@ -3817,8 +4021,18 @@ fn first_yield_ty(
                         return Some(t);
                     }
                 }
+                if let Some(t) = first_yield_ty(orelse, &e, funcs, classes, modules) {
+                    return Some(t);
+                }
                 if let Some(t) = first_yield_ty(finally, &e, funcs, classes, modules) {
                     return Some(t);
+                }
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases {
+                    if let Some(t) = first_yield_ty(&c.body, &e, funcs, classes, modules) {
+                        return Some(t);
+                    }
                 }
             }
             Stmt::With { as_name, body, .. } => {
@@ -3914,7 +4128,7 @@ fn scan_return_stmts(
                     }
                 }
             }
-            Stmt::Try { body, handlers, finally } => {
+            Stmt::Try { body, handlers, orelse, finally } => {
                 let mut e1 = env.clone();
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
                 for h in handlers {
@@ -3924,8 +4138,24 @@ fn scan_return_stmts(
                     }
                     scan_return_stmts(&h.body, &mut e2, funcs, classes, modules, found);
                 }
+                let mut e4 = env.clone();
+                scan_return_stmts(orelse, &mut e4, funcs, classes, modules, found);
                 let mut e3 = env.clone();
                 scan_return_stmts(finally, &mut e3, funcs, classes, modules, found);
+            }
+            Stmt::Match { subject, cases } => {
+                let st = infer_ty(subject, env, funcs, classes, modules).ok();
+                for c in cases {
+                    let mut e2 = env.clone();
+                    if let Some(t) = &st {
+                        for p in &c.patterns {
+                            if let Pattern::Capture(n) = p {
+                                e2.insert(n.clone(), t.clone());
+                            }
+                        }
+                    }
+                    scan_return_stmts(&c.body, &mut e2, funcs, classes, modules, found);
+                }
             }
             Stmt::AnnAssign { name, annot, default } => {
                 if let Some(d) = default {
@@ -4050,13 +4280,17 @@ fn method_mutates(
             }
             Stmt::Return(Some(e)) => expr_mutates(e, self_class, known),
             Stmt::ExprStmt(e) => expr_mutates(e, self_class, known),
-            Stmt::Try { body, handlers, finally } => {
+            Stmt::Try { body, handlers, orelse, finally } => {
                 body.iter().any(|x| stmt_mutates(x, self_class, known))
                     || handlers.iter().any(|h| {
                         h.body.iter().any(|x| stmt_mutates(x, self_class, known))
                     })
+                    || orelse.iter().any(|x| stmt_mutates(x, self_class, known))
                     || finally.iter().any(|x| stmt_mutates(x, self_class, known))
             }
+            Stmt::Match { cases, .. } => cases.iter().any(|c| {
+                c.body.iter().any(|x| stmt_mutates(x, self_class, known))
+            }),
             Stmt::AnnAssign { default: Some(e), .. } => expr_mutates(e, self_class, known),
             Stmt::Yield(e) => expr_mutates(e, self_class, known),
             Stmt::With { body, .. } => body.iter().any(|x| stmt_mutates(x, self_class, known)),
@@ -4149,7 +4383,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
     }
 
     // 2. Raw function defs and class defs
-    let mut raw_funcs: Vec<(String, Vec<String>, Vec<Stmt>)> = Vec::new();
+    let mut raw_funcs: Vec<(String, Vec<Param>, Vec<Stmt>)> = Vec::new();
     let mut raw_classes: Vec<(String, Option<String>, Vec<Stmt>, bool)> = Vec::new();
     for s in stmts {
         match s {
@@ -4199,11 +4433,17 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         for st in body {
             match st {
                 Stmt::FuncDef { name, params, body, is_static, is_property } => {
+                    if params.iter().any(|p| p.default.is_some() || p.vararg) {
+                        return Err(format!(
+                            "class '{}': method '{}': default arguments and *args are only supported on top-level functions",
+                            cname, name
+                        ));
+                    }
                     if name == "__init__" && *is_property {
                         return Err(format!("class '{}': __init__ cannot be a property", cname));
                     }
                     if *is_property {
-                        if params.len() != 1 || params[0] != "self" {
+                        if params.len() != 1 || params[0].name != "self" {
                             return Err(format!(
                                 "property '{}.{}' must take only self (no extra parameters)",
                                 cname, name
@@ -4226,7 +4466,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         }
                         rc.static_methods.push(MethodDef {
                             name: name.clone(),
-                            params: params.clone(),
+                            params: params.iter().map(|p| p.name.clone()).collect(),
                             body: body.clone(),
                             is_property: false,
                         });
@@ -4250,14 +4490,14 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         }
                     }
                     if name == "__init__" {
-                        if params.is_empty() || params[0] != "self" {
+                        if params.is_empty() || params[0].name != "self" {
                             return Err(format!(
                                 "class '{}': __init__ must take self as its first parameter",
                                 cname
                             ));
                         }
                         rc.init_own = true;
-                        rc.init_params = params[1..].to_vec();
+                        rc.init_params = params[1..].iter().map(|p| p.name.clone()).collect();
                         for st2 in body {
                             match st2 {
                                 Stmt::AttrAssign { obj, attr, value } => {
@@ -4293,7 +4533,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                             }
                         }
                     } else {
-                        if params.is_empty() || params[0] != "self" {
+                        if params.is_empty() || params[0].name != "self" {
                             return Err(format!(
                                 "method '{}.{}' must take self as its first parameter",
                                 cname, name
@@ -4307,7 +4547,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         }
                         rc.methods.push(MethodDef {
                             name: name.clone(),
-                            params: params[1..].to_vec(),
+                            params: params[1..].iter().map(|p| p.name.clone()).collect(),
                             body: body.clone(),
                             is_property: false,
                         });
@@ -4555,11 +4795,40 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
     // 4. Initial function signatures
     let mut funcs: HashMap<String, FuncSig> = HashMap::new();
     for (name, params, body) in &raw_funcs {
+        let mut vararg: Option<usize> = None;
+        for (i, p) in params.iter().enumerate() {
+            if p.vararg {
+                if i + 1 != params.len() {
+                    return Err(format!(
+                        "function '{}': *args must be the last parameter",
+                        name
+                    ));
+                }
+                vararg = Some(i);
+            }
+        }
+        let mut ptypes: Vec<Ty> = Vec::new();
+        let mut defaults: Vec<Option<DefVal>> = Vec::new();
+        let mut param_names: Vec<String> = Vec::new();
+        for p in params.iter() {
+            param_names.push(p.name.clone());
+            if let Some(d) = &p.default {
+                let dv = def_val_of(d)?;
+                ptypes.push(def_val_ty(&dv));
+                defaults.push(Some(dv));
+            } else {
+                ptypes.push(Ty::Int);
+                defaults.push(None);
+            }
+        }
         funcs.insert(
             name.clone(),
             FuncSig {
-                params: vec![Ty::Int; params.len()],
+                params: ptypes,
                 ret: Ty::Unit,
+                param_names,
+                defaults,
+                vararg,
             },
         );
         let _ = body;
@@ -4582,10 +4851,14 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
 
         // update funcs
         for (name, params, body) in &raw_funcs {
-            let mut ptypes = funcs
-                .get(name)
-                .map(|s| s.params.clone())
-                .unwrap_or_else(|| vec![Ty::Int; params.len()]);
+            let mut sig = funcs.get(name).cloned().unwrap_or(FuncSig {
+                params: vec![Ty::Int; params.len()],
+                ret: Ty::Unit,
+                param_names: params.iter().map(|p| p.name.clone()).collect(),
+                defaults: vec![None; params.len()],
+                vararg: params.iter().position(|p| p.vararg),
+            });
+            let mut ptypes = sig.params.clone();
             if let Some(tys) = scan.func_calls.get(name) {
                 for (i, t) in tys.iter().enumerate() {
                     if i < ptypes.len() {
@@ -4595,18 +4868,22 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     }
                 }
             }
+            sig.params = ptypes.clone();
             let mut env: HashMap<String, Ty> = HashMap::new();
-            for (n, t) in params.iter().zip(ptypes.iter()) {
-                env.insert(n.clone(), t.clone());
+            for (i, p) in params.iter().enumerate() {
+                if i >= ptypes.len() {
+                    break;
+                }
+                let pt = if p.vararg {
+                    Ty::List(Box::new(ptypes[i].clone()))
+                } else {
+                    ptypes[i].clone()
+                };
+                env.insert(p.name.clone(), pt);
             }
             let ret = infer_return(body, &env, &funcs_prev, &classes_prev, &modules);
-            funcs.insert(
-                name.clone(),
-                FuncSig {
-                    params: ptypes,
-                    ret,
-                },
-            );
+            sig.ret = ret;
+            funcs.insert(name.clone(), sig);
         }
 
         // update classes

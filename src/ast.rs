@@ -52,6 +52,30 @@ pub struct ExceptHandler {
 }
 
 #[derive(Debug, Clone)]
+pub struct Param {
+    pub name: String,
+    pub default: Option<Expr>,
+    pub vararg: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Pattern {
+    Wildcard,
+    Capture(String),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchCase {
+    pub patterns: Vec<Pattern>,
+    pub guard: Option<Expr>,
+    pub body: Vec<Stmt>,
+}
+
+#[derive(Debug, Clone)]
 pub enum Stmt {
     Assign {
         name: String,
@@ -99,7 +123,7 @@ pub enum Stmt {
     },
     FuncDef {
         name: String,
-        params: Vec<String>,
+        params: Vec<Param>,
         body: Vec<Stmt>,
         is_static: bool,
         is_property: bool,
@@ -131,7 +155,12 @@ pub enum Stmt {
     Try {
         body: Vec<Stmt>,
         handlers: Vec<ExceptHandler>,
+        orelse: Vec<Stmt>,
         finally: Vec<Stmt>,
+    },
+    Match {
+        subject: Expr,
+        cases: Vec<MatchCase>,
     },
     Raise {
         kind: Option<String>,

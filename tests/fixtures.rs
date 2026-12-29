@@ -276,3 +276,46 @@ fn unsupported_import_is_clear() {
     let err = qantara::convert("import numpy as np\n").unwrap_err();
     assert!(err.contains("unsupported import"), "unexpected error: {}", err);
 }
+
+
+#[test]
+fn rejects_v09_out_of_scope() {
+    let e1 = qantara::convert("def f(**kw):\n    return 1\n").unwrap_err();
+    assert!(e1.contains("**kwargs"), "unexpected error: {}", e1);
+    let e2 = qantara::convert("@deco\ndef g():\n    return 1\n").unwrap_err();
+    assert!(
+        e2.contains("decorator @deco is not supported"),
+        "unexpected error: {}",
+        e2
+    );
+    let e3 = qantara::convert("match 1:\n    case [a, b]:\n        print(a)\n").unwrap_err();
+    assert!(
+        e3.contains("class and sequence patterns are not supported"),
+        "unexpected error: {}",
+        e3
+    );
+    let e4 = qantara::convert("def f(a=1):\n    return a\nprint(f(1, a=2))\n").unwrap_err();
+    assert!(
+        e4.contains("multiple values for argument 'a'"),
+        "unexpected error: {}",
+        e4
+    );
+    let e5 = qantara::convert("def f(a):\n    return a\nprint(f(b=1))\n").unwrap_err();
+    assert!(
+        e5.contains("unexpected keyword argument 'b'"),
+        "unexpected error: {}",
+        e5
+    );
+    let e6 = qantara::convert("def f(a=1, b):\n    return a\n").unwrap_err();
+    assert!(
+        e6.contains("non-default argument follows default argument"),
+        "unexpected error: {}",
+        e6
+    );
+    let e7 = qantara::convert("def f(a):\n    return a\nprint(f())\n").unwrap_err();
+    assert!(
+        e7.contains("missing required argument 'a'"),
+        "unexpected error: {}",
+        e7
+    );
+}

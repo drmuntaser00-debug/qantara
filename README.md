@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.7.0. التحويل يمر بثلاث مراحل:
+نسخة v0.9.0. التحويل يمر بثلاث مراحل:
 
 1. تحليل Python إلى شجرة الكود (AST) عبر lexer و parser خاصين بالأداة (بدون تبعيات خارجية)
 2. استنتاج الأنواع وبناء بيئة الرموز (دوال، أصناف، ثوابت الأصناف، وحدات مستوردة، حزم محلية)
@@ -19,9 +19,11 @@
 | المتغيرات والأنواع | `int`, `float`, `str`, `bool`, tuples, lists, sets, dicts |
 | العمليات | `+ - * / // % **`، `== != < <= > >=`، `and/or/not`، `in/not in`، `is None`، وعمليات المجموعات `| & ^ -` |
 | التحكم | `if/elif/else`، `while` مع `break/continue`، `for range(...)` بخطوة، `for` على القوائم/النصوص/المجموعات/القواميس/الطوابير |
-| الدوال | `def` مع `return`، والأنواع تُستنتج من مواضع الاستدعاء |
+| الدوال | `def` مع `return`، والأنواع تُستنتج من مواضع الاستدعاء؛ وسائط افتراضية `def f(a, b=2)`، ووسائط بالاسم `f(1, b=3)`، و`*args` (نوع واحد يُستنتج من مواضع النداء ويمثَّل `Vec<T>`)، و`/` للمعلمات الموضعية فقط، وتعليقات الأنواع `x: int` و`-> str` تُقرأ وتُتجاهل |
 | الدوال المدمجة | `len/str/int/float/bool/abs/sum/min/max/sorted/map/filter/enumerate/zip/any/all/round/isinstance/chr/ord/repr/range/list/set`؛ `enumerate` و`zip` ترجع قوائم tuples وتصلح لـ `for`، و`min/max/sorted` تدعم `key=` (lambda أو دالة أو `len`/`abs`/`ord`)، و`sum(xs, start)`، و`round(x, n)` |
 | f-strings | `{expr}`، `{{ }}`، صيغة `:.Nf` و`:d` و`:s` |
+| نصوص متعددة الأسطر واستمرار | نصوص بثلاث علامات اقتباس `"""..."""` و`'''...'''` بمحتوى متعدد الأسطر، واستمرار السطر بشرطة خلفية، والاستمرار الضمني داخل `()` و`[]` و`{}` مع تعليقات |
+| match/case | `match` مع أنماط حرفية (int/float/str/bool)، `_`، التقاط متغير `case n:` كآخر حالة، أنماط OR `case 1 | 2:`، وحارس `case _ if cond:` |
 | tuples | إنشاء، فهرسة ثابتة، فك تسلسل `a, b = ...`، `for k, v in ...` |
 | lists | فهرسة موجبة/سالبة، إسناد عنصر، slicing `x[a:b:c]`، `append/pop/remove/extend/insert/sort/index/count/clear/copy/reverse`، `sort(key=..., reverse=)` |
 | sets | `{1, 2}`، `set(xs)`، `add/remove/discard/clear/copy/union/intersection/difference`، `|= &= -= ^=`، `in`، `len`، ترتيب ثابت |
@@ -34,7 +36,7 @@
 | lambda | مع `sorted(key=...)` و`list(map(...))` و`list(filter(...))` و`list.sort(key=...)` و`functools.reduce` |
 | الأصناف | `class` مع `__init__`، خصائص `self.x`، طرق `&self`/`&mut self` تُستنتج تلقائياً، وراثة بسلسلة بعمق 2+، `super().__init__(...)` و`super().method(...)` لأي طريقة، `@property` للـ getters (تُقرأ بدون أقواس)، `__eq__` اختياري، `__str__`/`__repr__`، ثوابت الصنف، `@staticmethod`، مشاركة المرجع عبر `Rc<RefCell<...>>` |
 | dataclasses | `@dataclass` مع حقول `name: int/str/float/bool` (يولّد `__init__` تلقائياً) |
-| try/except | `try` مع عدة `except`، `except (ValueError, KeyError) as e`، `finally`، و`raise` عاري داخل except لإعادة رفع نفس الخطأ |
+| try/except | `try` مع عدة `except`، `except (ValueError, KeyError) as e`، `else` (يعمل عند عدم حدوث خطأ)، `finally`، و`raise` عاري داخل except لإعادة رفع نفس الخطأ |
 | استثناءات مخصصة | `class MyError(Exception): pass` (وأي اسم من أسماء استثناءات بايثون القياسية كأب)، تُرفع بالرسالة وتُصطاد بالاسم عبر `except MyError as e` |
 | raise | `raise ValueError("...")` وأي اسم نوع استثناء آخر يُخزَّن كنص |
 | generators | `yield` داخل دالة (مع `if/while/for` بسيطة) يتحوّل لدالة ترجع `Vec<T>` تصلح لـ `for` و`list()` و`sum()` |
@@ -73,7 +75,7 @@
 
 ## القيود
 
-- النطاق معلن: أي كود خارج الجداول أعلى (مثل `input()`, `global`, `nonlocal`, `yield from`, generator expressions, الوراثة المتعددة, `try/else`, auto-properties/dunders غير المدعومة) يُرفض برسالة خطأ واضحة.
+- النطاق معلن: أي كود خارج الجداول أعلى (مثل `input()`, `global`, `nonlocal`, `yield from`, generator expressions, الوراثة المتعددة, `**kwargs`, auto-properties/dunders غير المدعومة) يُرفض برسالة خطأ واضحة.
 - القيم داخل `dict` لازم تكون من نوع واحد (نفس قيد قائمة/مجموعة العناصر).
 - `random.seed(n)` يعطي تسلسلاً حتمياً داخل الكود المولّد، لكنه مختلف عن Mersenne Twister في Python.
 - `argparse` الحد الأدنى فقط: arguments اختيارية بـ `--name`، `store_true`، و`default=`، بدون subcommands أو positional required.
@@ -228,7 +230,9 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 - dict وset يُخزَّنان في HashMap/BTreeSet، فترتيب التكرار قد يختلف عن Python ولا يعتمد على ترتيب الإدراج.
 - re محرك مبسط وليس PCRE كاملاً؛ random مولّد xorshift حتمي وليس Mersenne Twister؛ datetime حساب مدني UTC بلا مناطق زمنية.
 - try/except مبني على catch_unwind حول كتل try، فيلتقط ما يُرفع داخل الكتلة فقط ولا يلتقط abort.
-- غير معالَج بعد: big ints، النصوص بثلاث علامات اقتباس، استمرار الأسطر داخل الأقواس، الوسائط الافتراضية/الكلمات المفتاحية، match/case، async/await، decorators مخصصة، طبقة IR منفصلة، تقسيم codegen.rs.
+- match/case يدعم الأنماط الحرفية و`_` والتقاط متغير (لازم يكون آخر حالة) و`1 | 2` والحارس `if`؛ أنماط التسلسل/الأصناف/القاموس وأنماط `None` مرفوضة برسالة واضحة، ونوع النمط لازم يطابق نوع الموضوع.
+- الوسائط الافتراضية والـ `*args` في الدوال العلوية فقط (لا في طرق الأصناف)، وقيم الافتراضي حروف بسيطة (int/float/str/bool)، ونوع `*args` واحد يُستنتج من مواضع النداء.
+- غير معالَج بعد: big ints، `**kwargs`، async/await، decorators مخصصة (المدعوم: @staticmethod/@property/@dataclass/@lru_cache)، أنماط match المتقدمة، طبقة IR منفصلة، تقسيم codegen.rs.
 
 ## الترخيص
 
