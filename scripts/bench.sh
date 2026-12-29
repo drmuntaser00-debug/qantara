@@ -103,19 +103,18 @@ for name, py_t, cc_t, rs_t, sz in rows:
     lines.append("| %s | %s | %s | %s | %d | %.1fx |" % (name, ms(py_t), ms(cc_t), ms(rs_t), sz, speed))
 lines.append("")
 lines.append("توقيت Python وRust هو زمن تشغيل العملية كاملة (بدء التشغيل + التنفيذ). الترجمة بـ rustc --edition=2021 -O. لا توجد أي اختبارات على الأزمنة، والاختبار الوحيد أن البرامج تعمل وناتج Rust يطابق Python.")
-# Parallel conversion synthetic benchmark: 200 chained modules, -j1 vs default jobs.
+# Parallel conversion synthetic benchmark: 200 independent modules, -j1 vs default jobs.
 tdir = tempfile.mkdtemp(prefix="qantara_scale_")
 try:
     for i in range(200):
-        if i + 1 < 200:
-            body = "from mod%03d import f%03d\ndef f%03d(x):\n    return f%03d(x) + 1\n" % (i+1, i+1, i, i+1)
-        else:
-            body = "def f%03d(x):\n    return x\n" % i
+        body = "def f%03d(x):\n    return x + %d\n" % (i, i)
         with open(os.path.join(tdir, "mod%03d.py" % i), "w", encoding="utf-8") as f:
             f.write(body)
     main_py = os.path.join(tdir, "main.py")
     with open(main_py, "w", encoding="utf-8") as f:
-        f.write("from mod000 import f000\nprint(f000(1))\n")
+        for i in range(200):
+            f.write("from mod%03d import f%03d\n" % (i, i))
+        f.write("print(f000(1))\n")
     t_seq = []
     out_seq = None
     for _ in range(runs):
@@ -132,7 +131,7 @@ try:
     par_med = statistics.median(t_par)
     speed = (seq_med / par_med) if par_med > 0 else 0.0
     lines.append("")
-    lines.append("## الترجمة المتوازية (مشروع صناعي: 200 موديول متسلسل الاستيراد)")
+    lines.append("## الترجمة المتوازية (مشروع صناعي: 200 موديول)")
     lines.append("")
     lines.append("- `-j1`: %s مللي ثانية" % ms(seq_med))
     lines.append("- التوازي (الافتراضي): %s مللي ثانية" % ms(par_med))

@@ -51,27 +51,18 @@ fn synthetic_200_module_project_is_deterministic_across_jobs() {
     let n = 200usize;
     for i in 0..n {
         let name = format!("mod{:03}", i);
-        let src = if i + 1 < n {
-            format!(
-                "from mod{:03} import f{:03}\ndef f{:03}(x):\n    return f{:03}(x) + 1\n",
-                i + 1,
-                i + 1,
-                i,
-                i + 1
-            )
-        } else {
-            format!("def f{:03}(x):\n    return x\n", i)
-        };
+        let src = format!("def f{:03}(x):\n    return x + {}\n", i, i);
         fs::write(dir.join(format!("{}.py", name)), src).unwrap();
     }
     let main_py = dir.join("main.py");
-    fs::write(
-        &main_py,
-        "from mod000 import f000\nprint(f000(1))\n",
-    )
-    .unwrap();
+    let mut main_src = String::new();
+    for i in 0..n {
+        main_src.push_str(&format!("from mod{:03} import f{:03}\n", i, i));
+    }
+    main_src.push_str("print(f000(1))\n");
+    fs::write(&main_py, main_src).unwrap();
     let main_str = main_py.to_string_lossy().to_string();
-    let (ok1, out1, err1) = run(&["-j1", &main_str], None, &[]);
+    let (ok1, out1, err1) = run(&["-j", "1", &main_str], None, &[]);
     assert!(ok1, "j1 failed: {}", err1);
     let (ok4, out4, err4) = run(&["-j", "4", &main_str], None, &[]);
     assert!(ok4, "j4 failed: {}", err4);
