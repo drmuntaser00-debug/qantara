@@ -14,7 +14,8 @@ e = "" and "no"
 print(e)
 f = [1, 2] or [3]
 print(f)
-g = [] or [9, 8]
+empty = [1, 2][2:]
+g = empty or [9, 8]
 print(g)
 h = 0.0 or 2.5
 print(h)
@@ -52,5 +53,5 @@ x = 0
 while x or False:
     print("never-while")
     x = 1
-print(len([] or [1, 2, 3]))
+print(len(empty or [1, 2, 3]))
 print(("a" or "b") + ("c" and "d"))
