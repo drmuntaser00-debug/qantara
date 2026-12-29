@@ -1,0 +1,55 @@
+--- a/src/codegen.rs
++++ b/src/codegen.rs
+@@ -2100,10 +2148,18 @@
+                                 _ => return Err("% formatting needs a literal string on the left".to_string()),
+                             };
+                             self.emit_percent_format(&tmpl, r)
+-                        } else if lt == Ty::Int && rt == Ty::Int {
+-                            Ok(format!("__qmod({}, {})", a, b))
++                        } else if arith_kind_int(&lt) && arith_kind_int(&rt) {
++                            Ok(format!(
++                                "__qmod({}, {})",
++                                as_i64_code(&lt, &a),
++                                as_i64_code(&rt, &b)
++                            ))
+                         } else {
+-                            Ok(format!("__qmodf({} as f64, {} as f64)", a, b))
++                            Ok(format!(
++                                "__qmodf({}, {})",
++                                as_f64_code(&lt, &a),
++                                as_f64_code(&rt, &b)
++                            ))
+                         }
+                     }
+                     BinOp::Add => {
+@@ -2124,15 +2180,22 @@
+                             Ok(format!("__qdt_add({}, {})", b, a))
+                         } else if lt == Ty::TimeDelta && rt == Ty::TimeDelta {
+                             Ok(format!("__qtd_add({}, {})", a, b))
++                        } else if is_num_arith(&lt) && is_num_arith(&rt) {
++                            if lt == Ty::Float || rt == Ty::Float {
++                                Ok(format!(
++                                    "({} + {})",
++                                    as_f64_code(&lt, &a),
++                                    as_f64_code(&rt, &b)
++                                ))
++                            } else {
++                                Ok(format!(
++                                    "__qadd({}, {})",
++                                    as_i64_code(&lt, &a),
++                                    as_i64_code(&rt, &b)
++                                ))
++                            }
+                         } else {
+-                            let sym = bin_sym(*op);
+-                            if lt == Ty::Int && rt == Ty::Float {
+-                                Ok(format!("(({} as f64) {} {})", a, sym, b))
+-                            } else if lt == Ty::Float && rt == Ty::Int {
+-                                Ok(format!("({} {} ({} as f64))", a, sym, b))
+-                            } else {
+-                                Ok(format!("({} {} {})", a, sym, b))
+-                            }
++                            Err(format!("unsupported binary + between {:?} and {:?}", lt, rt))
+                         }
+                     }
+                     BinOp::Sub => {

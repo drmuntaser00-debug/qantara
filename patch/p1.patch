@@ -1,0 +1,59 @@
+--- a/src/codegen.rs
++++ b/src/codegen.rs
+@@ -127,6 +127,29 @@
+         BinOp::BitOr => "|",
+         BinOp::BitAnd => "&",
+         BinOp::BitXor => "^",
++    }
++}
++
++fn is_num_arith(t: &Ty) -> bool {
++    matches!(t, Ty::Int | Ty::Float | Ty::Bool)
++}
++
++fn as_f64_code(ty: &Ty, code: &str) -> String {
++    match ty {
++        Ty::Float => format!("({})", code),
++        Ty::Bool => format!("((({}) as i64) as f64)", code),
++        _ => format!("(({}) as f64)", code),
++    }
++}
++
++fn arith_kind_int(t: &Ty) -> bool {
++    matches!(t, Ty::Int | Ty::Bool)
++}
++
++fn as_i64_code(ty: &Ty, code: &str) -> String {
++    match ty {
++        Ty::Bool => format!("(({}) as i64)", code),
++        _ => format!("({})", code),
+     }
+ }
+ 
+@@ -1525,7 +1548,12 @@
+                 if *vty != Ty::Int {
+                     return Err("integer augmented assignment needs an int".to_string());
+                 }
+-                Ok(format!("({} {} {})", cur_code, bin_sym(op), rhs))
++                let helper = match op {
++                    BinOp::Add => "__qadd",
++                    BinOp::Sub => "__qsub",
++                    _ => "__qmul",
++                };
++                Ok(format!("{}({}, {})", helper, cur_code, rhs))
+             }
+             (Ty::Int, BinOp::FloorDiv) => {
+                 if *vty != Ty::Int {
+@@ -1563,7 +1591,11 @@
+                 } else {
+                     format!("({})", rhs)
+                 };
+-                Ok(format!("({} {} {})", cur_code, bin_sym(op), r))
++                if op == BinOp::Div {
++                    Ok(format!("__qdiv({}, {})", cur_code, r))
++                } else {
++                    Ok(format!("({} {} {})", cur_code, bin_sym(op), r))
++                }
+             }
+             (Ty::Float, BinOp::Pow) => {
+                 if !vty.numeric() {
