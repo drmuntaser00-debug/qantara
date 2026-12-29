@@ -11,3 +11,7 @@ def fallback():
 
 print(0 or fallback())
 print(1 or fallback())
+word = "preserve me"
+selected = word or "fallback"
+print(word)
+print(selected)
