@@ -7,7 +7,7 @@
 use crate::ast::{BinOp, BoolOp, CmpOp, Stmt, UnOp};
 use crate::types::Ty;
 
-use super::{Callee, IrExpr, IrExprKind, IrFStrPart, IrStmt};
+use super::{Callee, IrExceptHandler, IrExpr, IrExprKind, IrFStrPart, IrMatchCase, IrStmt};
 
 /// أقصى طول نص ناتج من طيّ الدمج أو التكرار.
 const MAX_STR_LEN: usize = 64 * 1024;
@@ -591,10 +591,21 @@ pub fn optimize_expr(e: &IrExpr) -> IrExpr {
 
 fn is_terminator(s: &IrStmt) -> bool {
     match s {
-        IrStmt::Return(_) | IrStmt::Break | IrStmt::Continue => true,
+        IrStmt::Return(_) | IrStmt::Break | IrStmt::Continue | IrStmt::Raise { .. } => true,
         IrStmt::Legacy(Stmt::Raise { .. }) => true,
         _ => false,
     }
+}
+
+/// يحسّن كل جملة في بلوك لوحدها من غير ما يسقط اللي بعد المنتهيات.
+/// بيستخدم في أجسام try/match لأن المسار القديم كان بيمشي على كل جملة
+/// لوحدها من غير قطع بين الجمل.
+fn optimize_block_flat(stmts: &[IrStmt]) -> Vec<IrStmt> {
+    let mut out: Vec<IrStmt> = Vec::new();
+    for s in stmts {
+        out.extend(optimize_stmt(s));
+    }
+    out
 }
 
 /// يطوي جملة واحدة؛ ممكن ترجع صفر جمل (while False) أو أكتر من جملة
@@ -662,6 +673,54 @@ pub fn optimize_stmt(s: &IrStmt) -> Vec<IrStmt> {
         IrStmt::Continue => vec![IrStmt::Continue],
         IrStmt::Pass => vec![IrStmt::Pass],
         IrStmt::Expr(e) => vec![IrStmt::Expr(optimize_expr(e))],
+        IrStmt::Try {
+            body,
+            handlers,
+            orelse,
+            finally,
+        } => vec![IrStmt::Try {
+            body: optimize_block_flat(body),
+            handlers: handlers
+                .iter()
+                .map(|h| IrExceptHandler {
+                    kinds: h.kinds.clone(),
+                    name: h.name.clone(),
+                    body: optimize_block_flat(&h.body),
+                })
+                .collect(),
+            orelse: optimize_block_flat(orelse),
+            finally: optimize_block_flat(finally),
+        }],
+        IrStmt::With {
+            path,
+            mode,
+            as_name,
+            body,
+        } => vec![IrStmt::With {
+            path: optimize_expr(path),
+            mode: mode.clone(),
+            as_name: as_name.clone(),
+            body: optimize_block(body),
+        }],
+        IrStmt::Match { subject, cases } => vec![IrStmt::Match {
+            subject: optimize_expr(subject),
+            cases: cases
+                .iter()
+                .map(|c| IrMatchCase {
+                    patterns: c.patterns.clone(),
+                    guard: c.guard.as_ref().map(optimize_expr),
+                    body: optimize_block_flat(&c.body),
+                })
+                .collect(),
+        }],
+        IrStmt::Raise { kind, msg } => vec![IrStmt::Raise {
+            kind: kind.clone(),
+            msg: msg.as_ref().map(optimize_expr),
+        }],
+        IrStmt::Assert { cond, msg } => vec![IrStmt::Assert {
+            cond: optimize_expr(cond),
+            msg: msg.as_ref().map(optimize_expr),
+        }],
         IrStmt::Legacy(st) => vec![IrStmt::Legacy(st.clone())],
     }
 }
