@@ -28,6 +28,8 @@ pub struct Options {
     pub cache_stats: bool,
     /// Run the IR optimizer (constant folding + dead branch/code removal). On by default.
     pub optimize: bool,
+    /// Maximum number of diagnostics reported per file (default 20).
+    pub max_errors: usize,
 }
 
 impl Options {
@@ -49,6 +51,7 @@ impl Options {
             cache_dir,
             cache_stats,
             optimize: true,
+            max_errors: 20,
         }
     }
 }
@@ -74,7 +77,12 @@ pub fn check(source: &str) -> Result<(), String> {
 
 /// Validate syntax only and report every recoverable syntax error.
 pub fn check_all(source: &str) -> Result<(), Vec<String>> {
-    match multierror::parse_module_multi(source) {
+    check_all_opts(source, 20)
+}
+
+/// Validate syntax only, reporting up to `max_errors` syntax errors.
+pub fn check_all_opts(source: &str, max_errors: usize) -> Result<(), Vec<String>> {
+    match multierror::parse_module_multi_opts(source, max_errors) {
         Ok(_) => Ok(()),
         Err(errs) => Err(errs),
     }
@@ -97,5 +105,5 @@ pub fn convert_file_opts(
     opts: &Options,
 ) -> Result<String, Vec<String>> {
     let stmts = project_v2::convert_project_opts(source, path, opts)?;
-    codegen::generate_with_options(&stmts, opts.optimize).map_err(|e| vec![e])
+    codegen::generate_collect(&stmts, opts.optimize, opts.max_errors)
 }

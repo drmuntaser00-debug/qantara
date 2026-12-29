@@ -42,6 +42,8 @@ pub(crate) struct Gen {
     pub(crate) gen_elem: Option<Ty>,
     pub(crate) exc_stack: Vec<String>,
     pub(crate) optimize: bool,
+    pub(crate) errors: Vec<String>,
+    pub(crate) max_errors: usize,
 }
 
 pub(crate) fn stmt_has_try(s: &Stmt) -> bool {
@@ -137,7 +139,21 @@ pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
 }
 
 pub fn generate_with_options(stmts: &[Stmt], optimize: bool) -> Result<String, String> {
-    let info = collect_program(stmts)?;
+    generate_collect(stmts, optimize, 20).map_err(|es| es.join("\n"))
+}
+
+/// Generate Rust while collecting semantic errors across statements (up to
+/// `max_errors`) instead of stopping at the first one.
+pub fn generate_collect(
+    stmts: &[Stmt],
+    optimize: bool,
+    max_errors: usize,
+) -> Result<String, Vec<String>> {
+    let max_errors = max_errors.max(1);
+    let info = match collect_program(stmts) {
+        Ok(i) => i,
+        Err(e) => return Err(vec![e]),
+    };
     let mut g = Gen {
         env: HashMap::new(),
         declared: HashSet::new(),
@@ -158,6 +174,8 @@ pub fn generate_with_options(stmts: &[Stmt], optimize: bool) -> Result<String, S
         gen_elem: None,
         exc_stack: Vec::new(),
         optimize,
+        errors: Vec::new(),
+        max_errors,
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -171,20 +189,28 @@ pub fn generate_with_options(stmts: &[Stmt], optimize: bool) -> Result<String, S
     };
     let order = g.class_order.clone();
     for cname in &order {
+        if g.errors.len() >= g.max_errors {
+            break;
+        }
         let cls_stmt = stmts.iter().find(|s| {
             matches!(s, Stmt::ClassDef { name, .. } if name == cname)
         });
         match cls_stmt {
-            Some(stmt) => g.gen_stmt(stmt)?,
+            Some(stmt) => {
+                g.try_stmt(stmt);
+            }
             None => {
                 let info = g.classes.get(cname).cloned().unwrap();
-                g.gen_class(&info)?;
+                g.try_class(&info);
             }
         }
     }
     for s in stmts {
+        if g.errors.len() >= g.max_errors {
+            break;
+        }
         if let Stmt::FuncDef { .. } = s {
-            g.gen_stmt(s)?;
+            g.try_stmt(s);
         }
     }
     g.out.push_str("fn main() {\n");
@@ -195,11 +221,19 @@ pub fn generate_with_options(stmts: &[Stmt], optimize: bool) -> Result<String, S
         g.line("std::panic::set_hook(Box::new(|_| {}));");
     }
     for s in stmts {
+        if g.errors.len() >= g.max_errors {
+            break;
+        }
         match s {
             Stmt::FuncDef { .. } | Stmt::ClassDef { .. } | Stmt::Import { .. }
             | Stmt::FromImport { .. } => {}
-            _ => g.gen_stmt(s)?,
+            _ => {
+                g.try_stmt(s);
+            }
         }
+    }
+    if !g.errors.is_empty() {
+        return Err(std::mem::take(&mut g.errors));
     }
     g.out.push_str("}\n");
     let body = std::mem::take(&mut g.out);
@@ -265,10 +299,49 @@ impl Gen {
         self.out.push('\n');
     }
 
+    pub(crate) fn record_err(&mut self, e: String) -> bool {
+        if self.errors.len() < self.max_errors {
+            self.errors.push(e);
+        }
+        self.errors.len() < self.max_errors
+    }
+
+    pub(crate) fn try_stmt(&mut self, s: &Stmt) -> bool {
+        if self.errors.len() >= self.max_errors {
+            return false;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_stmt(s)));
+        match res {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => self.record_err(e),
+            Err(_) => self.record_err(
+                "internal codegen error while translating this statement".to_string(),
+            ),
+        }
+    }
+
+    pub(crate) fn try_class(&mut self, info: &ClassInfo) -> bool {
+        if self.errors.len() >= self.max_errors {
+            return false;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.gen_class(info)
+        }));
+        match res {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => self.record_err(e),
+            Err(_) => self.record_err(
+                "internal codegen error while translating this class".to_string(),
+            ),
+        }
+    }
+
     pub(crate) fn block(&mut self, body: &[Stmt]) -> Result<(), String> {
         self.indent += 1;
         for s in body {
-            self.gen_stmt(s)?;
+            if !self.try_stmt(s) {
+                break;
+            }
             if self.optimize && is_dead_after(s) {
                 break;
             }

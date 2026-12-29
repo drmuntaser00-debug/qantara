@@ -536,8 +536,8 @@ fn local_file(base_dir: &Path, module: &str) -> Option<PathBuf> {
     None
 }
 
-fn parse_source_multi(src: &str, path: &Path) -> Result<Vec<Stmt>, Vec<String>> {
-    match crate::multierror::parse_module_multi(src) {
+fn parse_source_multi(src: &str, path: &Path, max_errors: usize) -> Result<Vec<Stmt>, Vec<String>> {
+    match crate::multierror::parse_module_multi_opts(src, max_errors) {
         Ok(stmts) => Ok(stmts),
         Err(errs) => Err(errs
             .into_iter()
@@ -733,7 +733,7 @@ pub fn convert_project_opts(
     path: &Path,
     opts: &Options,
 ) -> Result<Vec<Stmt>, Vec<String>> {
-    let main_stmts = parse_source_multi(source, path)?;
+    let main_stmts = parse_source_multi(source, path, opts.max_errors)?;
     let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
     let base_dir = if base_dir.as_os_str().is_empty() {
         Path::new(".")
@@ -794,7 +794,10 @@ pub fn convert_project_opts(
             symtab.mark_local(m);
             files.push((m.clone(), file, src));
         }
-        let parsed = parallel_map(&files, jobs, |_i, f| parse_source_multi(&f.2, &f.1));
+        let max_errors = opts.max_errors;
+        let parsed = parallel_map(&files, jobs, |_i, f| {
+            parse_source_multi(&f.2, &f.1, max_errors)
+        });
         let mut errs: Vec<String> = Vec::new();
         for r in &parsed {
             if let Err(es) = r {

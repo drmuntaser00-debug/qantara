@@ -4,17 +4,23 @@ use crate::lexer::{self, Token};
 pub struct Parser {
     toks: Vec<Token>,
     lines: Vec<usize>,
+    cols: Vec<usize>,
     pos: usize,
 }
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
         let n = toks.len();
-        Parser { toks, lines: vec![0; n], pos: 0 }
+        Parser { toks, lines: vec![0; n], cols: vec![0; n], pos: 0 }
     }
 
     pub fn with_lines(toks: Vec<Token>, lines: Vec<usize>) -> Self {
-        Parser { toks, lines, pos: 0 }
+        let n = toks.len();
+        Parser { toks, lines, cols: vec![0; n], pos: 0 }
+    }
+
+    pub fn with_spans(toks: Vec<Token>, lines: Vec<usize>, cols: Vec<usize>) -> Self {
+        Parser { toks, lines, cols, pos: 0 }
     }
 
     pub fn parse_module(&mut self) -> Result<Vec<Stmt>, String> {
@@ -33,13 +39,38 @@ impl Parser {
         self.line_at(self.pos.min(self.toks.len().saturating_sub(1)))
     }
 
+    fn col_at(&self, pos: usize) -> usize {
+        self.cols.get(pos).copied().unwrap_or(0)
+    }
+
+    fn cur_col(&self) -> usize {
+        self.col_at(self.pos.min(self.toks.len().saturating_sub(1)))
+    }
+
+    fn pos_err(&self, msg: String) -> String {
+        let l = self.cur_line();
+        let c = self.cur_col();
+        if l > 0 && c > 0 {
+            format!("line {}:{}: {}", l, c, msg)
+        } else if l > 0 {
+            format!("line {}: {}", l, msg)
+        } else {
+            msg
+        }
+    }
+
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         let start_line = self.cur_line();
+        let start_col = self.cur_col();
         match self.parse_stmt_inner() {
             Ok(s) => Ok(s),
             Err(e) => {
                 if start_line > 0 && !e.starts_with("line ") {
-                    Err(format!("line {}: {}", start_line, e))
+                    if start_col > 0 {
+                        Err(format!("line {}:{}: {}", start_line, start_col, e))
+                    } else {
+                        Err(format!("line {}: {}", start_line, e))
+                    }
                 } else {
                     Err(e)
                 }
@@ -72,7 +103,7 @@ impl Parser {
             self.next();
             Ok(())
         } else {
-            Err(format!("expected {:?}, found {:?}", t, self.peek()))
+            Err(self.pos_err(format!("expected {:?}, found {:?}", t, self.peek())))
         }
     }
 
@@ -82,7 +113,7 @@ impl Parser {
                 self.next();
                 Ok(n)
             }
-            other => Err(format!("expected a name, found {:?}", other)),
+            other => Err(self.pos_err(format!("expected a name, found {:?}", other))),
         }
     }
 

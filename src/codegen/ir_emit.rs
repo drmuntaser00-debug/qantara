@@ -33,10 +33,42 @@ impl Gen {
         self.gen_lowered_stmt(&ir)
     }
 
+    pub(crate) fn try_stmt_ir(&mut self, s: &IrStmt) -> bool {
+        if self.errors.len() >= self.max_errors {
+            return false;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_stmt_ir(s)));
+        match res {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => self.record_err(e),
+            Err(_) => self.record_err(
+                "internal codegen error while translating this statement".to_string(),
+            ),
+        }
+    }
+
+    pub(crate) fn try_lowered_stmt(&mut self, s: &IrStmt) -> bool {
+        if self.errors.len() >= self.max_errors {
+            return false;
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.gen_lowered_stmt(s)
+        }));
+        match res {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => self.record_err(e),
+            Err(_) => self.record_err(
+                "internal codegen error while translating this statement".to_string(),
+            ),
+        }
+    }
+
     pub(crate) fn block_ir(&mut self, body: &[IrStmt]) -> Result<(), String> {
         self.indent += 1;
         for s in body {
-            self.gen_stmt_ir(s)?;
+            if !self.try_stmt_ir(s) {
+                break;
+            }
         }
         self.indent -= 1;
         Ok(())
@@ -133,7 +165,9 @@ impl Gen {
                     self.gen_elem = Some(elem);
                 }
                 for st in &f.body {
-                    self.gen_lowered_stmt(st)?;
+                    if !self.try_lowered_stmt(st) {
+                        break;
+                    }
                 }
                 if is_gen {
                     let buf = self.gen_buf.clone().unwrap_or_else(|| "__gen".to_string());

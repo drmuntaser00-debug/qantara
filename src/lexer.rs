@@ -84,7 +84,7 @@ pub enum Token {
 
 /// Turn indentation-based source into a flat token stream.
 pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
-    let (toks, _lines) = tokenize_with_lines(src)?;
+    let (toks, _spans) = tokenize_with_spans(src)?;
     Ok(toks)
 }
 
@@ -131,13 +131,15 @@ fn read_quoted(
     start: usize,
     ln: &mut usize,
     triple: bool,
+    start_col: usize,
+    line_start: &mut usize,
 ) -> Result<(String, usize), String> {
     let q = chars[start];
     let mut i = start + if triple { 3 } else { 1 };
     let mut s2 = String::new();
     loop {
         if i >= chars.len() {
-            return Err(format!("line {}: unterminated string", *ln));
+            return Err(format!("line {}:{}: unterminated string", *ln, start_col));
         }
         let ch = chars[i];
         if triple && ch == q && i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q {
@@ -150,16 +152,17 @@ fn read_quoted(
         }
         if ch == '\n' {
             if !triple {
-                return Err(format!("line {}: unterminated string", *ln));
+                return Err(format!("line {}:{}: unterminated string", *ln, start_col));
             }
             s2.push('\n');
             *ln += 1;
             i += 1;
+            *line_start = i;
             continue;
         }
         if ch == '\\' {
             if i + 1 >= chars.len() {
-                return Err(format!("line {}: unterminated string", *ln));
+                return Err(format!("line {}:{}: unterminated string", *ln, start_col));
             }
             let e = chars[i + 1];
             match e {
@@ -173,6 +176,7 @@ fn read_quoted(
                     s2.push('\n');
                     if triple {
                         *ln += 1;
+                        *line_start = i + 2;
                     }
                 }
                 other => {
@@ -194,14 +198,22 @@ fn read_quoted(
 /// Handles triple-quoted strings (with multi-line content), backslash line
 /// continuation and implicit continuation inside (), [] and {}.
 pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String> {
+    let (toks, spans) = tokenize_with_spans(src)?;
+    let lines = spans.iter().map(|(l, _)| *l).collect();
+    Ok((toks, lines))
+}
+
+/// Tokenize and return a 1-based (line, column) span for every token.
+pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>), String> {
     let chars: Vec<char> = src.chars().collect();
     let mut out: Vec<Token> = Vec::new();
-    let mut out_lines: Vec<usize> = Vec::new();
+    let mut out_spans: Vec<(usize, usize)> = Vec::new();
     let mut indents: Vec<usize> = vec![0];
     let mut i = 0usize;
     let mut ln = 1usize;
+    let mut line_start = 0usize;
     let mut at_line_start = true;
-    let mut brackets: Vec<(char, usize)> = Vec::new();
+    let mut brackets: Vec<(char, usize, usize)> = Vec::new();
 
     while i < chars.len() {
         if at_line_start {
@@ -211,8 +223,9 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t' || chars[j] == '\r') {
                 if chars[j] == '\t' {
                     return Err(format!(
-                        "line {}: tab indentation is not supported, use spaces",
-                        ln
+                        "line {}:{}: tab indentation is not supported, use spaces",
+                        ln,
+                        j - line_start + 1
                     ));
                 }
                 if chars[j] == ' ' {
@@ -227,6 +240,7 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             if chars[j] == '\n' {
                 i = j + 1;
                 ln += 1;
+                line_start = i;
                 continue;
             }
             if chars[j] == '#' {
@@ -237,21 +251,23 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
                 if i < chars.len() {
                     i += 1;
                     ln += 1;
+                    line_start = i;
                 }
                 continue;
             }
+            let ind_col = j - line_start + 1;
             if indent > *indents.last().unwrap() {
                 indents.push(indent);
                 out.push(Token::Indent);
-                out_lines.push(line_no);
+                out_spans.push((line_no, ind_col));
             } else {
                 while indent < *indents.last().unwrap() {
                     indents.pop();
                     out.push(Token::Dedent);
-                    out_lines.push(line_no);
+                    out_spans.push((line_no, ind_col));
                 }
                 if indent != *indents.last().unwrap() {
-                    return Err(format!("line {}: inconsistent indentation", line_no));
+                    return Err(format!("line {}:{}: inconsistent indentation", line_no, ind_col));
                 }
             }
             i = j;
@@ -259,16 +275,19 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             continue;
         }
 
+        let col = i - line_start + 1;
         let c = chars[i];
         if c == '\n' {
             if !brackets.is_empty() {
                 i += 1;
                 ln += 1;
+                line_start = i;
             } else {
                 out.push(Token::Newline);
-                out_lines.push(ln);
+                out_spans.push((ln, col));
                 i += 1;
                 ln += 1;
+                line_start = i;
                 at_line_start = true;
             }
             continue;
@@ -291,9 +310,10 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             if j < chars.len() && chars[j] == '\n' {
                 i = j + 1;
                 ln += 1;
+                line_start = i;
                 continue;
             }
-            return Err(format!("line {}: unexpected '\\'", ln));
+            return Err(format!("line {}:{}: unexpected '\\'", ln, col));
         }
         if c.is_ascii_digit() {
             let start = i;
@@ -317,22 +337,22 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             if has_dot {
                 let v: f64 = text
                     .parse()
-                    .map_err(|_| format!("line {}: bad number {}", ln, text))?;
+                    .map_err(|_| format!("line {}:{}: bad number {}", ln, col, text))?;
                 out.push(Token::Float(v));
             } else {
                 let v: i64 = text.parse().map_err(|_| {
                     if text.chars().all(|c| c.is_ascii_digit()) {
                         format!(
-                            "line {}: integer literal {} does not fit in i64; big integers are not supported yet",
-                            ln, text
+                            "line {}:{}: integer literal {} does not fit in i64; big integers are not supported yet",
+                            ln, col, text
                         )
                     } else {
-                        format!("line {}: bad number {}", ln, text)
+                        format!("line {}:{}: bad number {}", ln, col, text)
                     }
                 })?;
                 out.push(Token::Int(v));
             }
-            out_lines.push(ln);
+            out_spans.push((ln, col));
             continue;
         }
         if (c == 'f' || c == 'F')
@@ -341,17 +361,20 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
         {
             let q = chars[i + 1];
             let triple = i + 3 < chars.len() && chars[i + 2] == q && chars[i + 3] == q;
-            let (s2, ni) = read_quoted(&chars, i + 1, &mut ln, triple)?;
+            let start_ln = ln;
+            let (s2, ni) =
+                read_quoted(&chars, i + 1, &mut ln, triple, col + 1, &mut line_start)?;
             out.push(Token::FStr(s2));
-            out_lines.push(ln);
+            out_spans.push((start_ln, col));
             i = ni;
             continue;
         }
         if c == '"' || c == '\'' {
             let triple = i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c;
-            let (s2, ni) = read_quoted(&chars, i, &mut ln, triple)?;
+            let start_ln = ln;
+            let (s2, ni) = read_quoted(&chars, i, &mut ln, triple, col, &mut line_start)?;
             out.push(Token::Str(s2));
-            out_lines.push(ln);
+            out_spans.push((start_ln, col));
             i = ni;
             continue;
         }
@@ -363,7 +386,7 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             let word: String = chars[start..i].iter().collect();
             let t = is_keyword(&word).unwrap_or(Token::Name(word));
             out.push(t);
-            out_lines.push(ln);
+            out_spans.push((ln, col));
             continue;
         }
         if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
@@ -374,7 +397,7 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
                 out.push(Token::Pow);
                 i += 2;
             }
-            out_lines.push(ln);
+            out_spans.push((ln, col));
             continue;
         }
         if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
@@ -385,7 +408,7 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
                 out.push(Token::FloorDiv);
                 i += 2;
             }
-            out_lines.push(ln);
+            out_spans.push((ln, col));
             continue;
         }
         if i + 1 < chars.len() {
@@ -407,7 +430,7 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             };
             if let Some(t) = t2 {
                 out.push(t);
-                out_lines.push(ln);
+                out_spans.push((ln, col));
                 i += 2;
                 continue;
             }
@@ -434,7 +457,7 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             ':' => Token::Colon,
             '.' => Token::Dot,
             '@' => Token::At,
-            _ => return Err(format!("line {}: unexpected character '{}'", ln, c)),
+            _ => return Err(format!("line {}:{}: unexpected character '{}'", ln, col, c)),
         };
         match t {
             Token::LParen | Token::LBracket | Token::LBrace => {
@@ -443,7 +466,7 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
                     Token::LBracket => '[',
                     _ => '{',
                 };
-                brackets.push((ch, ln));
+                brackets.push((ch, ln, col));
             }
             Token::RParen | Token::RBracket | Token::RBrace => {
                 brackets.pop();
@@ -451,24 +474,24 @@ pub fn tokenize_with_lines(src: &str) -> Result<(Vec<Token>, Vec<usize>), String
             _ => {}
         }
         out.push(t);
-        out_lines.push(ln);
+        out_spans.push((ln, col));
         i += 1;
     }
 
-    if let Some((ch, oln)) = brackets.last() {
+    if let Some((ch, oln, ocol)) = brackets.last() {
         return Err(format!(
-            "line {}: unexpected end of input: '{}' is never closed",
-            oln, ch
+            "line {}:{}: unexpected end of input: '{}' is never closed",
+            oln, ocol, ch
         ));
     }
     while indents.len() > 1 {
         indents.pop();
         out.push(Token::Dedent);
-        out_lines.push(ln);
+        out_spans.push((ln, 1));
     }
     out.push(Token::Eof);
-    out_lines.push(ln);
-    Ok((out, out_lines))
+    out_spans.push((ln, 1));
+    Ok((out, out_spans))
 }
 
 /// Tokenize a single expression (used for f-string interpolation parts).

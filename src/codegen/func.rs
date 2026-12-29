@@ -430,11 +430,15 @@ impl Gen {
         }
         if let Some(body) = body_ir {
             for st in body {
-                self.gen_lowered_stmt(st)?;
+                if !self.try_lowered_stmt(st) {
+                    break;
+                }
             }
         } else {
             for st in &mi.def.body {
-                self.gen_stmt(st)?;
+                if !self.try_stmt(st) {
+                    break;
+                }
             }
         }
         if is_gen {
