@@ -1413,6 +1413,7 @@ impl Gen {
                 }
                 let mut sep = " ".to_string();
                 let mut end = "\\n".to_string();
+                let mut to_stderr = false;
                 for (k, v) in kwargs {
                     match k.as_str() {
                         "sep" => {
@@ -1428,6 +1429,13 @@ impl Gen {
                             } else {
                                 return Err("print(end=...) only supports a string literal".to_string());
                             }
+                        }
+                        "file" => {
+                            let ft = self.expr_ty(v)?;
+                            if ft != Ty::Stderr {
+                                return Err("print(file=...) only supports sys.stderr".to_string());
+                            }
+                            to_stderr = true;
                         }
                         other => return Err(format!("print() keyword '{}' is not supported", other)),
                     }
@@ -1447,7 +1455,17 @@ impl Gen {
                     }
                     format!("format!(\"{}\", {})", fmt, parts.join(", "))
                 };
-                if end == "\\n" {
+                if to_stderr {
+                    if end == "\\n" {
+                        self.line(&format!("eprintln!(\"{{}}\", {});", joined));
+                    } else {
+                        self.line(&format!(
+                            "eprint!(\"{{}}{{}}\", {}, \"{}\");",
+                            joined,
+                            escape_str_lit(&end)
+                        ));
+                    }
+                } else if end == "\\n" {
                     self.line(&format!("println!(\"{{}}\", {});", joined));
                 } else {
                     self.line(&format!(
@@ -2736,10 +2754,24 @@ impl Gen {
                     _ => Err(format!("method '{}' is not supported on json values", name)),
                 }
             }
+            Ty::Hash => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "hexdigest" => Ok(format!("({}).hexdigest()", o)),
+                    _ => Err(format!("method '{}' is not supported on hash objects", name)),
+                }
+            }
             Ty::Match => {
                 let o = self.gen_expr(obj)?;
                 match name {
-                    "group" => Ok(format!("({}).group()", o)),
+                    "group" => {
+                        if args.is_empty() {
+                            Ok(format!("({}).group()", o))
+                        } else {
+                            let a = self.gen_expr(&args[0])?;
+                            Ok(format!("({}).groupn({})", o, a))
+                        }
+                    }
                     "start" => Ok(format!("({}).start()", o)),
                     _ => Err(format!("method '{}' is not supported on regex matches", name)),
                 }
@@ -2805,6 +2837,7 @@ impl Gen {
         match name {
             "upper" => Ok(format!("({}).to_uppercase()", o)),
             "lower" => Ok(format!("({}).to_lowercase()", o)),
+            "encode" | "decode" => Ok(format!("({}).clone()", o)),
             "replace" => {
                 let a = self.gen_expr(&args[0])?;
                 let b = self.gen_expr(&args[1])?;
@@ -3227,6 +3260,16 @@ impl Gen {
                     None
                 };
                 match symbol {
+                    "gcd" => {
+                        let b = self.gen_expr(&args[1])?;
+                        Ok(format!("__qgcd(({}), ({}))", self.gen_expr(&args[0])?, b))
+                    }
+                    "lcm" => {
+                        let b = self.gen_expr(&args[1])?;
+                        Ok(format!("__qlcm(({}), ({}))", self.gen_expr(&args[0])?, b))
+                    }
+                    "factorial" => Ok(format!("__qfactorial({})", self.gen_expr(&args[0])?)),
+                    "isnan" => Ok(format!("(({}) as f64).is_nan()", self.gen_expr(&args[0])?)),
                     "sqrt" => Ok(format!("({}).sqrt()", a0.ok_or("sqrt needs an argument")?)),
                     "sin" => Ok(format!("({}).sin()", a0.ok_or("sin needs an argument")?)),
                     "cos" => Ok(format!("({}).cos()", a0.ok_or("cos needs an argument")?)),
@@ -3370,6 +3413,18 @@ impl Gen {
                     let a = self.gen_expr(&args[0])?;
                     Ok(format!("__qjson_parse(&({}))", a))
                 }
+                "load" => {
+                    let f = self.gen_expr(&args[0])?;
+                    Ok(format!("__qjson_parse(&({}).read())", f))
+                }
+                "dump" => {
+                    let obj = self.gen_expr(&args[0])?;
+                    let f = self.gen_expr(&args[1])?;
+                    Ok(format!(
+                        "{{ let __jd = __qjson_dumps(&({})); ({}).write(__jd.as_str()) }}",
+                        obj, f
+                    ))
+                }
                 _ => Err(format!("json.{}() is not supported", symbol)),
             },
             "re" => match symbol {
@@ -3388,6 +3443,32 @@ impl Gen {
                     let b = self.gen_expr(&args[1])?;
                     Ok(format!("__qre_match_start(&({}), &({}))", a, b))
                 }
+                "finditer" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    Ok(format!("__qre_finditer(&({}), &({}))", a, b))
+                }
+                "sub" => {
+                    let p = self.gen_expr(&args[0])?;
+                    let r = self.gen_expr(&args[1])?;
+                    let t = self.gen_expr(&args[2])?;
+                    let c = if args.len() == 4 {
+                        self.gen_expr(&args[3])?
+                    } else {
+                        "0i64".to_string()
+                    };
+                    Ok(format!("__qre_sub(&({}), &({}), &({}), {})", p, r, t, c))
+                }
+                "split" => {
+                    let p = self.gen_expr(&args[0])?;
+                    let t = self.gen_expr(&args[1])?;
+                    let m = if args.len() == 3 {
+                        self.gen_expr(&args[2])?
+                    } else {
+                        "0i64".to_string()
+                    };
+                    Ok(format!("__qre_split(&({}), &({}), {})", p, t, m))
+                }
                 _ => Err(format!("re.{}() is not supported", symbol)),
             },
             "sys" => match symbol {
@@ -3401,6 +3482,10 @@ impl Gen {
                         "{{ let __code: i32 = {}; let _ = std::io::stdout().flush(); std::process::exit(__code) }}",
                         code
                     ))
+                }
+                "stderr.write" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qstderr_write(&({}))", a))
                 }
                 _ => Err(format!("sys.{}() is not supported", symbol)),
             },
@@ -3659,6 +3744,28 @@ impl Gen {
                     _ => Err(format!("statistics.{} is not supported", symbol)),
                 }
             }
+            "hashlib" => match symbol {
+                "sha256" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qhash_sha256(&({}))", a))
+                }
+                "md5" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qhash_md5(&({}))", a))
+                }
+                _ => Err(format!("hashlib.{} is not supported", symbol)),
+            },
+            "base64" => match symbol {
+                "b64encode" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qb64encode(&({}))", a))
+                }
+                "b64decode" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qb64decode(&({}))", a))
+                }
+                _ => Err(format!("base64.{} is not supported", symbol)),
+            },
             "os" => match symbol {
                 "getcwd" => Ok("__qgetcwd()".to_string()),
                 "listdir" => {
@@ -3702,6 +3809,15 @@ impl Gen {
                         raw
                     };
                     Ok(format!("__qremove(&({}))", c))
+                }
+                "environ.get" => {
+                    let k = self.gen_expr(&args[0])?;
+                    let d = if args.len() >= 2 {
+                        self.gen_expr(&args[1])?
+                    } else {
+                        "String::new()".to_string()
+                    };
+                    Ok(format!("__qenviron_get(&({}), &({}))", k, d))
                 }
                 _ => Err(format!("os.{} is not supported", symbol)),
             },
@@ -4614,11 +4730,12 @@ enum QReNode {
     Seq(Vec<QReNode>),
     Alt(Vec<QReNode>),
     Repeat(Box<QReNode>, usize, Option<usize>),
+    Group(usize, Box<QReNode>),
 }
 
-struct QReParser { chars: Vec<char>, pos: usize }
+struct QReParser { chars: Vec<char>, pos: usize, groups: usize }
 impl QReParser {
-    fn new(p: &str) -> QReParser { QReParser { chars: p.chars().collect(), pos: 0 } }
+    fn new(p: &str) -> QReParser { QReParser { chars: p.chars().collect(), pos: 0, groups: 0 } }
     fn peek(&self) -> Option<char> { self.chars.get(self.pos).cloned() }
     fn parse(&mut self) -> QReNode {
         let n = self.parse_alt();
@@ -4663,13 +4780,20 @@ impl QReParser {
             '^' => QReNode::Start,
             '$' => QReNode::End,
             '(' => {
+                let mut cap_idx: Option<usize> = None;
                 if self.peek() == Some('?') {
                     self.pos += 1;
                     if self.peek() == Some(':') { self.pos += 1; }
+                } else {
+                    self.groups += 1;
+                    cap_idx = Some(self.groups);
                 }
                 let inner = self.parse_alt();
                 if self.peek() == Some(')') { self.pos += 1; } else { panic!("invalid regex: missing ')'"); }
-                inner
+                match cap_idx {
+                    Some(idx) => QReNode::Group(idx, Box::new(inner)),
+                    None => inner,
+                }
             }
             '[' => self.parse_class(),
             '\\' => {
@@ -4759,6 +4883,7 @@ fn qre_ends(node: &QReNode, cs: &[char], pos: usize) -> Vec<usize> {
             }
             out
         }
+        QReNode::Group(_, inner) => qre_ends(inner, cs, pos),
         QReNode::Repeat(inner, min, max) => {
             let mut out: Vec<usize> = Vec::new();
             let mut frontier = vec![pos];
@@ -4798,43 +4923,165 @@ fn qre_find_at(node: &QReNode, cs: &[char], start: usize) -> Option<(usize, usiz
     Some((start, end))
 }
 
-fn __qre_search(pat: &str, text: &str) -> QMatch {
-    let ast = QReParser::new(pat).parse();
-    let cs: Vec<char> = text.chars().collect();
-    for start in 0..=cs.len() {
-        if let Some((s, e)) = qre_find_at(&ast, &cs, start) {
-            return QMatch { matched: true, start: s as i64, text: cs[s..e].iter().collect() };
+#[derive(Clone)]
+struct QMatch { matched: bool, start: i64, text: String, groups: Vec<String> }
+
+fn qre_build_match(cs: &[char], start: usize, end: usize, caps: &Vec<Option<(usize, usize)>>) -> QMatch {
+    let mut groups = Vec::new();
+    for c in caps.iter() {
+        match c {
+            Some((a, b)) => groups.push(cs[*a..*b].iter().collect()),
+            None => groups.push(String::new()),
         }
     }
-    QMatch { matched: false, start: -1, text: String::new() }
+    QMatch { matched: true, start: start as i64, text: cs[start..end].iter().collect(), groups }
+}
+
+fn qre_ends_caps(node: &QReNode, cs: &[char], pos: usize, caps: &Vec<Option<(usize, usize)>>) -> Vec<(usize, Vec<Option<(usize, usize)>>)> {
+    match node {
+        QReNode::Lit(c) => {
+            if pos < cs.len() && cs[pos] == *c { vec![(pos + 1, caps.clone())] } else { Vec::new() }
+        }
+        QReNode::Any => {
+            if pos < cs.len() && cs[pos] != '\n' { vec![(pos + 1, caps.clone())] } else { Vec::new() }
+        }
+        QReNode::Class(neg, ranges) => {
+            if pos < cs.len() && qre_class_match(*neg, ranges, cs[pos]) { vec![(pos + 1, caps.clone())] } else { Vec::new() }
+        }
+        QReNode::Start => { if pos == 0 { vec![(pos, caps.clone())] } else { Vec::new() } }
+        QReNode::End => { if pos == cs.len() { vec![(pos, caps.clone())] } else { Vec::new() } }
+        QReNode::Group(idx, inner) => {
+            let mut out = Vec::new();
+            for (e, mut c) in qre_ends_caps(inner, cs, pos, caps) {
+                if *idx >= 1 && *idx <= c.len() {
+                    c[*idx - 1] = Some((pos, e));
+                }
+                out.push((e, c));
+            }
+            out
+        }
+        QReNode::Seq(items) => {
+            let mut states: Vec<(usize, Vec<Option<(usize, usize)>>)> = vec![(pos, caps.clone())];
+            for it in items {
+                let mut next: Vec<(usize, Vec<Option<(usize, usize)>>)> = Vec::new();
+                for (p, c) in states {
+                    for (e, c2) in qre_ends_caps(it, cs, p, &c) {
+                        if !next.iter().any(|(ee, cc)| *ee == e && *cc == c2) {
+                            next.push((e, c2));
+                        }
+                        if next.len() > 20000 { break; }
+                    }
+                    if next.len() > 20000 { break; }
+                }
+                states = next;
+                if states.is_empty() { break; }
+            }
+            states
+        }
+        QReNode::Alt(alts) => {
+            let mut out: Vec<(usize, Vec<Option<(usize, usize)>>)> = Vec::new();
+            for a in alts {
+                for (e, c) in qre_ends_caps(a, cs, pos, caps) {
+                    if !out.iter().any(|(ee, cc)| *ee == e && *cc == c) {
+                        out.push((e, c));
+                    }
+                    if out.len() > 20000 { break; }
+                }
+            }
+            out
+        }
+        QReNode::Repeat(inner, min, max) => {
+            let mut out: Vec<(usize, Vec<Option<(usize, usize)>>)> = Vec::new();
+            let mut frontier: Vec<(usize, Vec<Option<(usize, usize)>>)> = vec![(pos, caps.clone())];
+            let mut count = 0usize;
+            if *min == 0 { out.push((pos, caps.clone())); }
+            loop {
+                if let Some(mx) = max { if count >= *mx { break; } }
+                let mut next: Vec<(usize, Vec<Option<(usize, usize)>>)> = Vec::new();
+                for (p, c) in &frontier {
+                    for (e, c2) in qre_ends_caps(inner, cs, *p, c) {
+                        if !next.iter().any(|(ee, cc)| *ee == e && *cc == c2) {
+                            next.push((e, c2));
+                        }
+                        if next.len() > 20000 { break; }
+                    }
+                    if next.len() > 20000 { break; }
+                }
+                if next.is_empty() { break; }
+                count += 1;
+                if count >= *min {
+                    for (e, c) in &next {
+                        if !out.iter().any(|(ee, cc)| ee == e && cc == c) {
+                            out.push((*e, c.clone()));
+                        }
+                        if out.len() > 20000 { break; }
+                    }
+                }
+                if next.iter().any(|(e, _)| *e == pos) && count > cs.len() + 1 { break; }
+                if count > cs.len() + 1 { break; }
+                frontier = next;
+            }
+            out
+        }
+    }
+}
+
+fn qre_find_caps_at(ast: &QReNode, cs: &[char], start: usize, ngroups: usize) -> Option<(usize, Vec<Option<(usize, usize)>>)> {
+    if start > cs.len() { return None; }
+    let caps: Vec<Option<(usize, usize)>> = vec![None; ngroups];
+    let ends = qre_ends_caps(ast, cs, start, &caps);
+    if ends.is_empty() { return None; }
+    let mut best = 0usize;
+    for i in 1..ends.len() {
+        if ends[i].0 > ends[best].0 { best = i; }
+    }
+    Some((ends[best].0, ends[best].1.clone()))
+}
+
+fn qre_parse(pat: &str) -> (QReNode, usize) {
+    let mut p = QReParser::new(pat);
+    let ast = p.parse();
+    (ast, p.groups)
+}
+
+fn __qre_search(pat: &str, text: &str) -> QMatch {
+    let (ast, ng) = qre_parse(pat);
+    let cs: Vec<char> = text.chars().collect();
+    for start in 0..=cs.len() {
+        if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng) {
+            return qre_build_match(&cs, start, e, &caps);
+        }
+    }
+    QMatch { matched: false, start: -1, text: String::new(), groups: Vec::new() }
 }
 
 fn __qre_match_start(pat: &str, text: &str) -> QMatch {
-    let ast = QReParser::new(pat).parse();
+    let (ast, ng) = qre_parse(pat);
     let cs: Vec<char> = text.chars().collect();
-    if let Some((s, e)) = qre_find_at(&ast, &cs, 0) {
-        QMatch { matched: true, start: s as i64, text: cs[s..e].iter().collect() }
+    if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, 0, ng) {
+        qre_build_match(&cs, 0, e, &caps)
     } else {
-        QMatch { matched: false, start: -1, text: String::new() }
+        QMatch { matched: false, start: -1, text: String::new(), groups: Vec::new() }
     }
 }
 
 fn __qre_findall(pat: &str, text: &str) -> Vec<String> {
-    let ast = QReParser::new(pat).parse();
+    let (ast, ng) = qre_parse(pat);
     let cs: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut pos = 0usize;
     while pos <= cs.len() {
         let mut found = None;
         for start in pos..=cs.len() {
-            if let Some((s, e)) = qre_find_at(&ast, &cs, start) {
-                found = Some((s, e));
+            if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng) {
+                found = Some((start, e, caps));
                 break;
             }
         }
         match found {
-            Some((s, e)) => {
-                out.push(cs[s..e].iter().collect());
+            Some((s, e, caps)) => {
+                let m = qre_build_match(&cs, s, e, &caps);
+                if ng == 1 { out.push(m.groupn(1)); } else { out.push(m.text.clone()); }
                 if e == s { if s >= cs.len() { break; } pos = s + 1; } else { pos = e; }
             }
             None => break,
@@ -4843,18 +5090,319 @@ fn __qre_findall(pat: &str, text: &str) -> Vec<String> {
     out
 }
 
-#[derive(Clone, Debug)]
-struct QMatch { matched: bool, start: i64, text: String }
+fn __qre_finditer(pat: &str, text: &str) -> Vec<QMatch> {
+    let (ast, ng) = qre_parse(pat);
+    let cs: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos <= cs.len() {
+        let mut found = None;
+        for start in pos..=cs.len() {
+            if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng) {
+                found = Some((start, e, caps));
+                break;
+            }
+        }
+        match found {
+            Some((s, e, caps)) => {
+                out.push(qre_build_match(&cs, s, e, &caps));
+                if e == s { if s >= cs.len() { break; } pos = s + 1; } else { pos = e; }
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+fn qre_expand_repl(repl: &str, m: &QMatch) -> String {
+    let chars: Vec<char> = repl.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+            let idx = chars[i + 1].to_digit(10).unwrap_or(0) as i64;
+            out.push_str(&m.groupn(idx));
+            i += 2;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn __qre_sub(pat: &str, repl: &str, text: &str, count: i64) -> String {
+    let ms = __qre_finditer(pat, text);
+    let cs: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut last = 0usize;
+    let mut done = 0i64;
+    for m in ms {
+        if count > 0 && done >= count { break; }
+        let s = m.start as usize;
+        out.extend(cs[last..s].iter().copied());
+        out.push_str(&qre_expand_repl(repl, &m));
+        let e = s + m.text.chars().count();
+        last = e;
+        done += 1;
+        if count > 0 && done >= count { break; }
+    }
+    if last <= cs.len() { out.extend(cs[last..].iter().copied()); }
+    out
+}
+
+fn __qre_split(pat: &str, text: &str, maxsplit: i64) -> Vec<String> {
+    let ms = __qre_finditer(pat, text);
+    let cs: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut last = 0usize;
+    let mut splits = 0i64;
+    for m in ms {
+        if maxsplit > 0 && splits >= maxsplit { break; }
+        let s = m.start as usize;
+        out.push(cs[last..s].iter().collect());
+        let e = s + m.text.chars().count();
+        last = e;
+        splits += 1;
+    }
+    out.push(cs[last..].iter().collect());
+    out
+}
+
 impl QMatch {
     fn group(&self) -> String {
         if !self.matched { panic!("no match"); }
         self.text.clone()
+    }
+    fn groupn(&self, i: i64) -> String {
+        if !self.matched { panic!("no match"); }
+        if i == 0 { return self.text.clone(); }
+        if i < 1 || (i as usize) > self.groups.len() {
+            __qraise("IndexError", "no such group".to_string());
+        }
+        self.groups[(i - 1) as usize].clone()
     }
     fn start(&self) -> i64 { self.start }
 }
 impl QTruth for QMatch { fn qtruthy(&self) -> bool { self.matched } }
 impl QIsNone for QMatch { fn qis_none(&self) -> bool { !self.matched } }
 impl QRepr for QMatch { fn qrepr(&self) -> String { format!("<re.Match {}-{}>", self.start, self.start + self.text.chars().count() as i64) } }
+
+// ---------------- hashlib / base64 ----------------
+#[derive(Clone)]
+struct QHash { hex: String }
+impl QHash {
+    fn hexdigest(&self) -> String { self.hex.clone() }
+}
+impl QRepr for QHash { fn qrepr(&self) -> String { format!("<hash {}>", self.hex) } }
+
+fn __qhex_bytes(b: &[u8]) -> String {
+    let mut s = String::new();
+    for x in b { s.push_str(&format!("{:02x}", x)); }
+    s
+}
+
+fn __qsha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for i in 0..8 {
+        out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+    }
+    __qhex_bytes(&out)
+}
+
+fn __qmd5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const KM: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+    let mut msg = data.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+    for chunk in msg.chunks(64) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            let x = a.wrapping_add(f).wrapping_add(KM[i]).wrapping_add(m[g]).rotate_left(S[i]);
+            b = b.wrapping_add(x);
+            a = tmp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    __qhex_bytes(&out)
+}
+
+fn __qhash_sha256(s: &str) -> QHash { QHash { hex: __qsha256_hex(s.as_bytes()) } }
+fn __qhash_md5(s: &str) -> QHash { QHash { hex: __qmd5_hex(s.as_bytes()) } }
+
+fn __qb64encode(s: &str) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i] as u32;
+        let b1 = if i + 1 < bytes.len() { bytes[i + 1] as u32 } else { 0 };
+        let b2 = if i + 2 < bytes.len() { bytes[i + 2] as u32 } else { 0 };
+        out.push(T[((b0 >> 2) & 63) as usize] as char);
+        out.push(T[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < bytes.len() { out.push(T[(((b1 & 15) << 2) | (b2 >> 6)) as usize] as char); } else { out.push('='); }
+        if i + 2 < bytes.len() { out.push(T[(b2 & 63) as usize] as char); } else { out.push('='); }
+        i += 3;
+    }
+    out
+}
+
+fn __qb64decode(s: &str) -> String {
+    let mut vals: Vec<u32> = Vec::new();
+    for c in s.chars() {
+        if c == '=' { continue; }
+        let v = match c {
+            'A'..='Z' => (c as u32) - ('A' as u32),
+            'a'..='z' => (c as u32) - ('a' as u32) + 26,
+            '0'..='9' => (c as u32) - ('0' as u32) + 52,
+            '+' => 62,
+            '/' => 63,
+            _ => continue,
+        };
+        vals.push(v);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i + 1 < vals.len() {
+        let a = vals[i];
+        let b = vals[i + 1];
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if i + 2 < vals.len() {
+            let c = vals[i + 2];
+            out.push((((b & 15) << 4) | (c >> 2)) as u8);
+            if i + 3 < vals.len() {
+                let d = vals[i + 3];
+                out.push((((c & 3) << 6) | d) as u8);
+            }
+        }
+        i += 4;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+// ---------------- math extras / misc ----------------
+fn __qgcd(a: i64, b: i64) -> i64 {
+    let mut x = a.abs();
+    let mut y = b.abs();
+    while y != 0 { let t = x % y; x = y; y = t; }
+    x
+}
+fn __qlcm(a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { return 0; }
+    ((a / __qgcd(a, b)) * b).abs()
+}
+fn __qfactorial(n: i64) -> i64 {
+    if n < 0 { __qraise("ValueError", "factorial() not defined for negative values".to_string()); }
+    let mut r: i64 = 1;
+    let mut i: i64 = 2;
+    while i <= n { r = r.wrapping_mul(i); i += 1; }
+    r
+}
+fn __qenviron_get(key: &str, def: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| def.to_string())
+}
+fn __qstderr_write(s: &str) {
+    let _ = std::io::stderr().write_all(s.as_bytes());
+}
 
 // ---------------- pathlib.Path ----------------
 #[derive(Clone)]

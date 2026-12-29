@@ -27,6 +27,9 @@ pub enum Ty {
     Path,
     CsvWriter,
     Partial(String, usize),
+    Hash,
+    Environ,
+    Stderr,
 }
 
 impl Ty {
@@ -64,6 +67,9 @@ impl Ty {
             Ty::Path => "QPath".to_string(),
             Ty::CsvWriter => "QCsvWriter".to_string(),
             Ty::Partial(_, _) => "()".to_string(),
+            Ty::Hash => "QHash".to_string(),
+            Ty::Environ => "QEnv".to_string(),
+            Ty::Stderr => "QStderr".to_string(),
         }
     }
 
@@ -151,9 +157,11 @@ pub const SUPPORTED_MODULES: &[&str] = &[
     "time",
     "statistics",
     "string",
+    "hashlib",
+    "base64",
 ];
 
-pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string";
+pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64";
 
 impl ModuleEnv {
     pub fn add_import(&mut self, module: &str, alias: Option<&str>) -> Result<(), String> {
@@ -935,6 +943,8 @@ pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
     match (module, symbol) {
         ("math", "pi") | ("math", "e") | ("math", "tau") => Ok(Ty::Float),
         ("sys", "argv") => Ok(Ty::List(Box::new(Ty::Str))),
+        ("sys", "stderr") => Ok(Ty::Stderr),
+        ("os", "environ") => Ok(Ty::Environ),
         ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
         ("string", "ascii_letters")
         | ("string", "ascii_lowercase")
@@ -1009,6 +1019,27 @@ pub fn module_call_ty(
                         return Err(format!("math.{}() needs a number", symbol));
                     }
                     Ok(Ty::Int)
+                }
+                "gcd" | "lcm" => {
+                    need_args(symbol, args, 2)?;
+                    if arg(0)? != Ty::Int || arg(1)? != Ty::Int {
+                        return Err(format!("math.{}() needs two integers", symbol));
+                    }
+                    Ok(Ty::Int)
+                }
+                "factorial" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Int {
+                        return Err("math.factorial() needs an integer".to_string());
+                    }
+                    Ok(Ty::Int)
+                }
+                "isnan" => {
+                    need_args(symbol, args, 1)?;
+                    if !arg(0)?.numeric() {
+                        return Err("math.isnan() needs a number".to_string());
+                    }
+                    Ok(Ty::Bool)
                 }
                 _ => Err(format!("math.{}() is not supported yet", symbol)),
             }
@@ -1206,6 +1237,36 @@ pub fn module_call_ty(
                     }
                     Ok(Ty::Json)
                 }
+                "load" => {
+                    need_args("json.load", args, 1)?;
+                    if arg(0)? != Ty::File {
+                        return Err("json.load() needs a file opened for reading".to_string());
+                    }
+                    Ok(Ty::Json)
+                }
+                "dump" => {
+                    need_args("json.dump", args, 2)?;
+                    let t = arg(0)?;
+                    let ok = matches!(
+                        t,
+                        Ty::Int
+                            | Ty::Float
+                            | Ty::Str
+                            | Ty::Bool
+                            | Ty::Json
+                            | Ty::List(_)
+                            | Ty::Dict(_, _)
+                            | Ty::DefaultDict(_, _)
+                            | Ty::Counter(_)
+                    );
+                    if !ok {
+                        return Err("json.dump() does not support this value type".to_string());
+                    }
+                    if arg(1)? != Ty::File {
+                        return Err("json.dump() needs a file opened for writing".to_string());
+                    }
+                    Ok(Ty::Unit)
+                }
                 _ => Err(format!("json.{}() is not supported yet", symbol)),
             }
         }
@@ -1226,6 +1287,39 @@ pub fn module_call_ty(
                     }
                     Ok(Ty::Match)
                 }
+                "finditer" => {
+                    need_args("re.finditer", args, 2)?;
+                    if arg(0)? != Ty::Str || arg(1)? != Ty::Str {
+                        return Err("re.finditer() needs two strings".to_string());
+                    }
+                    Ok(Ty::List(Box::new(Ty::Match)))
+                }
+                "sub" => {
+                    if args.len() < 3 || args.len() > 4 {
+                        return Err("re.sub() takes 3 or 4 arguments".to_string());
+                    }
+                    for i in 0..3 {
+                        if arg(i)? != Ty::Str {
+                            return Err("re.sub() first three arguments must be strings".to_string());
+                        }
+                    }
+                    if args.len() == 4 && arg(3)? != Ty::Int {
+                        return Err("re.sub() count must be an integer".to_string());
+                    }
+                    Ok(Ty::Str)
+                }
+                "split" => {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err("re.split() takes 2 or 3 arguments".to_string());
+                    }
+                    if arg(0)? != Ty::Str || arg(1)? != Ty::Str {
+                        return Err("re.split() needs two strings".to_string());
+                    }
+                    if args.len() == 3 && arg(2)? != Ty::Int {
+                        return Err("re.split() maxsplit must be an integer".to_string());
+                    }
+                    Ok(Ty::List(Box::new(Ty::Str)))
+                }
                 _ => Err(format!("re.{}() is not supported yet", symbol)),
             }
         }
@@ -1238,6 +1332,13 @@ pub fn module_call_ty(
                     }
                     if !args.is_empty() && arg(0)? != Ty::Int {
                         return Err("sys.exit() needs an integer code".to_string());
+                    }
+                    Ok(Ty::Unit)
+                }
+                "stderr.write" => {
+                    need_args("sys.stderr.write", args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("sys.stderr.write() needs a string".to_string());
                     }
                     Ok(Ty::Unit)
                 }
@@ -1494,6 +1595,32 @@ pub fn module_call_ty(
                 _ => Err(format!("statistics.{}() is not supported yet", symbol)),
             }
         }
+        "hashlib" => {
+            no_kwargs(&format!("hashlib.{}", symbol), kwargs)?;
+            match symbol {
+                "sha256" | "md5" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err(format!("hashlib.{}() needs a string", symbol));
+                    }
+                    Ok(Ty::Hash)
+                }
+                _ => Err(format!("hashlib.{}() is not supported yet", symbol)),
+            }
+        }
+        "base64" => {
+            no_kwargs(&format!("base64.{}", symbol), kwargs)?;
+            match symbol {
+                "b64encode" | "b64decode" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err(format!("base64.{}() needs a string", symbol));
+                    }
+                    Ok(Ty::Str)
+                }
+                _ => Err(format!("base64.{}() is not supported yet", symbol)),
+            }
+        }
         "os" => match symbol {
             "getcwd" => {
                 need_args("os.getcwd", args, 0)?;
@@ -1543,6 +1670,18 @@ pub fn module_call_ty(
                     return Err("os.remove() needs a path string".to_string());
                 }
                 Ok(Ty::Unit)
+            }
+            "environ.get" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err("os.environ.get() takes 1 or 2 arguments".to_string());
+                }
+                if arg(0)? != Ty::Str {
+                    return Err("os.environ.get() needs a string key".to_string());
+                }
+                if args.len() == 2 && arg(1)? != Ty::Str {
+                    return Err("os.environ.get() default must be a string".to_string());
+                }
+                Ok(Ty::Str)
             }
             _ => Err(format!("os.{}() is not supported yet", symbol)),
         },
@@ -1753,6 +1892,11 @@ fn method_call_ty(
                 Ok(Ty::Bool)
             }
             "title" | "capitalize" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Str)
+            }
+            "encode" | "decode" => {
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 0)?;
                 Ok(Ty::Str)
@@ -1999,17 +2143,22 @@ fn method_call_ty(
             }
             _ => Err(format!("method '{}' is not supported on json values", name)),
         },
+        Ty::Hash => match name {
+            "hexdigest" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Str)
+            }
+            _ => Err(format!("method '{}' is not supported on hash objects", name)),
+        },
         Ty::Match => match name {
             "group" => {
                 no_kwargs(name, kwargs)?;
                 if args.len() > 1 {
                     return Err("group() takes at most one argument".to_string());
                 }
-                if args.len() == 1 {
-                    match &args[0] {
-                        Expr::Int(0) => {}
-                        _ => return Err("group() only supports group(0) in this subset".to_string()),
-                    }
+                if args.len() == 1 && arg(0)? != Ty::Int {
+                    return Err("group() index must be an integer".to_string());
                 }
                 Ok(Ty::Str)
             }

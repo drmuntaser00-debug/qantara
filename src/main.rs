@@ -14,11 +14,13 @@ fn print_help() {
     println!("    qantara <file.py> [-o out.rs]      translate a file (local imports are merged)");
     println!("    qantara - [-o out.rs]              read Python source from stdin");
     println!("    qantara --check <file.py>          validate syntax only");
+    println!("    qantara <file.py> --emit-dir <dir> write a full Cargo project");
     println!();
     println!("OPTIONS:");
     println!("    -o <file.rs>   write generated Rust to this file instead of stdout");
     println!("                   (everything is merged into one Rust file; a directory is not supported)");
     println!("    --check        only validate syntax, print nothing else on success");
+    println!("    --emit-dir <dir>  write a Cargo project (Cargo.toml + src/main.rs)");
     println!("    -h, --help     show this help");
     println!("    -V, --version  show the version");
 }
@@ -28,6 +30,7 @@ fn main() {
     let mut input: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut check_only = false;
+    let mut emit_dir: Option<String> = None;
     let mut i = 1usize;
     while i < args.len() {
         let a = &args[i];
@@ -46,6 +49,13 @@ fn main() {
                 process::exit(2);
             }
             out_path = Some(args[i + 1].clone());
+            i += 2;
+        } else if a == "--emit-dir" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --emit-dir needs a directory");
+                process::exit(2);
+            }
+            emit_dir = Some(args[i + 1].clone());
             i += 2;
         } else if input.is_none() {
             input = Some(a.clone());
@@ -96,21 +106,41 @@ fn main() {
         qantara::convert_file(&src, Path::new(&path))
     };
     match result {
-        Ok(code) => match out_path {
-            Some(p) => {
-                if Path::new(&p).is_dir() {
-                    eprintln!(
-                        "error: -o expects a .rs file, not a directory: qantara merges everything into one Rust file"
-                    );
-                    process::exit(2);
-                }
-                if let Err(e) = fs::write(&p, code) {
-                    eprintln!("cannot write {}: {}", p, e);
+        Ok(code) => {
+            if let Some(dir) = emit_dir {
+                let root = Path::new(&dir);
+                let src_dir = root.join("src");
+                if let Err(e) = fs::create_dir_all(&src_dir) {
+                    eprintln!("cannot create {}: {}", src_dir.display(), e);
                     process::exit(1);
                 }
+                let cargo = "[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+                if let Err(e) = fs::write(root.join("Cargo.toml"), cargo) {
+                    eprintln!("cannot write Cargo.toml: {}", e);
+                    process::exit(1);
+                }
+                if let Err(e) = fs::write(root.join("src").join("main.rs"), code) {
+                    eprintln!("cannot write src/main.rs: {}", e);
+                    process::exit(1);
+                }
+                return;
             }
-            None => print!("{}", code),
-        },
+            match out_path {
+                Some(p) => {
+                    if Path::new(&p).is_dir() {
+                        eprintln!(
+                            "error: -o expects a .rs file, not a directory: qantara merges everything into one Rust file"
+                        );
+                        process::exit(2);
+                    }
+                    if let Err(e) = fs::write(&p, code) {
+                        eprintln!("cannot write {}: {}", p, e);
+                        process::exit(1);
+                    }
+                }
+                None => print!("{}", code),
+            }
+        }
         Err(e) => {
             eprintln!("error: {}", e);
             process::exit(1);
