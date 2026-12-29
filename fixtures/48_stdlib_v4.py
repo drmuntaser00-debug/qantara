@@ -25,12 +25,12 @@ for m in matches:
 print(re.sub("([0-9]+)", "<\\1>", "a1b22"))
 print(re.split("[,;]", "a,b;c"))
 
-data = {"name": "qantara", "count": 3}
+data = {"name": "qantara", "role": "translator"}
 with open("_qantara_v4.json", "w") as f:
     json.dump(data, f)
 with open("_qantara_v4.json", "r") as g:
     loaded = json.load(g)
-print(loaded["name"], loaded["count"])
+print(loaded["name"], loaded["role"])
 
 print(os.environ.get("QANTARA_MISSING_ENV_KEY", "fallback"))
 sys.stderr.write("this goes to stderr\n")
