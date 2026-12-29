@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process;
 
@@ -25,6 +25,9 @@ fn print_help() {
     println!("    --emit-dir <dir>  write a Cargo project (Cargo.toml + src/main.rs)");
     println!("    --json-diagnostics  print each error as one JSON object (alias: --error-format json)");
     println!("    --error-format <text|json>  choose plain diagnostics or JSON diagnostics");
+    println!("    --quiet, -q    one compact line per error, no source snippet; hide the ok line");
+    println!("    --max-errors N  report at most N errors per file (default: 20)");
+    println!("    --color <auto|always|never>  ANSI colors on stderr (default: auto, only on a TTY)");
     println!("    --no-optimize  disable the IR optimizer (constant folding + dead code removal)");
     println!("    --optimize <basic|off>  choose optimizer level (default: basic)");
     println!("    -j, --jobs <N>  convert modules in parallel with N worker threads (default: cores, max 8)");
@@ -34,18 +37,27 @@ fn print_help() {
     println!("    -V, --version  show the version");
 }
 
-fn report_error(raw: &str, src: &str, file: &str, json_diag: bool) {
-    let d = qantara::diag::from_error(raw, src, file);
-    if json_diag {
-        eprintln!("{}", qantara::diag::to_json(&d));
-    } else {
-        eprint!("{}", qantara::diag::render(&d));
-    }
-}
-
-fn report_errors(errs: &[String], src: &str, file: &str, json_diag: bool) {
+fn report_errors(
+    errs: &[String],
+    src: &str,
+    file: &str,
+    json_diag: bool,
+    quiet: bool,
+    color: bool,
+) {
     for e in errs {
-        report_error(e, src, file, json_diag);
+        let d = qantara::diag::from_error(e, src, file);
+        if json_diag {
+            eprintln!("{}", qantara::diag::to_json(&d));
+        } else if quiet {
+            eprintln!("{}", qantara::diag::render_compact(&d));
+        } else {
+            eprint!("{}", qantara::diag::render_colored(&d, color));
+        }
+    }
+    if !json_diag && !errs.is_empty() {
+        let n = errs.len();
+        eprintln!("{} {}", n, if n == 1 { "error" } else { "errors" });
     }
 }
 
@@ -56,6 +68,9 @@ fn main() {
     let mut check_only = false;
     let mut emit_dir: Option<String> = None;
     let mut json_diag = false;
+    let mut quiet = false;
+    let mut max_errors: usize = 20;
+    let mut color_mode = "auto".to_string();
     let mut jobs: Option<usize> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut cache_stats = false;
@@ -71,6 +86,53 @@ fn main() {
             return;
         } else if a == "--check" {
             check_only = true;
+            i += 1;
+        } else if a == "--quiet" || a == "-q" {
+            quiet = true;
+            i += 1;
+        } else if a == "--max-errors" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --max-errors needs a positive number");
+                process::exit(2);
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n >= 1 => max_errors = n,
+                _ => {
+                    eprintln!("error: --max-errors needs a positive number");
+                    process::exit(2);
+                }
+            }
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--max-errors=") {
+            match v.parse::<usize>() {
+                Ok(n) if n >= 1 => max_errors = n,
+                _ => {
+                    eprintln!("error: --max-errors needs a positive number");
+                    process::exit(2);
+                }
+            }
+            i += 1;
+        } else if a == "--color" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --color needs 'auto', 'always' or 'never'");
+                process::exit(2);
+            }
+            match args[i + 1].as_str() {
+                "auto" | "always" | "never" => color_mode = args[i + 1].clone(),
+                other => {
+                    eprintln!("error: unknown color mode '{}' (use auto, always or never)", other);
+                    process::exit(2);
+                }
+            }
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--color=") {
+            match v {
+                "auto" | "always" | "never" => color_mode = v.to_string(),
+                other => {
+                    eprintln!("error: unknown color mode '{}' (use auto, always or never)", other);
+                    process::exit(2);
+                }
+            }
             i += 1;
         } else if a == "--cache-stats" {
             cache_stats = true;
@@ -183,6 +245,11 @@ fn main() {
             process::exit(2);
         }
     }
+    let color = match color_mode.as_str() {
+        "always" => true,
+        "never" => false,
+        _ => io::stderr().is_terminal(),
+    } && !json_diag;
     let path = match input {
         Some(p) => p,
         None => {
@@ -222,13 +289,16 @@ fn main() {
         opts.cache_stats = true;
     }
     opts.optimize = optimize;
+    opts.max_errors = max_errors;
     if check_only {
-        match qantara::check_all(&src) {
+        match qantara::check_all_opts(&src, max_errors) {
             Ok(()) => {
-                println!("ok");
+                if !quiet {
+                    println!("ok");
+                }
             }
             Err(errs) => {
-                report_errors(&errs, &src, &file_label, json_diag);
+                report_errors(&errs, &src, &file_label, json_diag, quiet, color);
                 process::exit(1);
             }
         }
@@ -276,7 +346,7 @@ fn main() {
             }
         }
         Err(errs) => {
-            report_errors(&errs, &src, &file_label, json_diag);
+            report_errors(&errs, &src, &file_label, json_diag, quiet, color);
             process::exit(1);
         }
     }
