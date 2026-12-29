@@ -17,7 +17,14 @@ impl Gen {
 
     pub(crate) fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
         let ir = self.lower_stmt(s);
-        self.gen_stmt_ir(&ir)
+        if self.optimize {
+            for st in crate::ir::opt::optimize_block(std::slice::from_ref(&ir)) {
+                self.gen_stmt_ir(&st)?;
+            }
+            Ok(())
+        } else {
+            self.gen_stmt_ir(&ir)
+        }
     }
 
     pub(crate) fn block_ir(&mut self, body: &[IrStmt]) -> Result<(), String> {
