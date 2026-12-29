@@ -2,6 +2,7 @@ pub mod ast;
 pub mod codegen;
 pub mod diag;
 pub mod http;
+pub mod ir;
 pub mod json;
 pub mod lexer;
 pub mod mcp;

@@ -9,7 +9,7 @@ use crate::types::{
 use super::*;
 
 impl Gen {
-    pub(crate) fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
+    pub(crate) fn gen_stmt_legacy(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::Assign { name, value } => {
                 if self.try_gen_partial(name, value)? {

@@ -1,0 +1,476 @@
+use crate::ast::{BinOp, Stmt, UnOp};
+use crate::ir::{IrExpr, IrExprKind, IrStmt, Lowerer};
+use crate::types::{module_attr_ty, Ty};
+
+use super::*;
+
+impl Gen {
+    pub(crate) fn lower_stmt(&self, s: &Stmt) -> IrStmt {
+        let lw = Lowerer {
+            env: &self.env,
+            funcs: &self.funcs,
+            classes: &self.classes,
+            modules: &self.modules,
+        };
+        lw.lower_stmt(s)
+    }
+
+    pub(crate) fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        let ir = self.lower_stmt(s);
+        self.gen_stmt_ir(&ir)
+    }
+
+    pub(crate) fn block_ir(&mut self, body: &[IrStmt]) -> Result<(), String> {
+        self.indent += 1;
+        for s in body {
+            self.gen_stmt_ir(s)?;
+        }
+        self.indent -= 1;
+        Ok(())
+    }
+
+    pub(crate) fn ir_ty(&mut self, e: &IrExpr) -> Result<Ty, String> {
+        match &e.kind {
+            IrExprKind::Legacy(ast) => self.expr_ty(ast),
+            _ => Ok(e.ty.clone()),
+        }
+    }
+
+    pub(crate) fn gen_cond_ir(&mut self, e: &IrExpr) -> Result<String, String> {
+        if let IrExprKind::Legacy(ast) = &e.kind {
+            return self.gen_cond(ast);
+        }
+        let t = self.ir_ty(e)?;
+        if t == Ty::Unit {
+            return Err("condition has no value".to_string());
+        }
+        let code = self.gen_expr_ir(e)?;
+        if t == Ty::Bool {
+            Ok(code)
+        } else {
+            Ok(format!("__qtruthy(&({}))", code))
+        }
+    }
+
+    pub(crate) fn gen_stmt_ir(&mut self, s: &IrStmt) -> Result<(), String> {
+        match s {
+            IrStmt::Legacy(st) => self.gen_stmt_legacy(st),
+            IrStmt::Assign { name, value } => {
+                if let IrExprKind::Legacy(ast) = &value.kind {
+                    if self.try_gen_partial(name, ast)? {
+                        return Ok(());
+                    }
+                }
+                let ty = self.ir_ty(value)?;
+                if ty == Ty::Unit {
+                    return Err(format!("assignment to '{}' has no value", name));
+                }
+                let raw = self.gen_expr_ir(value)?;
+                let val = self.copy_val(&ty, raw);
+                if self.declared.contains(name) {
+                    let old = self.env.get(name).cloned().unwrap_or(Ty::Int);
+                    if old != ty {
+                        return Err(format!(
+                            "variable '{}' changes type ({:?} -> {:?}); needs manual review",
+                            name, old, ty
+                        ));
+                    }
+                    self.line(&format!("{} = {};", name, val));
+                } else {
+                    self.env.insert(name.clone(), ty.clone());
+                    self.declared.insert(name.clone());
+                    self.line(&format!("let mut {}: {} = {};", name, ty.rust(), val));
+                }
+                Ok(())
+            }
+            IrStmt::If {
+                cond,
+                body,
+                orelse,
+            } => {
+                let c = self.gen_cond_ir(cond)?;
+                self.line(&format!("if {} {{", c));
+                self.block_ir(body)?;
+                if !orelse.is_empty() {
+                    self.line("} else {");
+                    self.block_ir(orelse)?;
+                }
+                self.line("}");
+                Ok(())
+            }
+            IrStmt::While { cond, body } => {
+                let c = self.gen_cond_ir(cond)?;
+                self.line(&format!("while {} {{", c));
+                self.block_ir(body)?;
+                self.line("}");
+                Ok(())
+            }
+            IrStmt::ForRange {
+                var,
+                start,
+                end,
+                step,
+                body,
+            } => {
+                let aty = self.ir_ty(start)?;
+                let bty = self.ir_ty(end)?;
+                if aty != Ty::Int || bty != Ty::Int {
+                    return Err("range() bounds must be integers".to_string());
+                }
+                let old_var = self.env.get(var).cloned();
+                if let Some(st) = step {
+                    let sty = self.ir_ty(st)?;
+                    if sty != Ty::Int {
+                        return Err("range() step must be an integer".to_string());
+                    }
+                    let a = self.gen_expr_ir(start)?;
+                    let b = self.gen_expr_ir(end)?;
+                    if let IrExprKind::Int(n) = &st.kind {
+                        let n = *n;
+                        if n == 0 {
+                            return Err("range() step cannot be zero".to_string());
+                        }
+                        self.env.insert(var.clone(), Ty::Int);
+                        if n == 1 {
+                            self.line(&format!("for {} in {}..{} {{", var, a, b));
+                        } else if n > 0 {
+                            self.line(&format!(
+                                "for {} in ({}..{}).step_by({}usize) {{",
+                                var, a, b, n as usize
+                            ));
+                        } else {
+                            let mag = (-n) as usize;
+                            if mag == 1 {
+                                self.line(&format!(
+                                    "for {} in (({} + 1)..=({})).rev() {{",
+                                    var, b, a
+                                ));
+                            } else {
+                                self.line(&format!(
+                                    "for {} in (({} + 1)..=({})).rev().step_by({}usize) {{",
+                                    var, b, a, mag
+                                ));
+                            }
+                        }
+                        self.block_ir(body)?;
+                        self.line("}");
+                    } else {
+                        let s_expr = self.gen_expr_ir(st)?;
+                        let i_name = self.fresh("__i");
+                        let e_name = self.fresh("__end");
+                        let s_name = self.fresh("__step");
+                        self.line(&format!("let mut {}: i64 = {};", i_name, a));
+                        self.line(&format!("let {}: i64 = {};", e_name, b));
+                        self.line(&format!("let {}: i64 = {};", s_name, s_expr));
+                        self.line(&format!(
+                            "if {} == 0 {{ panic!(\"range() step cannot be zero\"); }}",
+                            s_name
+                        ));
+                        self.line(&format!(
+                            "while (({} > 0 && {} < {}) || ({} < 0 && {} > {})) {{",
+                            s_name, i_name, e_name, s_name, i_name, e_name
+                        ));
+                        self.indent += 1;
+                        self.env.insert(var.clone(), Ty::Int);
+                        self.line(&format!("let {}: i64 = {};", var, i_name));
+                        self.line(&format!("{} += {};", i_name, s_name));
+                        for b_stmt in body {
+                            self.gen_stmt_ir(b_stmt)?;
+                        }
+                        self.indent -= 1;
+                        self.line("}");
+                    }
+                } else {
+                    let a = self.gen_expr_ir(start)?;
+                    let b = self.gen_expr_ir(end)?;
+                    self.env.insert(var.clone(), Ty::Int);
+                    self.line(&format!("for {} in {}..{} {{", var, a, b));
+                    self.block_ir(body)?;
+                    self.line("}");
+                }
+                match old_var {
+                    Some(t) => {
+                        self.env.insert(var.clone(), t);
+                    }
+                    None => {
+                        self.env.remove(var);
+                    }
+                }
+                Ok(())
+            }
+            IrStmt::Return(opt) => match opt {
+                Some(e) => {
+                    let t = self.ir_ty(e)?;
+                    if t != self.cur_ret {
+                        return Err(format!(
+                            "return type {:?} does not match function return type {:?}",
+                            t, self.cur_ret
+                        ));
+                    }
+                    let v = self.gen_expr_ir(e)?;
+                    self.line(&format!("return {};", v));
+                    Ok(())
+                }
+                None => {
+                    if self.cur_ret != Ty::Unit {
+                        return Err(
+                            "return without a value in a function that returns a value"
+                                .to_string(),
+                        );
+                    }
+                    self.line("return;");
+                    Ok(())
+                }
+            },
+            IrStmt::Break => {
+                self.line("break;");
+                Ok(())
+            }
+            IrStmt::Continue => {
+                self.line("continue;");
+                Ok(())
+            }
+            IrStmt::Pass => {
+                self.line("// pass");
+                Ok(())
+            }
+            IrStmt::Expr(e) => {
+                if let IrExprKind::Legacy(ast) = &e.kind {
+                    self.gen_expr_stmt(ast)
+                } else {
+                    let _t = self.ir_ty(e)?;
+                    let code = self.gen_expr_ir(e)?;
+                    self.line(&format!("let _ = {};", code));
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    pub(crate) fn gen_expr_ir(&mut self, e: &IrExpr) -> Result<String, String> {
+        match &e.kind {
+            IrExprKind::Legacy(ast) => self.gen_expr(ast),
+            IrExprKind::Int(n) => Ok(format!("{}", n)),
+            IrExprKind::Float(f) => Ok(format!("{:?}", f)),
+            IrExprKind::Str(s) => Ok(format!("String::from({:?})", s)),
+            IrExprKind::Bool(b) => Ok(if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }),
+            IrExprKind::Name(n) => {
+                if n == "self" && self.cur_class.is_some() {
+                    return Err("'self' must be used with an attribute or method".to_string());
+                }
+                if !self.env.contains_key(n) {
+                    if let Some((module, symbol)) = self.modules.symbols.get(n).cloned() {
+                        if module_attr_ty(&module, &symbol).is_ok() {
+                            return self.module_attr_code(&module, &symbol);
+                        }
+                    }
+                }
+                Ok(n.clone())
+            }
+            IrExprKind::Unary { op, e: inner } => match op {
+                UnOp::Not => {
+                    let v = self.gen_cond_ir(inner)?;
+                    Ok(format!("(!({}))", v))
+                }
+                UnOp::Neg => {
+                    let t = self.ir_ty(inner)?;
+                    let v = self.gen_expr_ir(inner)?;
+                    match t {
+                        Ty::Bool => Ok(format!("(-(({}) as i64))", v)),
+                        Ty::Int => Ok(format!("__qneg({})", v)),
+                        _ => Ok(format!("(-({}))", v)),
+                    }
+                }
+            },
+            IrExprKind::Bin { op, l, r } => {
+                let lt = self.ir_ty(l)?;
+                let rt = self.ir_ty(r)?;
+                let a = self.gen_expr_ir(l)?;
+                let b = self.gen_expr_ir(r)?;
+                match op {
+                    BinOp::Div => Ok(format!(
+                        "__qdiv({}, {})",
+                        as_f64_code(&lt, &a),
+                        as_f64_code(&rt, &b)
+                    )),
+                    BinOp::FloorDiv => Ok(format!(
+                        "__qfloordiv({}, {})",
+                        as_i64_code(&lt, &a),
+                        as_i64_code(&rt, &b)
+                    )),
+                    BinOp::Pow => {
+                        let out_ty = self.ir_ty(e)?;
+                        if out_ty == Ty::Float {
+                            Ok(format!(
+                                "(({}).powf({}))",
+                                as_f64_code(&lt, &a),
+                                as_f64_code(&rt, &b)
+                            ))
+                        } else {
+                            Ok(format!(
+                                "__qpow({}, {})",
+                                as_i64_code(&lt, &a),
+                                as_i64_code(&rt, &b)
+                            ))
+                        }
+                    }
+                    BinOp::Mod => {
+                        if arith_kind_int(&lt) && arith_kind_int(&rt) {
+                            Ok(format!(
+                                "__qmod({}, {})",
+                                as_i64_code(&lt, &a),
+                                as_i64_code(&rt, &b)
+                            ))
+                        } else {
+                            Ok(format!(
+                                "__qmodf({}, {})",
+                                as_f64_code(&lt, &a),
+                                as_f64_code(&rt, &b)
+                            ))
+                        }
+                    }
+                    BinOp::Add => {
+                        if is_num_arith(&lt) && is_num_arith(&rt) {
+                            if lt == Ty::Float || rt == Ty::Float {
+                                Ok(format!(
+                                    "({} + {})",
+                                    as_f64_code(&lt, &a),
+                                    as_f64_code(&rt, &b)
+                                ))
+                            } else {
+                                Ok(format!(
+                                    "__qadd({}, {})",
+                                    as_i64_code(&lt, &a),
+                                    as_i64_code(&rt, &b)
+                                ))
+                            }
+                        } else {
+                            Err(format!(
+                                "unsupported binary + between {:?} and {:?}",
+                                lt, rt
+                            ))
+                        }
+                    }
+                    BinOp::Sub => {
+                        if is_num_arith(&lt) && is_num_arith(&rt) {
+                            if lt == Ty::Float || rt == Ty::Float {
+                                Ok(format!(
+                                    "({} - {})",
+                                    as_f64_code(&lt, &a),
+                                    as_f64_code(&rt, &b)
+                                ))
+                            } else {
+                                Ok(format!(
+                                    "__qsub({}, {})",
+                                    as_i64_code(&lt, &a),
+                                    as_i64_code(&rt, &b)
+                                ))
+                            }
+                        } else {
+                            Err(format!(
+                                "unsupported binary - between {:?} and {:?}",
+                                lt, rt
+                            ))
+                        }
+                    }
+                    BinOp::Mul => {
+                        if is_num_arith(&lt) && is_num_arith(&rt) {
+                            if lt == Ty::Float || rt == Ty::Float {
+                                Ok(format!(
+                                    "({} * {})",
+                                    as_f64_code(&lt, &a),
+                                    as_f64_code(&rt, &b)
+                                ))
+                            } else {
+                                Ok(format!(
+                                    "__qmul({}, {})",
+                                    as_i64_code(&lt, &a),
+                                    as_i64_code(&rt, &b)
+                                ))
+                            }
+                        } else {
+                            Err(format!(
+                                "unsupported binary * between {:?} and {:?}",
+                                lt, rt
+                            ))
+                        }
+                    }
+                    _ => Err(format!("IR binary operator {:?} is not supported", op)),
+                }
+            }
+            IrExprKind::List(items) => {
+                let t = self.ir_ty(e)?;
+                let inner = match &t {
+                    Ty::List(i) => (**i).clone(),
+                    _ => return Err("internal list type error".to_string()),
+                };
+                let mut parts = Vec::new();
+                for it in items {
+                    let code = self.gen_expr_ir(it)?;
+                    parts.push(self.copy_val(&inner, code));
+                }
+                Ok(format!("vec![{}]", parts.join(", ")))
+            }
+            IrExprKind::Tuple(items) => {
+                let mut parts = Vec::new();
+                for it in items {
+                    parts.push(self.gen_expr_ir(it)?);
+                }
+                if parts.is_empty() {
+                    Ok("()".to_string())
+                } else if parts.len() == 1 {
+                    Ok(format!("({},)", parts[0]))
+                } else {
+                    Ok(format!("({})", parts.join(", ")))
+                }
+            }
+            IrExprKind::Set(items) => {
+                let t = self.ir_ty(e)?;
+                let elem = match &t {
+                    Ty::Set(inner) => (**inner).clone(),
+                    _ => return Err("internal set type error".to_string()),
+                };
+                let s = self.fresh("__s");
+                let mut out = format!(
+                    "{{ let mut {}: BTreeSet<{}> = BTreeSet::new();",
+                    s,
+                    elem.rust()
+                );
+                for it in items {
+                    let code = self.gen_expr_ir(it)?;
+                    let v = self.copy_val(&elem, code);
+                    out.push_str(&format!(" {}.insert({});", s, v));
+                }
+                out.push_str(&format!(" {} }}", s));
+                Ok(out)
+            }
+            IrExprKind::Dict(pairs) => {
+                let ty = self.ir_ty(e)?;
+                let (kt, vt) = match &ty {
+                    Ty::Dict(k, v) => ((**k).clone(), (**v).clone()),
+                    _ => return Err("internal dict type error".to_string()),
+                };
+                let d = self.fresh("__d");
+                let mut out = String::new();
+                out.push_str(&format!(
+                    "{{ let mut {}: {} = HashMap::new();",
+                    d,
+                    ty.rust()
+                ));
+                for (k, v) in pairs {
+                    let kc = self.gen_expr_ir(k)?;
+                    let vc = self.gen_expr_ir(v)?;
+                    let kk = self.copy_val(&kt, kc);
+                    let vv = self.copy_val(&vt, vc);
+                    out.push_str(&format!(" {}.insert({}, {});", d, kk, vv));
+                }
+                out.push_str(&format!(" {} }}", d));
+                Ok(out)
+            }
+        }
+    }
+}

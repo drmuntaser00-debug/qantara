@@ -9,6 +9,7 @@ use crate::types::{
 mod builtins;
 mod expr;
 mod func;
+mod ir_emit;
 mod lib_std;
 mod runtime;
 mod stmt;
