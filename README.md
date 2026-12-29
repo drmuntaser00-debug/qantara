@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.5.0. التحويل يمر بثلاث مراحل:
+نسخة v0.6.0. التحويل يمر بثلاث مراحل:
 
 1. تحليل Python إلى شجرة الكود (AST) عبر lexer و parser خاصين بالأداة (بدون تبعيات خارجية)
 2. استنتاج الأنواع وبناء بيئة الرموز (دوال، أصناف، ثوابت الأصناف، وحدات مستوردة، حزم محلية)
@@ -107,6 +107,59 @@ cd /tmp/qantara_app && cargo run
 ./target/release/qantara --version
 ./target/release/qantara --help
 ```
+
+## استخدام قنطرة مع مساعدات الذكاء الاصطناعي (MCP)
+
+قنطرة فيها خادم MCP (`qantara-mcp`) يخلّي مساعدات الذكاء الاصطناعي مثل Claude Desktop وCursor يستخدموا الأداة كأداة مباشرة: يحوّلوا كود Python إلى Rust، يفحصوا الصياغة، ويتحققوا من تطابق الناتج.
+
+### البناء
+
+```bash
+cargo build --release --bin qantara-mcp
+```
+
+الناتج: `target/release/qantara-mcp` (على ويندوز `qantara-mcp.exe`).
+
+### الأدوات
+
+| الأداة | الوظيفة |
+|---|---|
+| `convert` | يحوّل Python إلى Rust (نفس قواعد دمج المشاريع بتاعة الـ CLI). المدخلات: `path` أو `source` (+ `filename` اختياري) |
+| `check` | يتحقق من الصياغة فقط، ويرجع `ok` أو خطأ مع رقم السطر |
+| `verify` | يحوّل، ويترجم الناتج بـ `rustc`، ويشغّله، ويقارن الناتج مع `python3` (أو مع `expected_stdout`) ويرجع ملخص JSON فيه `compiled` و`output_match` و`diffs` |
+| `version` | يرجع إصدار قنطرة |
+
+### التسجيل في Claude Desktop
+
+في ملف الإعدادات (على ماك: `~/Library/Application Support/Claude/claude_desktop_config.json`، وعلى ويندوز: `%APPDATA%\Claude\claude_desktop_config.json`) أضف:
+
+```json
+{
+  "mcpServers": {
+    "qantara": {
+      "command": "/absolute/path/to/qantara/target/release/qantara-mcp"
+    }
+  }
+}
+```
+
+### التسجيل في Cursor
+
+في ملف `.cursor/mcp.json` (في المشروع) أو `~/.cursor/mcp.json` (عام):
+
+```json
+{
+  "mcpServers": {
+    "qantara": {
+      "command": "/absolute/path/to/qantara/target/release/qantara-mcp"
+    }
+  }
+}
+```
+
+بعد التسجيل وإعادة تشغيل البرنامج، اسأل المساعد مثلًا: «حوّل ملف `examples/prices.py` إلى Rust وتأكد إن الناتج مطابق».
+
+الخادم يتكلم JSON-RPC 2.0 على stdin/stdout (رسالة JSON واحدة في كل سطر)، بدون أي مكتبات خارجية، وكل السجلات على stderr. `qantara-mcp --help` و`qantara-mcp --version` متاحين، وتفاصيل أكثر في `docs/MCP.md`.
 
 ## الترخيص
 
