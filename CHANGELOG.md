@@ -1,5 +1,11 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.11.0 — 2026-12-29
+
+- إعادة هيكلة بلا تغيير في السلوك: تقسيم `src/codegen.rs` إلى وحدات `src/codegen/{mod,runtime,expr,stmt,func,builtins,lib_std}.rs` (mod: حالة `Gen` ونقطة الدخول؛ runtime: الدوال المساعدة المضمّنة؛ expr: التعبيرات؛ stmt: الجمل؛ func: الدوال والأصناف؛ builtins: الدوال المدمجة؛ lib_std: المكتبات القياسية).
+- تقسيم `src/types.rs` إلى وحدات `src/types/{mod,collect,expr,stdlib,classes}.rs` (mod: الأنواع الأساسية؛ collect: جمع البرنامج؛ expr: استنتاج أنواع التعبيرات؛ stdlib: المكتبات القياسية؛ classes: الأصناف والوراثة).
+- نفس السلوك والمخرجات: الاختبارات كاملة (fixtures + errors + multifile + package_demo + golden INDEX) تمر كما هي.
+
 ## v0.10.0 — 2026-12-29
 
 - وسائط افتراضية و`*args` و`**kwargs` ووسائط keyword-only (`def f(a, *, b=1)`) في دوال الكلاسات (`__init__` والطرق العادية) زي الدوال العادية

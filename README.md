@@ -4,13 +4,39 @@
 
 ## الحالة
 
-نسخة v0.9.0. التحويل يمر بثلاث مراحل:
+نسخة v0.11.0. التحويل يمر بثلاث مراحل:
 
 1. تحليل Python إلى شجرة الكود (AST) عبر lexer و parser خاصين بالأداة (بدون تبعيات خارجية)
 2. استنتاج الأنواع وبناء بيئة الرموز (دوال، أصناف، ثوابت الأصناف، وحدات مستوردة، حزم محلية)
 3. توليد كود Rust مستقل، مع دوال مساعدة مدمجة في الملف الناتج (بدون crates خارجية)
 
 الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن ترجمته بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`.
+
+## بنية المشروع
+
+الكود مقسّم لوحدات (بدون تبعيات خارجية):
+
+| المسار | المحتوى |
+|---|---|
+| `src/lib.rs` | نقاط الدخول العامة (`convert`, `check`, `convert_file`) |
+| `src/lexer.rs` و`src/parser.rs` و`src/ast.rs` | التحليل المعجمي والنحوي وشجرة الكود |
+| `src/types/mod.rs` | الأنواع الأساسية (`Ty`, `FuncSig`, `ClassInfo`, `ModuleEnv`) و`bind_call` |
+| `src/types/collect.rs` | جمع البرنامج: الدوال والأصناف والاستيرادات والأنواع الدورية |
+| `src/types/expr.rs` | استنتاج أنواع التعبيرات |
+| `src/types/stdlib.rs` | أنواع دوال وثوابت المكتبات القياسية |
+| `src/types/classes.rs` | تحليل الأصناف والطرق والوراثة |
+| `src/codegen/mod.rs` | حالة التوليد `Gen` والدالة العامة `generate` |
+| `src/codegen/stmt.rs` | توليد الجمل (`if`, `for`, `while`, `try`, `match`, ...) |
+| `src/codegen/expr.rs` | توليد التعبيرات وطرق الأنواع |
+| `src/codegen/func.rs` | توليد الدوال والأصناف |
+| `src/codegen/builtins.rs` | الدوال المدمجة (`len`, `sorted`, `map`, ...) |
+| `src/codegen/lib_std.rs` | استدعاءات وخصائص المكتبات القياسية |
+| `src/codegen/runtime.rs` | الدوال المساعدة الثابتة المضمّنة في الكود المولّد |
+| `src/project.rs` | دمج المشاريع متعددة الملفات |
+| `src/diag.rs` | التشخيصات المنظمة |
+| `src/mcp.rs` و`src/http.rs` و`src/json.rs` | خادم MCP وHTTP |
+| `src/bin/qantara_mcp.rs` | الملف التنفيذي لخادم MCP |
+| `tests/` | اختبارات الـ fixtures والمقارنة مع Python والبصمات الذهبية |
 
 ## الميزات المدعومة
 
@@ -232,11 +258,16 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 - try/except مبني على catch_unwind حول كتل try، فيلتقط ما يُرفع داخل الكتلة فقط ولا يلتقط abort.
 - match/case يدعم الأنماط الحرفية و`_` والتقاط متغير (لازم يكون آخر حالة) و`1 | 2` والحارس `if`؛ أنماط التسلسل/الأصناف/القاموس وأنماط `None` مرفوضة برسالة واضحة، ونوع النمط لازم يطابق نوع الموضوع.
 - الوسائط الافتراضية والـ `*args` في الدوال العلوية فقط (لا في طرق الأصناف)، وقيم الافتراضي حروف بسيطة (int/float/str/bool)، ونوع `*args` واحد يُستنتج من مواضع النداء.
-- غير معالَج بعد: big ints، `**kwargs`، async/await، decorators مخصصة (المدعوم: @staticmethod/@property/@dataclass/@lru_cache)، أنماط match المتقدمة، طبقة IR منفصلة، تقسيم codegen.rs.
+- غير معالَج بعد: big ints، async/await، decorators مخصصة (المدعوم: @staticmethod/@property/@dataclass/@lru_cache)، أنماط match المتقدمة، طبقة IR منفصلة.
 
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.11.0
+
+- إعادة تنظيم بلا تغيير في السلوك: تقسيم `src/codegen.rs` إلى `src/codegen/{mod,runtime,expr,stmt,func,builtins,lib_std}.rs` وتقسيم `src/types.rs` إلى `src/types/{mod,collect,expr,stdlib,classes}.rs`
+- نفس المخرجات تمامًا: 68 fixture فردي واختبارات الأخطاء والمشاريع متعددة الملفات و`package_demo` وبصمات `tests/golden/INDEX.md` بدون أي تغيير
 
 ## ما الجديد في v0.10.0
 
