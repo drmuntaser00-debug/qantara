@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$ROOT"
+QANTARA_BIN="${QANTARA_BIN:-$ROOT/target/release/qantara}"
+if [ ! -x "$QANTARA_BIN" ]; then
+  echo "qantara binary not found at $QANTARA_BIN (run: cargo build --release)" >&2
+  exit 1
+fi
+export QANTARA_BIN ROOT
+export BENCH_DATE_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+export BENCH_COMMIT="${GITHUB_SHA:-local}"
+export BENCH_MACHINE="${BENCH_MACHINE:-GitHub Actions ubuntu-latest}"
+python3 - <<'PY'
+import os, shutil, statistics, subprocess, sys, tempfile, time
+
+root = os.environ["ROOT"]
+qbin = os.environ["QANTARA_BIN"]
+cases = ["loop_sum", "string_ops", "list_ops", "dict_ops"]
+runs = 3
+
+def time_cmd(cmd, cwd=None, capture=False):
+    t0 = time.perf_counter()
+    p = subprocess.run(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE if capture else subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    dt = time.perf_counter() - t0
+    if p.returncode != 0:
+        sys.stderr.write(p.stderr.decode("utf-8", "replace"))
+        raise SystemExit("command failed: %s" % (cmd,))
+    return dt, p.stdout
+
+rows = []
+tmp = tempfile.mkdtemp(prefix="qantara_bench_")
+try:
+    for name in cases:
+        py_file = os.path.join(root, "bench", name + ".py")
+        rs_file = os.path.join(tmp, name + ".rs")
+        bin_file = os.path.join(tmp, name)
+        gen = subprocess.run([qbin, py_file], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if gen.returncode != 0:
+            sys.stderr.write(gen.stderr.decode("utf-8", "replace"))
+            raise SystemExit("generation failed for %s" % name)
+        with open(rs_file, "wb") as f:
+            f.write(gen.stdout)
+        src_bytes = len(gen.stdout)
+
+        py_outs = []
+        py_times = []
+        for _ in range(runs):
+            dt, out = time_cmd(["python3", py_file], capture=True)
+            py_times.append(dt)
+            py_outs.append(out)
+
+        compile_times = []
+        for _ in range(runs):
+            try:
+                os.remove(bin_file)
+            except FileNotFoundError:
+                pass
+            dt, _ = time_cmd(["rustc", "--edition=2021", "-O", rs_file, "-o", bin_file])
+            compile_times.append(dt)
+
+        rs_outs = []
+        rs_times = []
+        for _ in range(runs):
+            dt, out = time_cmd([bin_file], capture=True)
+            rs_times.append(dt)
+            rs_outs.append(out)
+
+        if py_outs[0] != rs_outs[0]:
+            raise SystemExit(
+                "%s: output mismatch\npython: %r\nrust:   %r"
+                % (name, py_outs[0], rs_outs[0])
+            )
+        rows.append((
+            name,
+            statistics.median(py_times),
+            statistics.median(compile_times),
+            statistics.median(rs_times),
+            src_bytes,
+        ))
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+def ms(x):
+    return "%.1f" % (x * 1000.0)
+
+lines = []
+lines.append("# نتائج قياس الأداء")
+lines.append("")
+lines.append("- التاريخ (UTC): %s" % os.environ["BENCH_DATE_UTC"])
+lines.append("- الكوميت: %s" % os.environ["BENCH_COMMIT"])
+lines.append("- الجهاز: %s — أرقام استرشادية (وسيط 3 تشغيلات، مؤقت CI فيه ضجيج)" % os.environ["BENCH_MACHINE"])
+lines.append("")
+lines.append("| البرنامج | Python (مللي ثانية) | ترجمة rustc -O (مللي ثانية) | Rust (مللي ثانية) | حجم المصدر (بايت) | سرعة Rust مقابل Python |")
+lines.append("|---|---:|---:|---:|---:|---:|")
+for name, py_t, cc_t, rs_t, sz in rows:
+    speed = (py_t / rs_t) if rs_t > 0 else 0.0
+    lines.append("| %s | %s | %s | %s | %d | %.1fx |" % (name, ms(py_t), ms(cc_t), ms(rs_t), sz, speed))
+lines.append("")
+lines.append("توقيت Python وRust هو زمن تشغيل العملية كاملة (بدء التشغيل + التنفيذ). الترجمة بـ rustc --edition=2021 -O. لا توجد أي اختبارات على الأزمنة، والاختبار الوحيد أن البرامج تعمل وناتج Rust يطابق Python.")
+text = "\n".join(lines) + "\n"
+os.makedirs(os.path.join(root, "bench"), exist_ok=True)
+with open(os.path.join(root, "bench", "RESULTS.md"), "w", encoding="utf-8") as f:
+    f.write(text)
+print(text)
+PY
