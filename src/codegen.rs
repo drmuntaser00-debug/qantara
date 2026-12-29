@@ -3553,6 +3553,10 @@ impl Gen {
                 match name {
                     "weekday" => Ok(format!("({}).weekday()", o)),
                     "isoformat" => Ok(format!("({}).isoformat()", o)),
+                    "strftime" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("({}).strftime(&({}))", o, a))
+                    }
                     _ => Err(format!("method '{}' is not supported on date", name)),
                 }
             }
@@ -3576,6 +3580,11 @@ impl Gen {
                     }
                     "unlink" => Ok(format!("({}).unlink()", o)),
                     "resolve" => Ok(format!("({}).resolve()", o)),
+                    "iterdir" => Ok(format!("({}).iterdir()", o)),
+                    "glob" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("({}).glob(&({}))", o, a))
+                    }
                     _ => Err(format!("method '{}' is not supported on Path", name)),
                 }
             }
@@ -3587,6 +3596,17 @@ impl Gen {
                         Ok(format!("({}).writerow(&({}))", o, a))
                     }
                     _ => Err(format!("method '{}' is not supported on csv writer", name)),
+                }
+            }
+            Ty::CsvDictWriter => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "writeheader" => Ok(format!("({}).writeheader()", o)),
+                    "writerow" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("({}).writerow(&({}))", o, a))
+                    }
+                    _ => Err(format!("method '{}' is not supported on csv DictWriter", name)),
                 }
             }
             other => Err(format!("method '{}' is not supported on {:?}", name, other)),
@@ -4205,6 +4225,13 @@ impl Gen {
                 Ok(format!("{{ {}.extend(({}).clone()); }}", var, a))
             }
             "clear" => Ok(format!("{{ {}.clear(); }}", var)),
+            "rotate" => {
+                let a = self.gen_expr(&args[0])?;
+                Ok(format!(
+                    "{{ let __n = {}; let __len = {}.len() as i64; if __len > 0 {{ let __r = (((__n % __len) + __len) % __len) as usize; {}.rotate_right(__r); }} }}",
+                    a, var, var
+                ))
+            }
             _ => Err(format!("method '{}' is not supported on deque", name)),
         }
     }
@@ -4377,6 +4404,10 @@ impl Gen {
             "json" => match symbol {
                 "dumps" => {
                     let a = self.gen_expr(&args[0])?;
+                    if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "indent") {
+                        let n = self.gen_expr(v)?;
+                        return Ok(format!("__qjson_dumps_indent(&({}), ({} as usize))", a, n));
+                    }
                     Ok(format!("__qjson_dumps(&({}))", a))
                 }
                 "loads" => {
@@ -4476,9 +4507,19 @@ impl Gen {
                     let a = self.gen_expr(&args[0])?;
                     Ok(format!("__qpath_basename(&({}))", a))
                 }
-                "dirname" => {
+                "dirname" | "abspath" => {
                     let a = self.gen_expr(&args[0])?;
-                    Ok(format!("__qpath_dirname(&({}))", a))
+                    let f = if symbol == "dirname" { "__qpath_dirname" } else { "__qpath_abspath" };
+                    Ok(format!("{}(&({}))", f, a))
+                }
+                "isfile" | "isdir" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let f = if symbol == "isfile" { "__qpath_isfile" } else { "__qpath_isdir" };
+                    Ok(format!("{}(&({}))", f, a))
+                }
+                "splitext" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_splitext(&({}))", a))
                 }
                 _ => Err(format!("os.path.{}() is not supported", symbol)),
             },
@@ -4549,6 +4590,38 @@ impl Gen {
                         va
                     ))
                 }
+                "repeat" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let a = self.gen_expr(&args[0])?;
+                    let n = self.gen_expr(&args[1])?;
+                    let a = self.copy_val(&t, a);
+                    Ok(format!("{{ let __rv = {}; let __rn = ({}) as usize; vec![__rv; __rn] }}", a, n))
+                }
+                "islice" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.islice() needs an iterable".to_string())?;
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    let (st, sp) = if args.len() == 2 {
+                        ("0i64".to_string(), self.gen_expr(&args[1])?)
+                    } else {
+                        (self.gen_expr(&args[1])?, self.gen_expr(&args[2])?)
+                    };
+                    Ok(format!(
+                        "{{ let __iv: Vec<{}> = {}; __qislice(__iv, {}, {}) }}",
+                        ea.rust(), va, st, sp
+                    ))
+                }
+                "groupby" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.groupby() needs an iterable".to_string())?;
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    Ok(format!(
+                        "{{ let __gv: Vec<{e}> = {v}; let mut __g: Vec<({e}, Vec<{e}>)> = Vec::new(); for __x in __gv {{ let mut __same = false; if let Some(__last) = __g.last_mut() {{ if __last.0 == __x {{ __last.1.push(__x.clone()); __same = true; }} }} if !__same {{ __g.push((__x.clone(), vec![__x])); }} }} __g }}",
+                        e = ea.rust(), v = va
+                    ))
+                }
                 _ => Err(format!("itertools.{}() is not supported", symbol)),
             },
             "pathlib" => match symbol {
@@ -4571,9 +4644,32 @@ impl Gen {
                     };
                     Ok(format!("__qcsv_read(&mut {})", var))
                 }
+                "DictReader" => {
+                    let var = match &args[0] {
+                        Expr::Name(n) => n.clone(),
+                        _ => return Err("csv.DictReader() needs a file variable".to_string()),
+                    };
+                    Ok(format!("__qcsv_dict_read(&mut {})", var))
+                }
                 "writer" => {
                     let c = self.gen_expr(&args[0])?;
                     Ok(format!("__qcsv_writer(&({}))", c))
+                }
+                "DictWriter" => {
+                    let var = match &args[0] {
+                        Expr::Name(n) => n.clone(),
+                        _ => return Err("csv.DictWriter() needs a file variable".to_string()),
+                    };
+                    let fa = if args.len() == 2 {
+                        &args[1]
+                    } else if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "fieldnames") {
+                        v
+                    } else {
+                        return Err("csv.DictWriter() needs fieldnames".to_string());
+                    };
+                    let ft = self.expr_ty(fa)?;
+                    let fv = self.to_vec_expr(fa, &ft)?;
+                    Ok(format!("__qcsv_dict_writer(&{}, &({}))", var, fv))
                 }
                 _ => Err(format!("csv.{} is not supported", symbol)),
             },
@@ -5145,6 +5241,27 @@ fn __qjson_ser(v: &QJson) -> String {
 }
 
 fn __qjson_dumps<T: QToJson>(v: &T) -> String { __qjson_ser(&v.qtojson()) }
+fn __qjson_ser_indent(v: &QJson, level: usize, ind: usize) -> String {
+    let pad = " ".repeat(level * ind);
+    let pad2 = " ".repeat((level + 1) * ind);
+    match v {
+        QJson::List(items) => {
+            if items.is_empty() { return "[]".to_string(); }
+            let parts: Vec<String> = items.iter().map(|x| format!("{}{}", pad2, __qjson_ser_indent(x, level + 1, ind))).collect();
+            format!("[\n{}\n{}]", parts.join(",\n"), pad)
+        }
+        QJson::Dict(pairs) => {
+            if pairs.is_empty() { return "{}".to_string(); }
+            let parts: Vec<String> = pairs.iter().map(|(k, val)| format!("{}{}: {}", pad2, __qjson_escape(k), __qjson_ser_indent(val, level + 1, ind))).collect();
+            format!("{{\n{}\n{}}}", parts.join(",\n"), pad)
+        }
+        other => __qjson_ser(other),
+    }
+}
+fn __qjson_dumps_indent<T: QToJson>(v: &T, ind: usize) -> String {
+    __qjson_ser_indent(&v.qtojson(), 0, ind)
+}
+
 
 struct QJsonParser { chars: Vec<char>, pos: usize }
 impl QJsonParser {
@@ -5505,6 +5622,11 @@ impl QDate {
         format!("{:04}-{:02}-{:02}", y, m, d)
     }
 }
+impl QDate {
+    fn strftime(&self, fmt: &str) -> String {
+        QDateTime { secs: self.days * 86400 }.strftime(fmt)
+    }
+}
 impl QRepr for QDate { fn qrepr(&self) -> String { self.isoformat() } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -5671,6 +5793,25 @@ fn __qpath_join(parts: &[&str]) -> String {
         }
     }
     out
+}
+fn __qpath_isfile(p: &str) -> bool { std::path::Path::new(p).is_file() }
+fn __qpath_isdir(p: &str) -> bool { std::path::Path::new(p).is_dir() }
+fn __qpath_abspath(p: &str) -> String {
+    match std::fs::canonicalize(p) {
+        Ok(x) => x.to_string_lossy().to_string(),
+        Err(_) => std::env::current_dir().map(|d| d.join(p).to_string_lossy().to_string()).unwrap_or_else(|_| p.to_string()),
+    }
+}
+fn __qpath_splitext(p: &str) -> (String, String) {
+    let name = std::path::Path::new(p).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    match name.rfind('.') {
+        Some(i) if i > 0 => {
+            let dir_len = p.len() - name.len();
+            let cut = dir_len + i;
+            (p[..cut].to_string(), p[cut..].to_string())
+        }
+        _ => (p.to_string(), String::new()),
+    }
 }
 fn __qpath_exists(p: &str) -> bool { std::path::Path::new(p).exists() }
 fn __qpath_basename(p: &str) -> String {
@@ -6487,6 +6628,41 @@ impl QPath {
             _ => n,
         }
     }
+    fn iterdir(&self) -> Vec<QPath> {
+        let mut names: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&self.p) {
+            for e in rd.flatten() {
+                names.push(e.file_name().to_string_lossy().to_string());
+            }
+        }
+        names.sort();
+        names.into_iter().map(|n| {
+            if self.p == "/" { QPath::new(&format!("/{}", n)) } else { QPath::new(&format!("{}/{}", self.p, n)) }
+        }).collect()
+    }
+    fn glob(&self, pattern: &str) -> Vec<QPath> {
+        let matches = |name: &str| -> bool {
+            if let Some(suf) = pattern.strip_prefix('*') {
+                name.ends_with(suf)
+            } else if let Some(pre) = pattern.strip_suffix('*') {
+                name.starts_with(pre)
+            } else {
+                name == pattern
+            }
+        };
+        let mut out: Vec<QPath> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&self.p) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if matches(&n) {
+                    if self.p == "/" { out.push(QPath::new(&format!("/{}", n))); }
+                    else { out.push(QPath::new(&format!("{}/{}", self.p, n))); }
+                }
+            }
+        }
+        out.sort_by(|a, b| a.name().cmp(&b.name()));
+        out
+    }
     fn parent(&self) -> QPath {
         match std::path::Path::new(&self.p).parent() {
             Some(x) => {
@@ -6560,6 +6736,40 @@ fn __qcsv_field(s: &str) -> String {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
         s.to_string()
+    }
+}
+fn __qcsv_dict_read(f: &mut QFile) -> Vec<HashMap<String, String>> {
+    let rows = __qcsv_read(f);
+    if rows.is_empty() { return Vec::new(); }
+    let header = rows[0].clone();
+    let mut out: Vec<HashMap<String, String>> = Vec::new();
+    for r in rows.iter().skip(1) {
+        let mut m: HashMap<String, String> = HashMap::new();
+        for (i, h) in header.iter().enumerate() {
+            m.insert(h.clone(), r.get(i).cloned().unwrap_or_default());
+        }
+        out.push(m);
+    }
+    out
+}
+struct QCsvDictWriter { path: String, fields: Vec<String> }
+fn __qcsv_dict_writer(f: &QFile, fields: &Vec<String>) -> QCsvDictWriter {
+    QCsvDictWriter { path: f.path.clone(), fields: fields.clone() }
+}
+impl QCsvDictWriter {
+    fn __write(&self, row: &Vec<String>) {
+        let line: Vec<String> = row.iter().map(|s| __qcsv_field(s)).collect();
+        let mut out = line.join(",");
+        out.push_str("\r\n");
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&self.path).unwrap_or_else(|e| panic!("cannot write {}: {}", self.path, e));
+        f.write_all(out.as_bytes()).unwrap();
+    }
+    fn writeheader(&mut self) {
+        self.__write(&self.fields.clone());
+    }
+    fn writerow(&mut self, row: &HashMap<String, String>) {
+        let vals: Vec<String> = self.fields.iter().map(|k| row.get(k).cloned().unwrap_or_default()).collect();
+        self.__write(&vals);
     }
 }
 struct QCsvWriter { path: String }
@@ -6649,6 +6859,13 @@ fn __qcombinations<T: Clone>(v: &[T], r: usize) -> Vec<Vec<T>> {
         if !moved { break; }
     }
     out
+}
+fn __qislice<T: Clone>(v: Vec<T>, start: i64, stop: i64) -> Vec<T> {
+    let len = v.len() as i64;
+    let s = if start < 0 { 0 } else if start > len { len } else { start } as usize;
+    let e = if stop < 0 { 0 } else if stop > len { len } else { stop } as usize;
+    if s >= e { return Vec::new(); }
+    v[s..e].to_vec()
 }
 fn __qaccumulate<T: Clone + std::ops::Add<Output = T>>(v: &[T]) -> Vec<T> {
     let mut out: Vec<T> = Vec::new();

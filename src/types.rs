@@ -48,6 +48,7 @@ pub enum Ty {
     Lambda,
     Path,
     CsvWriter,
+    CsvDictWriter,
     Partial(String, usize),
     Hash,
     Environ,
@@ -90,6 +91,7 @@ impl Ty {
             Ty::Lambda => "()".to_string(),
             Ty::Path => "QPath".to_string(),
             Ty::CsvWriter => "QCsvWriter".to_string(),
+            Ty::CsvDictWriter => "QCsvDictWriter".to_string(),
             Ty::Partial(_, _) => "()".to_string(),
             Ty::Hash => "QHash".to_string(),
             Ty::Environ => "QEnv".to_string(),
@@ -1496,10 +1498,18 @@ pub fn module_call_ty(
             _ => Err(format!("collections.{} is not supported yet", symbol)),
         },
         "json" => {
-            no_kwargs(&format!("json.{}", symbol), kwargs)?;
             match symbol {
                 "dumps" => {
                     need_args("json.dumps", args, 1)?;
+                    for (k, v) in kwargs {
+                        if k == "indent" {
+                            if infer_ty(v, env, funcs, classes, modules)? != Ty::Int {
+                                return Err("json.dumps(indent=...) needs an int".to_string());
+                            }
+                        } else {
+                            return Err(format!("json.dumps() keyword '{}' is not supported", k));
+                        }
+                    }
                     let t = arg(0)?;
                     match t {
                         Ty::Int
@@ -1515,6 +1525,7 @@ pub fn module_call_ty(
                     }
                 }
                 "loads" => {
+                    no_kwargs("json.loads", kwargs)?;
                     need_args("json.loads", args, 1)?;
                     if arg(0)? != Ty::Str {
                         return Err("json.loads() needs a string".to_string());
@@ -1522,6 +1533,7 @@ pub fn module_call_ty(
                     Ok(Ty::Json)
                 }
                 "load" => {
+                    no_kwargs("json.load", kwargs)?;
                     need_args("json.load", args, 1)?;
                     if arg(0)? != Ty::File {
                         return Err("json.load() needs a file opened for reading".to_string());
@@ -1529,6 +1541,7 @@ pub fn module_call_ty(
                     Ok(Ty::Json)
                 }
                 "dump" => {
+                    no_kwargs("json.dump", kwargs)?;
                     need_args("json.dump", args, 2)?;
                     let t = arg(0)?;
                     let ok = matches!(
@@ -1650,12 +1663,26 @@ pub fn module_call_ty(
                     }
                     Ok(Ty::Bool)
                 }
-                "basename" | "dirname" => {
+                "basename" | "dirname" | "abspath" => {
                     need_args(symbol, args, 1)?;
                     if arg(0)? != Ty::Str {
                         return Err(format!("os.path.{}() needs a string path", symbol));
                     }
                     Ok(Ty::Str)
+                }
+                "isfile" | "isdir" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err(format!("os.path.{}() needs a string path", symbol));
+                    }
+                    Ok(Ty::Bool)
+                }
+                "splitext" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("os.path.splitext() needs a string path".to_string());
+                    }
+                    Ok(Ty::Tuple(vec![Ty::Str, Ty::Str]))
                 }
                 _ => Err(format!("os.path.{}() is not supported yet", symbol)),
             }
@@ -1714,6 +1741,42 @@ pub fn module_call_ty(
                     }
                     Ok(Ty::List(Box::new(elem)))
                 }
+                "repeat" => {
+                    if args.len() != 2 {
+                        return Err("itertools.repeat() needs (value, times)".to_string());
+                    }
+                    let t = arg(0)?;
+                    if arg(1)? != Ty::Int {
+                        return Err("itertools.repeat() times must be an int".to_string());
+                    }
+                    Ok(Ty::List(Box::new(t)))
+                }
+                "islice" => {
+                    if args.len() != 2 && args.len() != 3 {
+                        return Err("itertools.islice() takes (iterable, stop) or (iterable, start, stop)".to_string());
+                    }
+                    let it = arg(0)?;
+                    let elem = elem_type_of_iter(&it)
+                        .ok_or_else(|| "itertools.islice() needs an iterable".to_string())?;
+                    for i in 1..args.len() {
+                        if arg(i)? != Ty::Int {
+                            return Err("itertools.islice() bounds must be ints".to_string());
+                        }
+                    }
+                    Ok(Ty::List(Box::new(elem)))
+                }
+                "groupby" => {
+                    if args.len() != 1 {
+                        return Err("itertools.groupby() takes one iterable".to_string());
+                    }
+                    let it = arg(0)?;
+                    let elem = elem_type_of_iter(&it)
+                        .ok_or_else(|| "itertools.groupby() needs an iterable".to_string())?;
+                    if !matches!(elem, Ty::Int | Ty::Str | Ty::Bool) {
+                        return Err("itertools.groupby() supports lists of int, str or bool".to_string());
+                    }
+                    Ok(Ty::List(Box::new(Ty::Tuple(vec![elem.clone(), Ty::List(Box::new(elem))]))))
+                }
                 _ => Err(format!("itertools.{}() is not supported yet", symbol)),
             }
         }
@@ -1731,21 +1794,49 @@ pub fn module_call_ty(
             }
         }
         "csv" => {
-            no_kwargs(&format!("csv.{}", symbol), kwargs)?;
             match symbol {
-                "reader" => {
+                "reader" | "DictReader" => {
+                    no_kwargs(&format!("csv.{}", symbol), kwargs)?;
                     need_args("csv.reader", args, 1)?;
                     if arg(0)? != Ty::File {
                         return Err("csv.reader() needs a file opened for reading".to_string());
                     }
+                    if symbol == "DictReader" {
+                        return Ok(Ty::List(Box::new(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str)))));
+                    }
                     Ok(Ty::List(Box::new(Ty::List(Box::new(Ty::Str)))))
                 }
                 "writer" => {
+                    no_kwargs("csv.writer", kwargs)?;
                     need_args("csv.writer", args, 1)?;
                     if arg(0)? != Ty::File {
                         return Err("csv.writer() needs a file opened for writing".to_string());
                     }
                     Ok(Ty::CsvWriter)
+                }
+                "DictWriter" => {
+                    if args.is_empty() || args.len() > 2 {
+                        return Err("csv.DictWriter() takes (file, fieldnames)".to_string());
+                    }
+                    if arg(0)? != Ty::File {
+                        return Err("csv.DictWriter() needs a file opened for writing".to_string());
+                    }
+                    let fields_arg: Option<&Expr> = if args.len() == 2 {
+                        Some(&args[1])
+                    } else {
+                        kwargs.iter().find(|(k, _)| k == "fieldnames").map(|(_, v)| v)
+                    };
+                    for (k, _) in kwargs {
+                        if k != "fieldnames" {
+                            return Err(format!("csv.DictWriter() keyword '{}' is not supported", k));
+                        }
+                    }
+                    let fa = fields_arg.ok_or_else(|| "csv.DictWriter() needs fieldnames".to_string())?;
+                    match infer_ty(fa, env, funcs, classes, modules)? {
+                        Ty::List(inner) if *inner == Ty::Str => {}
+                        _ => return Err("csv.DictWriter() fieldnames must be a list of strings".to_string()),
+                    }
+                    Ok(Ty::CsvDictWriter)
                 }
                 _ => Err(format!("csv.{} is not supported yet", symbol)),
             }
@@ -2337,6 +2428,50 @@ fn method_call_ty(
                 }
                 Ok((**v).clone())
             }
+            "update" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                match arg(0)? {
+                    Ty::Dict(k2, v2) | Ty::DefaultDict(k2, v2) if k2 == *k && v2 == *v => Ok(Ty::Unit),
+                    _ => Err("update() needs a dict of the same type".to_string()),
+                }
+            }
+            "pop" => {
+                no_kwargs(name, kwargs)?;
+                if args.is_empty() || args.len() > 2 {
+                    return Err("pop() takes 1 or 2 arguments".to_string());
+                }
+                if arg(0)? != **k {
+                    return Err("pop() key type mismatch".to_string());
+                }
+                if args.len() == 2 && arg(1)? != **v {
+                    return Err("pop() default type mismatch".to_string());
+                }
+                Ok((**v).clone())
+            }
+            "setdefault" => {
+                no_kwargs(name, kwargs)?;
+                if args.is_empty() || args.len() > 2 {
+                    return Err("setdefault() takes 1 or 2 arguments".to_string());
+                }
+                if arg(0)? != **k {
+                    return Err("setdefault() key type mismatch".to_string());
+                }
+                if args.len() == 2 && arg(1)? != **v {
+                    return Err("setdefault() default type mismatch".to_string());
+                }
+                Ok((**v).clone())
+            }
+            "clear" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            "copy" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(t.clone())
+            }
             _ => Err(format!("method '{}' is not supported on defaultdict", name)),
         },
         Ty::Counter(k) => match name {
@@ -2431,6 +2566,14 @@ fn method_call_ty(
             "clear" => {
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            "rotate" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Int {
+                    return Err("rotate() needs an int".to_string());
+                }
                 Ok(Ty::Unit)
             }
             _ => Err(format!("method '{}' is not supported on deque", name)),
@@ -2581,6 +2724,14 @@ fn method_call_ty(
             _ => Err(format!("method '{}' is not supported on datetime", name)),
         },
         Ty::Date => match name {
+            "strftime" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err("strftime() needs a format string".to_string());
+                }
+                Ok(Ty::Str)
+            }
             "weekday" => {
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 0)?;
@@ -2636,7 +2787,36 @@ fn method_call_ty(
                 need_args(name, args, 0)?;
                 Ok(Ty::Path)
             }
+            "iterdir" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(Box::new(Ty::Path)))
+            }
+            "glob" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err("glob() pattern must be a string".to_string());
+                }
+                Ok(Ty::List(Box::new(Ty::Path)))
+            }
             _ => Err(format!("method '{}' is not supported on Path", name)),
+        },
+        Ty::CsvDictWriter => match name {
+            "writeheader" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Unit)
+            }
+            "writerow" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                match arg(0)? {
+                    Ty::Dict(k, v) if *k == Ty::Str && *v == Ty::Str => Ok(Ty::Unit),
+                    _ => Err("DictWriter.writerow() needs a dict of str to str".to_string()),
+                }
+            }
+            _ => Err(format!("method '{}' is not supported on csv DictWriter", name)),
         },
         Ty::CsvWriter => match name {
             "writerow" => {

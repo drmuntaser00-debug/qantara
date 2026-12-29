@@ -162,9 +162,32 @@ impl Parser {
             Token::At => {
                 self.next();
                 let dec = self.expect_name()?;
+                if dec == "lru_cache" || dec == "functools.lru_cache" {
+                    if self.at(&Token::LParen) {
+                        self.next();
+                        let mut depth = 1usize;
+                        while depth > 0 {
+                            match self.peek() {
+                                Token::LParen => depth += 1,
+                                Token::RParen => depth -= 1,
+                                Token::Eof => break,
+                                _ => {}
+                            }
+                            self.next();
+                        }
+                    }
+                    if self.at(&Token::Newline) {
+                        self.next();
+                    }
+                    let inner = self.parse_stmt_inner()?;
+                    return match inner {
+                        Stmt::FuncDef { .. } => Ok(inner),
+                        _ => Err("@lru_cache must be followed by a def".to_string()),
+                    };
+                }
                 if dec != "staticmethod" && dec != "property" && dec != "dataclass" {
                     return Err(format!(
-                        "decorator @{} is not supported (supported: @staticmethod, @property, @dataclass)",
+                        "decorator @{} is not supported (supported: @staticmethod, @property, @dataclass, @lru_cache)",
                         dec
                     ));
                 }

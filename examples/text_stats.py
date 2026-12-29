@@ -1,0 +1,18 @@
+text = "the quick brown fox jumps over the lazy dog\nthe dog barks"
+lines = text.splitlines()
+words = text.lower().replace("\n", " ").split()
+uniq = sorted(set(words))
+print("lines:", len(lines))
+print("words:", len(words))
+print("chars:", len(text))
+print("unique:", len(uniq))
+for w in ["the", "dog", "fox"]:
+    print(w, "=", words.count(w))
+print("title:", text.title())
+print("center: [" + "qantara".center(12) + "]")
+print("left:   [" + "qantara".ljust(10, ".") + "]")
+print("right:  [" + "qantara".rjust(10, ".") + "]")
+print("zfill:", "42".zfill(6))
+print("starts:", text.startswith("the"), "ends:", text.endswith("barks"))
+print("%s has %d words and %d unique" % ("text", len(words), len(uniq)))
+print("prefix words:", ", ".join(uniq[:3]))

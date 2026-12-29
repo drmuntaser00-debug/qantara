@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.4.0. التحويل يمر بثلاث مراحل:
+نسخة v0.5.0. التحويل يمر بثلاث مراحل:
 
 1. تحليل Python إلى شجرة الكود (AST) عبر lexer و parser خاصين بالأداة (بدون تبعيات خارجية)
 2. استنتاج الأنواع وبناء بيئة الرموز (دوال، أصناف، ثوابت الأصناف، وحدات مستوردة، حزم محلية)
@@ -17,20 +17,25 @@
 | المجال | المدعوم |
 |---|---|
 | المتغيرات والأنواع | `int`, `float`, `str`, `bool`, tuples, lists, sets, dicts |
-| العمليات | `+ - * / // % **`، `== != < <= > >=`، `and/or/not`، `in/not in`، `is None` |
+| العمليات | `+ - * / // % **`، `== != < <= > >=`، `and/or/not`، `in/not in`، `is None`، وعمليات المجموعات `| & ^ -` |
 | التحكم | `if/elif/else`، `while` مع `break/continue`، `for range(...)` بخطوة، `for` على القوائم/النصوص/المجموعات/القواميس/الطوابير |
 | الدوال | `def` مع `return`، والأنواع تُستنتج من مواضع الاستدعاء |
+| الدوال المدمجة | `len/str/int/float/bool/abs/sum/min/max/sorted/map/filter/enumerate/zip/any/all/round/isinstance/chr/ord/repr/range/list/set`؛ `enumerate` و`zip` ترجع قوائم tuples وتصلح لـ `for`، و`min/max/sorted` تدعم `key=` (lambda أو دالة أو `len`/`abs`/`ord`)، و`sum(xs, start)`، و`round(x, n)` |
 | f-strings | `{expr}`، `{{ }}`، صيغة `:.Nf` و`:d` و`:s` |
 | tuples | إنشاء، فهرسة ثابتة، فك تسلسل `a, b = ...`، `for k, v in ...` |
-| lists | فهرسة موجبة/سالبة، إسناد عنصر، slicing `x[a:b:c]`، `append/pop/remove/extend/insert/sort/index/count/clear/copy/reverse`، `sort(key=lambda, reverse=)` |
-| sets | `{1, 2}`، `set(xs)`، `add/remove/discard/clear/copy`، `in`، `len`، ترتيب ثابت |
-| dicts | مفاتيح نص أو int، `d[k]`، `d[k] = v`، `keys/values/items/get/update/pop/clear/copy`، تكرار بترتيب مفاتيح مرتّب |
-| نصوص | `upper/lower/replace/split/join/strip/lstrip/rstrip/startswith/endswith/count/find/isdigit/isalpha/isalnum/isspace/title/capitalize/encode/decode`، الجمع، التكرار `"ab" * 3`، الفهرسة والـ slicing |
+| lists | فهرسة موجبة/سالبة، إسناد عنصر، slicing `x[a:b:c]`، `append/pop/remove/extend/insert/sort/index/count/clear/copy/reverse`، `sort(key=..., reverse=)` |
+| sets | `{1, 2}`، `set(xs)`، `add/remove/discard/clear/copy/union/intersection/difference`، `|= &= -= ^=`، `in`، `len`، ترتيب ثابت |
+| dicts | مفاتيح نص أو int، `d[k]`، `d[k] = v`، `keys/values/items/get/update/pop(k, default)/setdefault/clear/copy`، تكرار بترتيب مفاتيح مرتّب |
+| tuples | `count/index` زي القوائم |
+| قواميس ومجموعات | `defaultdict` بطرق كاملة (`get/update/pop/setdefault/keys/values/items/clear/copy`)، و`deque` مع `appendleft/popleft/rotate/extend/clear` |
+| نصوص | `upper/lower/replace/split/join/strip/lstrip/rstrip/splitlines/startswith/endswith/count/find/isdigit/isalpha/isalnum/isspace/title/capitalize/zfill/center/ljust/rjust/format/encode/decode`، الصيغة `%s/%d/%.2f`، الجمع، التكرار `"ab" * 3`، الفهرسة والـ slicing |
+| تنسيق | `str.format` بـ `{}` و`{0}` و`{name}` و`{:.Nf}`، و`%` للنصوص الحرفية |
 | comprehensions | `[x * 2 for x in xs]` و`[x for x in xs if cond]` |
 | lambda | مع `sorted(key=...)` و`list(map(...))` و`list(filter(...))` و`list.sort(key=...)` و`functools.reduce` |
 | الأصناف | `class` مع `__init__`، خصائص `self.x`، طرق `&self`/`&mut self` تُستنتج تلقائياً، وراثة بسلسلة بعمق 2+، `super().__init__(...)` و`super().method(...)` لأي طريقة، `@property` للـ getters (تُقرأ بدون أقواس)، `__eq__` اختياري، `__str__`/`__repr__`، ثوابت الصنف، `@staticmethod`، مشاركة المرجع عبر `Rc<RefCell<...>>` |
 | dataclasses | `@dataclass` مع حقول `name: int/str/float/bool` (يولّد `__init__` تلقائياً) |
 | try/except | `try` مع عدة `except`، `except (ValueError, KeyError) as e`، `finally`، و`raise` عاري داخل except لإعادة رفع نفس الخطأ |
+| استثناءات مخصصة | `class MyError(Exception): pass` (وأي اسم من أسماء استثناءات بايثون القياسية كأب)، تُرفع بالرسالة وتُصطاد بالاسم عبر `except MyError as e` |
 | raise | `raise ValueError("...")` وأي اسم نوع استثناء آخر يُخزَّن كنص |
 | generators | `yield` داخل دالة (مع `if/while/for` بسيطة) يتحوّل لدالة ترجع `Vec<T>` تصلح لـ `for` و`list()` و`sum()` |
 | الملفات | `with open(path, "r"/"w"/"a") as f:` مع `read/readline/readlines/write/close` والتكرار على الأسطر |
@@ -48,19 +53,19 @@
 | `datetime.date/datetime/timedelta/now/today` + الخصائص و`strftime` والجمع والطرح | `QDate`/`QDateTime`/`QTimeDelta` بحساب تقويمي مدني (UTC) |
 | `collections.Counter` | `HashMap<T, i64>` مع عدّاد افتراضي صفر و`most_common` |
 | `collections.defaultdict(int/str/list/...)` | `HashMap` بقيمة افتراضية عند الفهرسة/`+=` |
-| `collections.deque` | `VecDeque<T>` مع `append/appendleft/pop/popleft/extend` |
-| `json.dumps/loads/load/dump` | `QJson` مع محلّل ومُسلسِل مدمجين، وقراءة/كتابة على ملفات `QFile` |
+| `collections.deque` | `VecDeque<T>` مع `append/appendleft/pop/popleft/extend/clear/rotate` |
+| `json.dumps/loads/load/dump` | `QJson` مع محلّل ومُسلسِل مدمجين، و`json.dumps(..., indent=N)` لطباعة منسّقة، وقراءة/كتابة على ملفات `QFile` |
 | `re.findall/search/match/finditer/sub/split` | محرك regex بسيط مدمج: حروف، `.`، `* + ?`، `[...]` و`[^...]`، `\d \w \s`، `^ $`، بدائل `\|`، ومجموعات التقاط مع `group(0/1/2...)` |
 | `hashlib.sha256/md5` + `.hexdigest()` | تنفيذ نقي بـ Rust لـ SHA-256 و MD5 داخل الكود المولّد (على النصوص) |
 | `base64.b64encode/b64decode` | تنفيذ base64 قياسي داخل الكود المولّد (على النصوص) |
 | `argparse.ArgumentParser` + `add_argument` + `parse_args` | قراءة `std::env::args` مع `--name`، `--flag` (`action="store_true"`)، `type=int/float/str/bool`، و`default=` |
 | `sys.argv/exit/stderr` | `std::env::args` و`std::process::exit` وكتابة على stderr (`sys.stderr.write` و`print(file=sys.stderr)`) |
 | `os.getcwd/listdir/makedirs/remove` و`os.environ.get` | دوال على `std::env`/`std::fs` (`makedirs` تدعم `exist_ok=True`) |
-| `os.path.join/exists/basename/dirname/sep` | دوال مسارات على `std::path` |
-| `itertools.chain/product/combinations/accumulate` | دمج، حاصل ضرب (عنصرين)، توائم/ثلاثيات مرتّبة، ومجاميع تراكمية |
-| `functools.reduce/partial` | تقليل بدالتين (lambda أو دالة) ودالة من معاملين مثبّتة الأول |
-| `pathlib.Path` | `QPath`: `read_text/write_text/exists/is_file/is_dir/mkdir(exist_ok=)/unlink/resolve`، خصائص `name/suffix/stem/parent`، والدمج بـ `p / "file"` و`str(p)` |
-| `csv.reader/writer` | قراءة الملف كله كقائمة صفوف (`list[list[str]]`) وكتابة صفوف بعلامات اقتباس قياسية |
+| `os.path.join/exists/isfile/isdir/basename/dirname/splitext/abspath/sep` | دوال مسارات على `std::path` |
+| `itertools.chain/product/combinations/accumulate/repeat/islice/groupby` | دمج، حاصل ضرب (عنصرين)، توائم/ثلاثيات مرتّبة، مجاميع تراكمية، تكرار، تقطيع، وتجميع متتاليات متساوية (بدون `key=`) |
+| `functools.reduce/partial/lru_cache` | تقليل بدالتين (lambda أو دالة)، ودالة من معاملين مثبّتة الأول، و`@lru_cache` (يعمل كاستدعاء عادي بدون تخزين مؤقت فعلي) |
+| `pathlib.Path` | `QPath`: `read_text/write_text/exists/is_file/is_dir/mkdir(exist_ok=)/unlink/resolve/glob/iterdir`، خصائص `name/suffix/stem/parent`، والدمج بـ `p / "file"` و`str(p)` |
+| `csv.reader/writer/DictReader/DictWriter` | قراءة الملف كله كقائمة صفوف (`list[list[str]]`) أو قواميس (`DictReader`) وكتابة صفوف أو قواميس بعلامات اقتباس قياسية |
 | `time.sleep/time/monotonic/perf_counter` | `std::thread::sleep` و`SystemTime` كـ `f64` ثوانٍ |
 | `statistics.mean/median/stdev` | دوال على قوائم الأرقام تُرجع `f64` |
 | `string.ascii_letters/digits/ascii_lowercase/ascii_uppercase/punctuation/whitespace/hexdigits` | نصوص ثابتة |
@@ -74,6 +79,13 @@
 - `argparse` الحد الأدنى فقط: arguments اختيارية بـ `--name`، `store_true`، و`default=`، بدون subcommands أو positional required.
 - `@dataclass` لا يدعم قيم افتراضية للحقول حالياً.
 - الكود المولّد ملف Rust واحد مدمج؛ `--emit-dir` يغلّفه في مشروع Cargo بسيط (`qantara_app`).
+- `urllib` وطلبات الشبكة غير مدعومة (تُرفض برسالة واضحة).
+- `str.format` و`%` يحتاجان نص صيغة حرفيًا، والصيغ المدعومة `{}`/`{N}`/`{name}` و`:.Nf` و`:d` و`:s` فقط.
+- `csv.DictWriter` يتعامل مع قواميس `str -> str` فقط، و`csv.DictReader` يرجع قواميس `str -> str`.
+- `itertools.groupby` يجمع المتتاليات المتساوية المتجاورة فقط وبدون `key=`، و`repeat` يحتاج عددًا، و`islice` يأخذ حدودًا بسيطة.
+- `@lru_cache` مقبول كاستدعاء عادي (بدون تخزين مؤقت حقيقي).
+- `Path.glob` يدعم أنماطًا بسيطة (`*.txt`، `prefix*`، أو اسمًا حرفيًا) بدون `**`، والنتائج مرتّبة.
+- `json.dumps` يقبل `indent=` فقط ولا يقبل خيارات أخرى مثل `sort_keys` أو `ensure_ascii`.
 
 ## المشاريع المتعددة والـ CLI
 
