@@ -295,7 +295,6 @@ fn conversion_with_errors_emits_no_partial_rust() {
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     {
@@ -308,4 +307,83 @@ fn conversion_with_errors_emits_no_partial_rust() {
     let text = String::from_utf8_lossy(&out.stderr);
     assert!(text.contains("line 2"), "got: {}", text);
     assert!(text.contains("line 3"), "got: {}", text);
+}
+
+#[test]
+fn optimizer_folds_constants_and_no_optimize_keeps_expression() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"print(2 + 3)\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains('5'), "folded constant missing: {}", text);
+    assert!(
+        !text.contains("__qadd"),
+        "optimizer should fold 2 + 3 completely: {}",
+        text
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("--no-optimize")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"print(2 + 3)\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("__qadd"),
+        "--no-optimize should keep the runtime add: {}",
+        text
+    );
+}
+
+#[test]
+fn optimizer_flag_accepts_off_and_basic_values() {
+    for (arg, expect_fold) in [("--optimize=off", false), ("--optimize=basic", true)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+            .arg(arg)
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            let stdin = child.stdin.as_mut().unwrap();
+            stdin.write_all(b"print(2 + 3)\n").unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{} failed", arg);
+        let text = String::from_utf8_lossy(&out.stdout);
+        if expect_fold {
+            assert!(!text.contains("__qadd"), "expected folding for {}", arg);
+        } else {
+            assert!(text.contains("__qadd"), "expected no folding for {}", arg);
+        }
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("--optimize=bogus")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap();
+    assert!(!out.status.success());
 }
