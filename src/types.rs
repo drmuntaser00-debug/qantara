@@ -390,7 +390,7 @@ pub fn parse_arg_spec(args: &[Expr], kwargs: &[(String, Expr)]) -> Result<ArgSpe
             "action" => {
                 match v {
                     Expr::Str(s) if s == "store_true" => flag = true,
-                    _ => return Err("add_argument(action=...) only supports "store_true"".to_string()),
+                    _ => return Err("add_argument(action=...) only supports store_true".to_string()),
                 }
             }
             other => return Err(format!("add_argument() keyword '{}' is not supported", other)),
@@ -1040,7 +1040,7 @@ pub fn infer_ty(
                         .ok_or_else(|| format!("class '{}' has no attribute '{}'", cname, name))
                 }
                 Ty::Args(info) => {
-                    if let Some(sp) = info.specs.iter().find(|sp| sp.name == name) {
+                    if let Some(sp) = info.specs.iter().find(|sp| sp.name.as_str() == name) {
                         Ok(sp.ty.clone())
                     } else {
                         Err(format!("unknown argument '{}'", name))
@@ -2355,7 +2355,7 @@ fn method_call_ty(
             _ => Err(format!("method '{}' is not supported on ArgumentParser", name)),
         },
         Ty::Args(info) => {
-            if let Some(sp) = info.specs.iter().find(|sp| sp.name == name) {
+            if let Some(sp) = info.specs.iter().find(|sp| sp.name.as_str() == name) {
                 Ok(sp.ty.clone())
             } else {
                 Err(format!("unknown argument '{}'", name))

@@ -2367,7 +2367,7 @@ impl Gen {
                         Ok(format!("({}).borrow().{}.clone()", o, name))
                     }
                     Ty::Args(info) => {
-                        if let Some(sp) = info.specs.iter().find(|sp| sp.name == name) {
+                        if let Some(sp) = info.specs.iter().find(|sp| sp.name.as_str() == name) {
                             let m = match sp.ty {
                                 Ty::Int => "get_int",
                                 Ty::Float => "get_float",
