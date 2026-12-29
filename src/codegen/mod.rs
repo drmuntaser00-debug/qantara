@@ -41,6 +41,7 @@ pub(crate) struct Gen {
     pub(crate) gen_buf: Option<String>,
     pub(crate) gen_elem: Option<Ty>,
     pub(crate) exc_stack: Vec<String>,
+    pub(crate) optimize: bool,
 }
 
 pub(crate) fn stmt_has_try(s: &Stmt) -> bool {
@@ -122,7 +123,20 @@ pub(crate) fn always_returns(stmts: &[Stmt]) -> bool {
     false
 }
 
+/// هل الجملة بتنتهي حتمًا (return/raise/break/continue)؟ اللي بعدها في نفس
+/// البلوك كود ميت.
+pub(crate) fn is_dead_after(s: &Stmt) -> bool {
+    matches!(
+        s,
+        Stmt::Return(_) | Stmt::Break | Stmt::Continue | Stmt::Raise { .. }
+    )
+}
+
 pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
+    generate_with_options(stmts, true)
+}
+
+pub fn generate_with_options(stmts: &[Stmt], optimize: bool) -> Result<String, String> {
     let info = collect_program(stmts)?;
     let mut g = Gen {
         env: HashMap::new(),
@@ -143,6 +157,7 @@ pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
         gen_buf: None,
         gen_elem: None,
         exc_stack: Vec::new(),
+        optimize,
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -246,6 +261,9 @@ impl Gen {
         self.indent += 1;
         for s in body {
             self.gen_stmt(s)?;
+            if self.optimize && is_dead_after(s) {
+                break;
+            }
         }
         self.indent -= 1;
         Ok(())
