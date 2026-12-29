@@ -169,7 +169,7 @@ QANTARA_CACHE_STATS=1 ./target/release/qantara examples/multifile/main.py --cach
 - **CLI**: `--json-diagnostics` (حقول: `file, line, column, end_column, code, message, source_line, caret, notes, help`)، `--quiet/-q` (سطر مختصر لكل خطأ وبدون snippet)، `--max-errors N`، `--color auto|always|never` (ألوان ANSI مغلقة افتراضيًا لما يكون stderr مش TTY)، وسطر ملخص `N errors` على stderr في الوضع النصي. الخروج 1 عند وجود أخطاء و0 غير كده.
 
 ```bash
-$ ./target/release/qantara --check bad.py
+$ ./target/release/qantara bad.py
 error[E020]: unknown variable 'totl'
    --> bad.py:2:7 (line 2, column 7)
   |
