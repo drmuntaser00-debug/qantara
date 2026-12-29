@@ -36,6 +36,59 @@ fn rustc_build(name: &str, tmp: &Path, rust: &str) -> PathBuf {
     bin_path
 }
 
+
+fn fnv64_hex(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in data {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", h)
+}
+
+fn load_golden() -> std::collections::HashMap<String, (String, usize)> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("golden")
+        .join("INDEX.md");
+    let text = fs::read_to_string(&path).expect("tests/golden/INDEX.md exists");
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        if let (Some(name), Some(hash), Some(bytes)) = (parts.next(), parts.next(), parts.next()) {
+            map.insert(
+                name.to_string(),
+                (hash.to_string(), bytes.parse::<usize>().unwrap_or(0)),
+            );
+        }
+    }
+    map
+}
+
+fn check_golden(name: &str, stdout: &[u8]) {
+    let golden = load_golden();
+    let key = name.strip_prefix("mf_").unwrap_or(name);
+    let (expected_hash, expected_len) = golden
+        .get(key)
+        .unwrap_or_else(|| panic!("no golden entry for {} (tests/golden/INDEX.md)", key));
+    assert_eq!(
+        stdout.len(),
+        *expected_len,
+        "{}: stdout byte length differs from golden snapshot",
+        key
+    );
+    assert_eq!(
+        &fnv64_hex(stdout),
+        expected_hash,
+        "{}: stdout fingerprint differs from golden snapshot",
+        key
+    );
+}
+
 fn compare_one(py: &Path, name: &str, tmp: &Path, rust: &str) {
     let bin_path = rustc_build(name, tmp, rust);
 
@@ -66,6 +119,9 @@ fn compare_one(py: &Path, name: &str, tmp: &Path, rust: &str) {
         name,
         rust
     );
+    // Pin the expected stdout so drift in either python3 or the Rust binary fails.
+    check_golden(name, &py_out.stdout);
+    check_golden(name, &rs_out.stdout);
 }
 
 fn compare_error(py: &Path, name: &str, tmp: &Path, rust: &str) {
