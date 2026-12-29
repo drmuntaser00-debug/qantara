@@ -1,0 +1,30 @@
+name: apply-patch
+
+on:
+  push:
+    paths:
+      - "patch/*.patch"
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apply patch
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "drmuntaser00@icloud.com"
+          git apply --whitespace=nowarn patch/*.patch
+          rm -rf patch
+      - name: Build and test
+        run: |
+          cargo build --release
+          cargo test
+      - name: Commit and push
+        run: |
+          git add -A
+          git commit -m "chore: apply patch"
+          git push
