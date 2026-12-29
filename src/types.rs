@@ -779,7 +779,14 @@ pub fn infer_ty(
             if a == Ty::Unit || b == Ty::Unit {
                 return Err("'and'/'or' operands have no value".to_string());
             }
-            Ok(Ty::Bool)
+            if a != b {
+                return Err(
+                    "mixed-type 'and'/'or' expressions are not supported until dynamic values are implemented"
+                        .to_string(),
+                );
+            }
+            // Python returns the selected operand from 'and'/'or'.
+            Ok(a)
         }
         Expr::Unary { op, e } => {
             let t = infer_ty(e, env, funcs, classes, modules)?;
