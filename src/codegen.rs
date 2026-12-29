@@ -2276,6 +2276,8 @@ impl Gen {
                 } else {
                     let a = self.gen_expr(l)?;
                     let b = self.gen_expr(r)?;
+                    let a = self.copy_val(&out_ty, a);
+                    let b = self.copy_val(&out_ty, b);
                     let lv = self.fresh("__lv");
                     match op {
                         BoolOp::And => Ok(format!(
