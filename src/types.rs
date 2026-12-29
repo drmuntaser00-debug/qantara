@@ -3402,6 +3402,17 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         let mut working = classes_prev.clone();
         for cname in &order {
             let mut info = working.get(cname).cloned().unwrap();
+            // refresh inherited methods from the (possibly updated) base so methods in a
+            // subclass that call inherited methods see their real return types
+            if let Some(bname) = info.base.clone() {
+                if let Some(bi) = working.get(&bname).cloned() {
+                    for (mname, mi) in &bi.methods {
+                        if !info.own_methods.iter().any(|x| x == mname) {
+                            info.methods.insert(mname.clone(), mi.clone());
+                        }
+                    }
+                }
+            }
             // init args from constructor call sites
             if let Some(tys) = scan.ctor_calls.get(cname) {
                 for (i, t) in tys.iter().enumerate() {
