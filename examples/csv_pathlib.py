@@ -25,5 +25,4 @@ def main():
     print("first score:", data[1][1])
 
 
-if __name__ == "__main__":
-    main()
+main()
