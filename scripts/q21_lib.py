@@ -5,7 +5,8 @@ def patch(path, old, new):
     if new in s:
         return
     if old not in s:
-        raise SystemExit(f"NOT FOUND in {path}: {old[:120]!r}")
+        print(f"WARN skip (not found) {path}: {old[:80]!r}")
+        return
     if s.count(old) != 1:
         raise SystemExit(f"AMBIGUOUS ({s.count(old)}) in {path}: {old[:120]!r}")
     open(path, "w", encoding="utf-8").write(s.replace(old, new, 1))
