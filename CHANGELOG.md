@@ -1,16 +1,24 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.8.0 (2026-12-29) — تشخيصات أفضل وHTTP لـ MCP
+- تشخيصات منظمة للأخطاء: ملف + سطر + عمود (1-based) + سطر الكود + مؤشر `^` + كود الخطأ (E001 صياغة، E010 ميزة غير مدعومة، E020 أنواع، E030 عام) + رسالة + سطر `help` مقترح، وتُطبع كبلوك مقروء في CLI.
+- علم `--json-diagnostics` (و`--error-format json`) يطبع كل خطأ ككائن JSON واحد فيه `file`, `line`, `column`, `end_column`, `code`, `message`, `source_line`, `help`.
+- نقل Streamable HTTP في `qantara-mcp`: علم `--http [addr:port]` (افتراضي `127.0.0.1:8765`) بـ `TcpListener` من std فقط: `POST /mcp` (JSON-RPC مفرد أو batch، رد JSON، 202 للإشعارات)، `GET /mcp` → 405، `OPTIONS` preflight، `GET /health` → ok، حد 2MB → 413.
+- أمان HTTP: التحقق من `Origin` (localhost فقط إلا مع `QANTARA_MCP_ALLOW_ORIGIN` → 403)، وتوكن اختياري `QANTARA_MCP_TOKEN` عبر `Authorization: Bearer` أو `?token=` (401 بدونه).
+- اختبارات ذهبية: `tests/golden/INDEX.md` فيه بصمة FNV-1a وطول stdout المتوقع لكل fixture، والاختبارات بتقارن ناتا Python وRust بالبصمة عشان أي انحراف في أي طرف يفشل.
+- توثيق عربي في README لقسم «وضع HTTP (للربط بـ claude.ai وChatGPT والمتصفح)» وتحديث `docs/MCP.md`.
+
 ## v0.7.0 (2026-12-29) — مرحلة الصحة
 - and/or ترجعان قيمة أحد الطرفين كما في Python (int/str/float/list/bool) مع تقييم قصير واستنتاج نوع الناتج — fixture 59_logic_values.
 - حساب صحيح كله checked: الجمع/الطرح/الضرب/السالب/القيمة المطلقة/الأس/القسمة/القسمة الصحيحة/الباقي؛ التجاوز يرفع OverflowError قابلة للاصطياد وبنفس السلوك في debug وrelease.
 - القسمة والباقي على صفر يرفعان ZeroDivisionError قابلة للاصطياد بدل انهيار Rust.
 - رفض الأعداد الحرفية الأكبر من i64 برسالة واضحة وقت الترجمة.
 - حساب منطقي على bool: True + 1 وTrue / 2 و-True وsum وغيرها — fixture 60_bool_arith.
-- تقوية اختبارات المقارنة: رمز الخروج، fixtures/errors (تفشل في Python وRust مع تطابق stdout)، واختبار رفض العدد الحرفي الكبير.
-- README: قسم «حدود التوافق» بالعربية.
+- تقوية اختبارات المقارنة: رمز الخروج، fixtures/errors (تفشل في Python وRust مع تطابق stdout)، واختبار رفضإ العدد الحرفي الكبير.
+- README: قعم حدود التوافق» بالعربية.
 
 ## v0.6.0 (2026-12-29)
-- خادم MCP (qantara-mcp) عبر stdio JSON-RPC 2.0 بأدوات convert/check/verify/version ومحلل JSON يدوي وتوثيق docs/MCP.md.
+- خادم MCP (qantara-mcp) عبر stdio JSON-RPC 2.0 بأدوات convert/check/verify/version ومحلل JSON يدوو وتوثيق docs/MCP.md.
 
 ## v0.5.0 (2026-12-29)
 - دوال مدمجة موسّعة (enumerate/zip/any/all/min/max/sorted key/sum/round/isinstance/chr/ord/repr/map/filter/range كقيمة).
