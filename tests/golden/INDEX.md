@@ -81,3 +81,12 @@ package_demo c0ef1ca76c4c388d 18
 74_json2 af2f9268f1b267e0 155
 75_datetime2 3f2aef097abb120a 92
 82_local_functions 910b0a3a8346cacb 13
+76_itertools3 14cc777eac20a82c 177
+77_heap_bisect af890e93b880a785 68
+78_textwrap a4b8534c8ca4852e 142
+79_pathlib2 479cd8e78bfeed30 104
+80_csv_delim ce5679967b0d31e2 56
+81_functools2 8cf5881c0de96ab0 76
+83_collections2 fe8ace85cb405a0a 29
+84_stringio febd580ae1a2fc4e 23
+85_statistics2 e9b9508fdeeb62a5 14
