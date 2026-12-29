@@ -492,6 +492,51 @@ fn no_kwargs(name: &str, kwargs: &[(String, Expr)]) -> Result<(), String> {
     }
 }
 
+fn key_fn_ty(
+    key: &Expr,
+    elem: &Ty,
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<Ty, String> {
+    match key {
+        Expr::Lambda { params, body } => {
+            infer_lambda_body(params, body, &[elem.clone()], env, funcs, classes, modules)
+        }
+        Expr::Name(fname) => {
+            if let Some(sig) = funcs.get(fname) {
+                if sig.params.len() != 1 || sig.params[0] != *elem {
+                    return Err(format!("key= function '{}' must take one {:?}", fname, elem));
+                }
+                return Ok(sig.ret.clone());
+            }
+            match fname.as_str() {
+                "len" => match elem {
+                    Ty::Str | Ty::List(_) | Ty::Set(_) | Ty::Dict(_, _) | Ty::Tuple(_) => Ok(Ty::Int),
+                    _ => Err(format!("len() key needs a string or list, got {:?}", elem)),
+                },
+                "abs" => {
+                    if elem.numeric() {
+                        Ok(elem.clone())
+                    } else {
+                        Err("abs() key needs a number".to_string())
+                    }
+                }
+                "ord" => {
+                    if *elem == Ty::Str {
+                        Ok(Ty::Int)
+                    } else {
+                        Err("ord() key needs a string".to_string())
+                    }
+                }
+                _ => Err(format!("key=: unknown function '{}'", fname)),
+            }
+        }
+        _ => Err("key= supports a lambda or a named function".to_string()),
+    }
+}
+
 fn infer_lambda_body(
     lam_params: &[String],
     body: &Expr,
@@ -2635,11 +2680,19 @@ fn call_ty(
         }
         "sum" => {
             no_kwargs(name, kwargs)?;
-            need_args(name, args, 1)?;
+            if args.is_empty() || args.len() > 2 {
+                return Err("sum() takes 1 or 2 arguments".to_string());
+            }
             let t = infer_ty(&args[0], env, funcs, classes, modules)?;
             match t {
                 Ty::List(inner) | Ty::Set(inner) => {
                     if inner.numeric() {
+                        if args.len() == 2 {
+                            let st = infer_ty(&args[1], env, funcs, classes, modules)?;
+                            if st != *inner {
+                                return Err("sum() start must match the element type".to_string());
+                            }
+                        }
                         Ok(*inner)
                     } else {
                         Err("sum() needs a list of numbers".to_string())
@@ -2649,7 +2702,30 @@ fn call_ty(
             }
         }
         "min" | "max" => {
-            no_kwargs(name, kwargs)?;
+            let mut has_key = false;
+            for (k, v) in kwargs {
+                if k == "key" {
+                    if has_key {
+                        return Err("duplicate key=".to_string());
+                    }
+                    has_key = true;
+                    if args.len() != 1 {
+                        return Err(format!("{}() with key= needs one iterable", name));
+                    }
+                    let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+                    let elem = match t {
+                        Ty::List(inner) | Ty::Set(inner) | Ty::Deque(inner) => *inner,
+                        Ty::Dict(k, _) | Ty::DefaultDict(k, _) | Ty::Counter(k) => *k,
+                        _ => return Err(format!("{}() needs a non-empty list", name)),
+                    };
+                    let kt = key_fn_ty(v, &elem, env, funcs, classes, modules)?;
+                    if !matches!(kt, Ty::Int | Ty::Float | Ty::Str) {
+                        return Err(format!("{} key must return int, float or str", name));
+                    }
+                } else {
+                    return Err(format!("{}() keyword '{}' is not supported", name, k));
+                }
+            }
             if args.is_empty() {
                 return Err(format!("{}() needs at least one argument", name));
             }
@@ -2685,23 +2761,12 @@ fn call_ty(
                             return Err("sorted(reverse=...) needs a bool".to_string());
                         }
                     }
-                    "key" => match v {
-                        Expr::Lambda { params, body } => {
-                            let kt = infer_lambda_body(
-                                params,
-                                &**body,
-                                &[elem.clone()],
-                                env,
-                                funcs,
-                                classes,
-                                modules,
-                            )?;
-                            if !matches!(kt, Ty::Int | Ty::Float | Ty::Str) {
-                                return Err("sorted key must return int, float or str".to_string());
-                            }
+                    "key" => {
+                        let kt = key_fn_ty(v, &elem, env, funcs, classes, modules)?;
+                        if !matches!(kt, Ty::Int | Ty::Float | Ty::Str) {
+                            return Err("sorted key must return int, float or str".to_string());
                         }
-                        _ => return Err("sorted(key=...) only supports a lambda".to_string()),
-                    },
+                    }
                     other => return Err(format!("sorted() keyword '{}' is not supported", other)),
                 }
             }
@@ -2709,6 +2774,94 @@ fn call_ty(
                 return Err("sorted() is only supported for numbers and strings".to_string());
             }
             Ok(Ty::List(Box::new(elem)))
+        }
+        "enumerate" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            let elem = elem_type_of_iter(&t)
+                .ok_or_else(|| "enumerate() needs a list, set, tuple or string".to_string())?;
+            Ok(Ty::List(Box::new(Ty::Tuple(vec![Ty::Int, elem]))))
+        }
+        "zip" => {
+            no_kwargs(name, kwargs)?;
+            if args.len() != 2 {
+                return Err("zip() supports exactly two iterables".to_string());
+            }
+            let ta = infer_ty(&args[0], env, funcs, classes, modules)?;
+            let tb = infer_ty(&args[1], env, funcs, classes, modules)?;
+            let ea = elem_type_of_iter(&ta)
+                .ok_or_else(|| "zip() needs iterables".to_string())?;
+            let eb = elem_type_of_iter(&tb)
+                .ok_or_else(|| "zip() needs iterables".to_string())?;
+            Ok(Ty::List(Box::new(Ty::Tuple(vec![ea, eb]))))
+        }
+        "any" | "all" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            if elem_type_of_iter(&t).is_none() {
+                return Err(format!("{}() needs an iterable", name));
+            }
+            Ok(Ty::Bool)
+        }
+        "round" => {
+            no_kwargs(name, kwargs)?;
+            if args.is_empty() || args.len() > 2 {
+                return Err("round() takes 1 or 2 arguments".to_string());
+            }
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            if !t.numeric() {
+                return Err("round() needs a number".to_string());
+            }
+            if args.len() == 2 && infer_ty(&args[1], env, funcs, classes, modules)? != Ty::Int {
+                return Err("round() digits must be an integer".to_string());
+            }
+            if args.len() == 2 && t == Ty::Float {
+                Ok(Ty::Float)
+            } else if args.len() == 2 {
+                Ok(Ty::Int)
+            } else {
+                Ok(Ty::Int)
+            }
+        }
+        "isinstance" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 2)?;
+            if let Expr::Name(tn) = &args[1] {
+                if !matches!(tn.as_str(), "int" | "str" | "float" | "bool" | "list" | "dict") {
+                    return Err("isinstance() type must be int, str, float, bool, list or dict".to_string());
+                }
+            } else {
+                return Err("isinstance() type must be a simple name".to_string());
+            }
+            infer_ty(&args[0], env, funcs, classes, modules)?;
+            Ok(Ty::Bool)
+        }
+        "chr" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            if infer_ty(&args[0], env, funcs, classes, modules)? != Ty::Int {
+                return Err("chr() needs an integer".to_string());
+            }
+            Ok(Ty::Str)
+        }
+        "ord" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            if infer_ty(&args[0], env, funcs, classes, modules)? != Ty::Str {
+                return Err("ord() needs a single-character string".to_string());
+            }
+            Ok(Ty::Int)
+        }
+        "repr" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            if t == Ty::Unit {
+                return Err("repr() argument has no value".to_string());
+            }
+            Ok(Ty::Str)
         }
         "list" => {
             no_kwargs(name, kwargs)?;
@@ -2763,7 +2916,40 @@ fn call_ty(
                     }
                     Ok(Ty::List(Box::new(out)))
                 }
-                _ => Err("map() only supports a lambda as its first argument".to_string()),
+                Expr::Name(fname) => {
+                    if let Some(sig) = funcs.get(fname) {
+                        if sig.params.len() != 1 || sig.params[0] != elem {
+                            return Err(format!(
+                                "map() function '{}' must take one {:?}",
+                                fname, elem
+                            ));
+                        }
+                        if sig.ret == Ty::Unit {
+                            return Err(format!("map() function '{}' returns nothing", fname));
+                        }
+                        return Ok(Ty::List(Box::new(sig.ret.clone())));
+                    }
+                    match fname.as_str() {
+                        "len" => match elem {
+                            Ty::Str | Ty::List(_) | Ty::Set(_) | Ty::Dict(_, _) | Ty::Tuple(_) => {
+                                Ok(Ty::List(Box::new(Ty::Int)))
+                            }
+                            _ => Err("map(len, ...) needs strings or lists".to_string()),
+                        },
+                        "abs" => {
+                            if elem.numeric() {
+                                Ok(Ty::List(Box::new(elem)))
+                            } else {
+                                Err("map(abs, ...) needs numbers".to_string())
+                            }
+                        }
+                        "str" => Ok(Ty::List(Box::new(Ty::Str))),
+                        "int" => Ok(Ty::List(Box::new(Ty::Int))),
+                        "float" => Ok(Ty::List(Box::new(Ty::Float))),
+                        _ => Err(format!("map(): unknown function '{}'", fname)),
+                    }
+                }
+                _ => Err("map() supports a lambda or a named function".to_string()),
             }
         }
         "filter" => {
@@ -2788,18 +2974,40 @@ fn call_ty(
                     }
                     Ok(Ty::List(Box::new(elem)))
                 }
-                _ => Err("filter() only supports a lambda as its first argument".to_string()),
+                Expr::Name(fname) => {
+                    if let Some(sig) = funcs.get(fname) {
+                        if sig.params.len() != 1 || sig.params[0] != elem {
+                            return Err(format!(
+                                "filter() function '{}' must take one {:?}",
+                                fname, elem
+                            ));
+                        }
+                        if sig.ret != Ty::Bool {
+                            return Err(format!("filter() function '{}' must return bool", fname));
+                        }
+                        return Ok(Ty::List(Box::new(elem)));
+                    }
+                    Err(format!("filter(): unknown function '{}'", fname))
+                }
+                _ => Err("filter() supports a lambda or a named function".to_string()),
             }
         }
         "input" => Err(
             "input() is not supported: qantara translates non-interactive programs".to_string(),
         ),
-        "enumerate" => Err(
-            "enumerate() is not supported yet; use range(len(xs)) or a counter".to_string(),
-        ),
         "open" => Err("open() is only supported directly in 'with open(...) as name:'".to_string()),
-        "range" => Err("range() can only be used directly in a for loop or a comprehension".to_string()),
-        "zip" => Err("zip() is not supported yet".to_string()),
+        "range" => {
+            no_kwargs(name, kwargs)?;
+            if args.is_empty() || args.len() > 3 {
+                return Err("range() takes 1 to 3 integer arguments".to_string());
+            }
+            for a in args {
+                if infer_ty(a, env, funcs, classes, modules)? != Ty::Int {
+                    return Err("range() arguments must be integers".to_string());
+                }
+            }
+            Ok(Ty::List(Box::new(Ty::Int)))
+        }
         "type" => Err("type() is not supported".to_string()),
         _ => match funcs.get(name) {
             Some(sig) => {

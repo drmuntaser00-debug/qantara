@@ -2661,8 +2661,12 @@ impl Gen {
                 Ok(format!("__qtruthy(&({}))", a))
             }
             "abs" => {
+                let t = self.expr_ty(&args[0])?;
                 let a = self.gen_expr(&args[0])?;
-                Ok(format!("({}).abs()", a))
+                match t {
+                    Ty::Int => Ok(format!("((({}) as i64).abs())", a)),
+                    _ => Ok(format!("((({}) as f64).abs())", a)),
+                }
             }
             "sum" => {
                 let t = self.expr_ty(&args[0])?;
@@ -2672,10 +2676,123 @@ impl Gen {
                     Ty::Set(inner) => (*inner).clone(),
                     _ => return Err("sum() needs a list of numbers".to_string()),
                 };
-                Ok(format!("({}).iter().sum::<{}>()", a, inner.rust()))
+                if args.len() == 2 {
+                    let st = self.gen_expr(&args[1])?;
+                    Ok(format!(
+                        "(({}) + ({a}).iter().sum::<{it}>())",
+                        st,
+                        a = a,
+                        it = inner.rust()
+                    ))
+                } else {
+                    Ok(format!("({}).iter().sum::<{}>()", a, inner.rust()))
+                }
             }
-            "min" | "max" => self.gen_minmax(name == "max", args),
+            "min" | "max" => self.gen_minmax(name == "max", args, kwargs),
             "sorted" => self.gen_sorted(args, kwargs),
+            "enumerate" => {
+                let t = self.expr_ty(&args[0])?;
+                let elem = elem_type_of_iter(&t)
+                    .ok_or_else(|| "enumerate() needs an iterable".to_string())?;
+                let v = self.to_vec_expr(&args[0], &t)?;
+                Ok(format!(
+                    "{{ let __ev: Vec<{e}> = {v}; __ev.into_iter().enumerate().map(|(__i, __x)| (__i as i64, __x)).collect::<Vec<(i64, {e})>>() }}",
+                    e = elem.rust(),
+                    v = v
+                ))
+            }
+            "zip" => {
+                if args.len() != 2 {
+                    return Err("zip() supports exactly two iterables".to_string());
+                }
+                let ta = self.expr_ty(&args[0])?;
+                let tb = self.expr_ty(&args[1])?;
+                let ea = elem_type_of_iter(&ta)
+                    .ok_or_else(|| "zip() needs iterables".to_string())?;
+                let eb = elem_type_of_iter(&tb)
+                    .ok_or_else(|| "zip() needs iterables".to_string())?;
+                let va = self.to_vec_expr(&args[0], &ta)?;
+                let vb = self.to_vec_expr(&args[1], &tb)?;
+                Ok(format!(
+                    "{{ let __za: Vec<{ea}> = {va}; let __zb: Vec<{eb}> = {vb}; let __zn = std::cmp::min(__za.len(), __zb.len()); let mut __zc: Vec<({ea}, {eb})> = Vec::new(); for __i in 0..__zn {{ __zc.push((__za[__i].clone(), __zb[__i].clone())); }} __zc }}",
+                    ea = ea.rust(),
+                    eb = eb.rust(),
+                    va = va,
+                    vb = vb
+                ))
+            }
+            "any" | "all" => {
+                let t = self.expr_ty(&args[0])?;
+                let elem = elem_type_of_iter(&t)
+                    .ok_or_else(|| format!("{}() needs an iterable", name))?;
+                let v = self.to_vec_expr(&args[0], &t)?;
+                let scan = if name == "any" { "any" } else { "all" };
+                Ok(format!(
+                    "{{ let __av: Vec<{e}> = {v}; __av.into_iter().{scan}(|__x| __qtruthy(&__x)) }}",
+                    e = elem.rust(),
+                    v = v,
+                    scan = scan
+                ))
+            }
+            "round" => {
+                let t = self.expr_ty(&args[0])?;
+                let a = self.gen_expr(&args[0])?;
+                if args.len() == 1 {
+                    match t {
+                        Ty::Int => Ok(format!("({}).clone()", a)),
+                        _ => Ok(format!("(__qround_even(({}) as f64, 0) as i64)", a)),
+                    }
+                } else {
+                    let n = self.gen_expr(&args[1])?;
+                    match t {
+                        Ty::Int => Ok(format!(
+                            "{{ let __rn = {n}; if __rn >= 0 {{ ({a}).clone() }} else {{ __qround_even(({a}) as f64, __rn) as i64 }} }}",
+                            n = n,
+                            a = a
+                        )),
+                        _ => Ok(format!("__qround_even(({}) as f64, {})", a, n)),
+                    }
+                }
+            }
+            "isinstance" => {
+                let t = self.expr_ty(&args[0])?;
+                let tn = match &args[1] {
+                    Expr::Name(n) => n.clone(),
+                    _ => return Err("isinstance() type must be a simple name".to_string()),
+                };
+                let res = match tn.as_str() {
+                    "int" => matches!(t, Ty::Int | Ty::Bool),
+                    "float" => t == Ty::Float,
+                    "str" => t == Ty::Str,
+                    "bool" => t == Ty::Bool,
+                    "list" => matches!(t, Ty::List(_)),
+                    "dict" => matches!(t, Ty::Dict(_, _) | Ty::DefaultDict(_, _) | Ty::Counter(_)),
+                    _ => return Err(format!("isinstance() type '{}' is not supported", tn)),
+                };
+                Ok(if res { "true".to_string() } else { "false".to_string() })
+            }
+            "chr" => {
+                let a = self.gen_expr(&args[0])?;
+                Ok(format!("__qchr({})", a))
+            }
+            "ord" => {
+                let a = self.gen_expr(&args[0])?;
+                Ok(format!("__qord(&({}))", a))
+            }
+            "repr" => {
+                let t = self.expr_ty(&args[0])?;
+                if let Ty::Class(cname) = &t {
+                    let cname = cname.clone();
+                    let info = self.classes.get(&cname).cloned().unwrap();
+                    if info.methods.contains_key("__repr__") {
+                        let e = self.gen_expr(&args[0])?;
+                        return Ok(format!("({}).borrow().__repr__()", e));
+                    }
+                    return self.class_str_expr(&args[0], &cname);
+                }
+                let a = self.gen_expr(&args[0])?;
+                Ok(format!("__qrepr(&({}))", a))
+            }
             "list" => {
                 let t = self.expr_ty(&args[0])?;
                 match t {
@@ -2733,10 +2850,29 @@ impl Gen {
             "input" => Err(
                 "input() is not supported: qantara translates non-interactive programs".to_string(),
             ),
-            "enumerate" => Err("enumerate() is not supported yet".to_string()),
-            "range" => Err("range() can only be used directly in a for loop or a comprehension".to_string()),
+            "range" => {
+                if args.is_empty() || args.len() > 3 {
+                    return Err("range() takes 1 to 3 integer arguments".to_string());
+                }
+                let a = if args.len() == 1 {
+                    "0i64".to_string()
+                } else {
+                    self.gen_expr(&args[0])?
+                };
+                let b = if args.len() == 1 {
+                    self.gen_expr(&args[0])?
+                } else {
+                    self.gen_expr(&args[1])?
+                };
+                let st = if args.len() == 3 {
+                    self.gen_expr(&args[2])?
+                } else {
+                    "1i64".to_string()
+                };
+                Ok(format!("__qrange({}, {}, {})", a, b, st))
+            }
             "open" => Err("open() is only supported directly in 'with open(...) as name:'".to_string()),
-            "zip" | "type" => Err(format!("{}() is not supported", name)),
+            "type" => Err(format!("{}() is not supported", name)),
             _ => match self.funcs.get(name).cloned() {
                 Some(sig) => {
                     if args.len() != sig.params.len() {
@@ -2755,22 +2891,85 @@ impl Gen {
         }
     }
 
-    fn gen_minmax(&mut self, is_max: bool, args: &[Expr]) -> Result<String, String> {
+    fn key_expr_for(&mut self, key: &Expr, elem: &Ty, arg: &str) -> Result<String, String> {
+        match key {
+            Expr::Lambda { params, body } => {
+                let pname = params
+                    .iter()
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| "lambda needs one parameter".to_string())?;
+                let old = self.env.get(&pname).cloned();
+                self.env.insert(pname.clone(), elem.clone());
+                let key_code = self.gen_expr(body)?;
+                match old {
+                    Some(tt) => {
+                        self.env.insert(pname.clone(), tt);
+                    }
+                    None => {
+                        self.env.remove(&pname);
+                    }
+                }
+                Ok(format!("{{ let {} = {}; {} }}", pname, arg, key_code))
+            }
+            Expr::Name(fname) => {
+                if self.funcs.contains_key(fname) {
+                    Ok(format!("{}({})", fname, arg))
+                } else {
+                    match fname.as_str() {
+                        "len" => {
+                            if *elem == Ty::Str {
+                                Ok(format!("(({}).chars().count() as i64)", arg))
+                            } else {
+                                Ok(format!("(({}).len() as i64)", arg))
+                            }
+                        }
+                        "abs" => Ok(format!("((({}) as f64).abs())", arg)),
+                        "ord" => Ok(format!("__qord(&({}))", arg)),
+                        _ => Err(format!("key=: unknown function '{}'", fname)),
+                    }
+                }
+            }
+            _ => Err("key= supports a lambda or a named function".to_string()),
+        }
+    }
+
+    fn gen_minmax(
+        &mut self,
+        is_max: bool,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+    ) -> Result<String, String> {
         let cmp = if is_max { ">" } else { "<" };
+        let key = kwargs
+            .iter()
+            .find(|(k, _)| k == "key")
+            .map(|(_, v)| v.clone());
         if args.len() == 1 {
             let t = self.expr_ty(&args[0])?;
-            let a = self.gen_expr(&args[0])?;
-            let iter_code = match &t {
-                Ty::List(_) | Ty::Set(_) | Ty::Deque(_) => format!("({}).iter().cloned()", a),
-                Ty::Dict(_, _) | Ty::DefaultDict(_, _) | Ty::Counter(_) => {
-                    format!("({}).keys().cloned()", a)
-                }
-                _ => return Err("min()/max() needs a list".to_string()),
-            };
-            Ok(format!(
-                "{{ let mut __it = {}; let mut __m = __it.next().unwrap_or_else(|| panic!(\"empty sequence\")); for __x in __it {{ if __x {} __m {{ __m = __x; }} }} __m }}",
-                iter_code, cmp
-            ))
+            let elem = elem_type_of_iter(&t)
+                .or_else(|| match &t {
+                    Ty::Dict(k, _) | Ty::DefaultDict(k, _) | Ty::Counter(k) => Some((**k).clone()),
+                    _ => None,
+                })
+                .ok_or_else(|| "min()/max() needs a list".to_string())?;
+            let vec_code = self.to_vec_expr(&args[0], &t)?;
+            if let Some(ke) = key {
+                let k_a = self.key_expr_for(&ke, &elem, "__x.clone()")?;
+                return Ok(format!(
+                    "{{ let __mv: Vec<{et}> = {v}; let mut __it = __mv.into_iter(); let mut __m = __it.next().unwrap_or_else(|| panic!(\"empty sequence\")); let __mk0 = |__x: {et}| {{ {k} }}; let mut __mk = __mk0(__m.clone()); for __x in __it {{ let __k = __mk0(__x.clone()); if __k {cmp} __mk {{ __mk = __k; __m = __x; }} }} __m }}",
+                    et = elem.rust(),
+                    v = vec_code,
+                    k = k_a,
+                    cmp = cmp
+                ));
+            }
+            return Ok(format!(
+                "{{ let __mv: Vec<{et}> = {v}; let mut __it = __mv.into_iter(); let mut __m = __it.next().unwrap_or_else(|| panic!(\"empty sequence\")); for __x in __it {{ if __x {cmp} __m {{ __m = __x; }} }} __m }}",
+                et = elem.rust(),
+                v = vec_code,
+                cmp = cmp
+            ));
         } else {
             let t = self.expr_ty(&args[0])?;
             let mut parts = Vec::new();
@@ -2795,7 +2994,7 @@ impl Gen {
         let elem = elem_type_of_iter(&t)
             .ok_or_else(|| "sorted() needs an iterable".to_string())?;
         let vec_expr = self.to_vec_expr(&args[0], &t)?;
-        let mut key_lambda: Option<(Vec<String>, Expr)> = None;
+        let mut key_expr: Option<Expr> = None;
         let mut reverse_code: Option<String> = None;
         for (k, v) in kwargs {
             match k.as_str() {
@@ -2805,12 +3004,9 @@ impl Gen {
                     }
                     reverse_code = Some(self.gen_expr(v)?);
                 }
-                "key" => match v {
-                    Expr::Lambda { params, body } => {
-                        key_lambda = Some((params.clone(), (**body).clone()));
-                    }
-                    _ => return Err("sorted(key=...) only supports a lambda".to_string()),
-                },
+                "key" => {
+                    key_expr = Some(v.clone());
+                }
                 other => return Err(format!("sorted() keyword '{}' is not supported", other)),
             }
         }
@@ -2818,27 +3014,12 @@ impl Gen {
             Some(c) => format!("let __rev: bool = {};", c),
             None => "let __rev: bool = false;".to_string(),
         };
-        let cmp_body = if let Some((params, body)) = key_lambda {
-            let pname = params
-                .iter()
-                .next()
-                .cloned()
-                .ok_or_else(|| "lambda needs one parameter".to_string())?;
-            let old = self.env.get(&pname).cloned();
-            self.env.insert(pname.clone(), elem.clone());
-            let key_code = self.gen_expr(&body)?;
-            match old {
-                Some(tt) => {
-                    self.env.insert(pname.clone(), tt);
-                }
-                None => {
-                    self.env.remove(&pname);
-                }
-            }
+        let cmp_body = if let Some(ke) = key_expr {
+            let ka = self.key_expr_for(&ke, &elem, "__a.clone()")?;
+            let kb = self.key_expr_for(&ke, &elem, "__b.clone()")?;
             format!(
-                "let __ka = {{ let {p} = __a.clone(); {k} }}; let __kb = {{ let {p} = __b.clone(); {k} }}; let __c = __ka.partial_cmp(&__kb).unwrap_or(std::cmp::Ordering::Equal); if __rev {{ __c.reverse() }} else {{ __c }}",
-                p = pname,
-                k = key_code
+                "let __ka = {{ {} }}; let __kb = {{ {} }}; let __c = __ka.partial_cmp(&__kb).unwrap_or(std::cmp::Ordering::Equal); if __rev {{ __c.reverse() }} else {{ __c }}",
+                ka, kb
             )
         } else {
             "let __c = __a.partial_cmp(__b).unwrap_or(std::cmp::Ordering::Equal); if __rev { __c.reverse() } else { __c }".to_string()
@@ -2853,64 +3034,152 @@ impl Gen {
     }
 
     fn gen_map_filter(&mut self, is_filter: bool, args: &[Expr]) -> Result<String, String> {
-        let (params, body) = match &args[0] {
-            Expr::Lambda { params, body } => (params.clone(), (**body).clone()),
-            _ => return Err("map()/filter() only support a lambda".to_string()),
-        };
-        let pname = params
-            .iter()
-            .next()
-            .cloned()
-            .ok_or_else(|| "lambda needs one parameter".to_string())?;
         let iter_ty = self.expr_ty(&args[1])?;
         let elem = elem_type_of_iter(&iter_ty)
             .ok_or_else(|| "map()/filter() need an iterable".to_string())?;
         let vec_expr = self.to_vec_expr(&args[1], &iter_ty)?;
-        let old = self.env.get(&pname).cloned();
-        self.env.insert(pname.clone(), elem.clone());
-        if is_filter {
-            let cond = self.gen_cond(&body)?;
-            match old {
-                Some(tt) => {
-                    self.env.insert(pname.clone(), tt);
+        match &args[0] {
+            Expr::Name(fname) => {
+                let fname = fname.clone();
+                if !self.funcs.contains_key(&fname) {
+                    if is_filter {
+                        return Err(format!("filter(): unknown function '{}'", fname));
+                    }
+                    let (out_ty, expr) = match fname.as_str() {
+                        "len" => {
+                            if elem == Ty::Str {
+                                (Ty::Int, "(__p.chars().count() as i64)".to_string())
+                            } else {
+                                (Ty::Int, "(__p.len() as i64)".to_string())
+                            }
+                        }
+                        "abs" => (elem.clone(), "(__p.abs())".to_string()),
+                        "str" => {
+                            let e = match &elem {
+                                Ty::Str => "__p.clone()".to_string(),
+                                Ty::Bool => "String::from(__qb(__p))".to_string(),
+                                Ty::Float => "__qf(__p)".to_string(),
+                                Ty::Int => "format!(\"{}\", __p)".to_string(),
+                                _ => "__qrepr(&__p)".to_string(),
+                            };
+                            (Ty::Str, e)
+                        }
+                        "int" => {
+                            let e = match &elem {
+                                Ty::Str => "__p.trim().parse::<i64>().unwrap_or_else(|_| panic!(\"invalid literal for int()\"))".to_string(),
+                                Ty::Float => "(__p as i64)".to_string(),
+                                Ty::Bool => "(if __p { 1i64 } else { 0i64 })".to_string(),
+                                _ => "__p.clone()".to_string(),
+                            };
+                            (Ty::Int, e)
+                        }
+                        "float" => {
+                            let e = match &elem {
+                                Ty::Str => "__p.trim().parse::<f64>().unwrap_or_else(|_| panic!(\"could not convert string to float\"))".to_string(),
+                                _ => "(__p as f64)".to_string(),
+                            };
+                            (Ty::Float, e)
+                        }
+                        _ => return Err(format!("map(): unknown function '{}'", fname)),
+                    };
+                    let out = self.fresh("__out");
+                    return Ok(format!(
+                        "{{ let mut {out}: Vec<{et}> = Vec::new(); for __p in {v} {{ let __x = {e}; {out}.push(__x); }} {out} }}",
+                        out = out,
+                        et = out_ty.rust(),
+                        v = vec_expr,
+                        e = expr
+                    ));
                 }
-                None => {
-                    self.env.remove(&pname);
+                let sig = self
+                    .funcs
+                    .get(&fname)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown function '{}'", fname))?;
+                if sig.params.len() != 1 || sig.params[0] != elem {
+                    return Err(format!(
+                        "'{}' must take one {:?}",
+                        fname, elem
+                    ));
+                }
+                if is_filter {
+                    let out = self.fresh("__out");
+                    return Ok(format!(
+                        "{{ let mut {out}: Vec<{et}> = Vec::new(); for __p in {v} {{ if {f}(__p.clone()) {{ {out}.push(__p); }} }} {out} }}",
+                        out = out,
+                        et = elem.rust(),
+                        v = vec_expr,
+                        f = fname
+                    ));
+                }
+                let out_ty = sig.ret.clone();
+                if out_ty == Ty::Unit {
+                    return Err("map() function returns nothing".to_string());
+                }
+                let out = self.fresh("__out");
+                let pushed = self.copy_val(&out_ty, format!("{}(__p)", fname));
+                return Ok(format!(
+                    "{{ let mut {out}: Vec<{et}> = Vec::new(); for __p in {v} {{ {out}.push({x}); }} {out} }}",
+                    out = out,
+                    et = out_ty.rust(),
+                    v = vec_expr,
+                    x = pushed
+                ));
+            }
+            Expr::Lambda { params, body } => {
+                let pname = params
+                    .iter()
+                    .next()
+                    .cloned()
+                    .ok_or_else(|| "lambda needs one parameter".to_string())?;
+                let old = self.env.get(&pname).cloned();
+                self.env.insert(pname.clone(), elem.clone());
+                if is_filter {
+                    let cond = self.gen_cond(body)?;
+                    match old {
+                        Some(tt) => {
+                            self.env.insert(pname.clone(), tt);
+                        }
+                        None => {
+                            self.env.remove(&pname);
+                        }
+                    }
+                    let out = self.fresh("__out");
+                    Ok(format!(
+                        "{{ let mut {out}: Vec<{et}> = Vec::new(); for {p} in {v} {{ if {c} {{ {out}.push({p}); }} }} {out} }}",
+                        out = out,
+                        et = elem.rust(),
+                        p = pname,
+                        v = vec_expr,
+                        c = cond
+                    ))
+                } else {
+                    let out_ty = self.expr_ty(body)?;
+                    if out_ty == Ty::Unit {
+                        return Err("map() lambda has no value".to_string());
+                    }
+                    let code = self.gen_expr(body)?;
+                    let pushed = self.copy_val(&out_ty, code);
+                    match old {
+                        Some(tt) => {
+                            self.env.insert(pname.clone(), tt);
+                        }
+                        None => {
+                            self.env.remove(&pname);
+                        }
+                    }
+                    let out = self.fresh("__out");
+                    Ok(format!(
+                        "{{ let mut {out}: Vec<{et}> = Vec::new(); for {p} in {v} {{ {out}.push({x}); }} {out} }}",
+                        out = out,
+                        et = out_ty.rust(),
+                        p = pname,
+                        v = vec_expr,
+                        x = pushed
+                    ))
                 }
             }
-            let out = self.fresh("__out");
-            Ok(format!(
-                "{{ let mut {out}: Vec<{et}> = Vec::new(); for {p} in {v} {{ if {c} {{ {out}.push({p}); }} }} {out} }}",
-                out = out,
-                et = elem.rust(),
-                p = pname,
-                v = vec_expr,
-                c = cond
-            ))
-        } else {
-            let out_ty = self.expr_ty(&body)?;
-            if out_ty == Ty::Unit {
-                return Err("map() lambda has no value".to_string());
-            }
-            let code = self.gen_expr(&body)?;
-            let pushed = self.copy_val(&out_ty, code);
-            match old {
-                Some(tt) => {
-                    self.env.insert(pname.clone(), tt);
-                }
-                None => {
-                    self.env.remove(&pname);
-                }
-            }
-            let out = self.fresh("__out");
-            Ok(format!(
-                "{{ let mut {out}: Vec<{et}> = Vec::new(); for {p} in {v} {{ {out}.push({x}); }} {out} }}",
-                out = out,
-                et = out_ty.rust(),
-                p = pname,
-                v = vec_expr,
-                x = pushed
-            ))
+            _ => Err("map()/filter() support a lambda or a named function".to_string()),
         }
     }
 
@@ -4361,6 +4630,28 @@ fn __qslice(len: usize, start: Option<i64>, stop: Option<i64>, step: Option<i64>
     out
 }
 
+fn __qround_even(x: f64, n: i64) -> f64 {
+    let scale = 10f64.powi(n as i32);
+    let v = x * scale;
+    let f = v.floor();
+    let frac = v - f;
+    let r = if (frac - 0.5).abs() < 1e-9 {
+        if (f as i64) % 2 == 0 { f } else { f + 1.0 }
+    } else {
+        v.round()
+    };
+    r / scale
+}
+fn __qchr(n: i64) -> String {
+    let c = char::from_u32(n as u32).unwrap_or_else(|| panic!("chr() arg not in range"));
+    c.to_string()
+}
+fn __qord(s: &str) -> i64 {
+    let mut it = s.chars();
+    let c = it.next().unwrap_or_else(|| panic!("ord() expected a character"));
+    if it.next().is_some() { panic!("ord() expected a character, but string of length > 1 found"); }
+    c as i64
+}
 fn __qstr_repeat(s: &str, n: i64) -> String {
     if n <= 0 { String::new() } else { s.repeat(n as usize) }
 }
@@ -4428,6 +4719,15 @@ impl<A: QRepr, B: QRepr, C: QRepr, D: QRepr> QRepr for (A, B, C, D) {
     fn qrepr(&self) -> String { format!("({}, {}, {}, {})", self.0.qrepr(), self.1.qrepr(), self.2.qrepr(), self.3.qrepr()) }
 }
 fn __qrepr<T: QRepr + ?Sized>(v: &T) -> String { v.qrepr() }
+impl<K: QRepr + Ord + std::hash::Hash + Eq, V: QRepr> QRepr for HashMap<K, V> {
+    fn qrepr(&self) -> String {
+        let mut ks: Vec<&K> = self.keys().collect();
+        ks.sort();
+        let parts: Vec<String> = ks.iter().map(|k| format!("{}: {}", k.qrepr(), self.get(*k).unwrap().qrepr())).collect();
+        format!("{{{}}}", parts.join(", "))
+    }
+}
+
 
 trait QTruth { fn qtruthy(&self) -> bool; }
 impl QTruth for bool { fn qtruthy(&self) -> bool { *self } }
