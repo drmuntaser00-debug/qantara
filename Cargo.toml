@@ -1,6 +1,6 @@
 [package]
 name = "qantara"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Qantara: a Python to Rust source translator (declared subset)"
 
@@ -11,3 +11,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "qantara"
 path = "src/main.rs"
+
+[[bin]]
+name = "qantara-mcp"
+path = "src/bin/qantara_mcp.rs"

@@ -1,6 +1,8 @@
 pub mod ast;
 pub mod codegen;
+pub mod json;
 pub mod lexer;
+pub mod mcp;
 pub mod parser;
 pub mod project;
 pub mod types;
