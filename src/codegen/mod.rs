@@ -13,7 +13,9 @@ mod helpers;
 mod ir_emit;
 mod lib_std;
 mod runtime;
+mod runtime2;
 mod stmt;
+mod stdlib2;
 
 #[derive(Clone)]
 pub(crate) struct PartialDef {
@@ -154,7 +156,8 @@ pub fn generate_collect(
         Ok(v) => v,
         Err(e) => return Err(vec![e]),
     };
-    let stmts: &[Stmt] = &hoisted;
+    let remapped = crate::stdlib2::remap_imports(&hoisted);
+    let stmts: &[Stmt] = &remapped;
     let info = match collect_program(stmts) {
         Ok(i) => i,
         Err(e) => return Err(vec![e]),
@@ -242,7 +245,11 @@ pub fn generate_collect(
     }
     g.out.push_str("}\n");
     let body = std::mem::take(&mut g.out);
-    let helpers_txt = helpers::select_helpers(&body);
+    let extra_req = runtime2::extra_requirements(&body);
+    let mut scan_body = body.clone();
+    scan_body.push_str(&extra_req);
+    let mut helpers_txt = helpers::select_helpers(&scan_body);
+    helpers_txt.push_str(&runtime2::select_extra_helpers(&body));
     let mut out = String::new();
     out.push_str("#![allow(unused_mut, unused_variables, dead_code, unused_imports, non_snake_case, unreachable_patterns, unused_parens)]\n\n");
     out.push_str("use std::collections::{HashMap, BTreeSet, VecDeque};\n");

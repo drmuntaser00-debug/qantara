@@ -442,6 +442,12 @@ impl Gen {
                         }
                     }
                     BinOp::Add => {
+                        if let (Ty::Counter(_), Ty::Counter(_)) = (&lt, &rt) {
+                            return Ok(format!(
+                                "{{ let mut __ca: HashMap<_, i64> = ({}).clone(); for (__k, __v) in ({}).iter() {{ *__ca.entry(__k.clone()).or_insert(0) += *__v; }} __ca.retain(|_, __v| *__v > 0); __ca }}",
+                                a, b
+                            ));
+                        }
                         if lt == Ty::Str && rt == Ty::Str {
                             Ok(format!("format!(\"{{}}{{}}\", {}, {})", a, b))
                         } else if let Ty::List(inner) = &lt {
@@ -478,6 +484,12 @@ impl Gen {
                         }
                     }
                     BinOp::Sub => {
+                        if let (Ty::Counter(_), Ty::Counter(_)) = (&lt, &rt) {
+                            return Ok(format!(
+                                "{{ let mut __ca: HashMap<_, i64> = ({}).clone(); for (__k, __v) in ({}).iter() {{ *__ca.entry(__k.clone()).or_insert(0) -= *__v; }} __ca.retain(|_, __v| *__v > 0); __ca }}",
+                                a, b
+                            ));
+                        }
                         if let Ty::Set(_) = &lt {
                             Ok(format!(
                                 "{{ let __so = ({}).clone(); let mut __su = ({}).clone(); __su.retain(|__x| !__so.contains(__x)); __su }}",
@@ -855,7 +867,12 @@ impl Gen {
                         "suffix" => Ok(format!("({}).suffix()", o)),
                         "stem" => Ok(format!("({}).stem()", o)),
                         "parent" => Ok(format!("({}).parent()", o)),
+                        "parts" => Ok(format!("__qpath_parts(&({}))", o)),
                         _ => Err(format!("Path has no attribute '{}' in this subset", name)),
+                    },
+                    Ty::Stat => match name.as_str() {
+                        "st_size" => Ok(format!("({}).st_size()", o)),
+                        _ => Err(format!("stat has no attribute '{}' in this subset", name)),
                     },
                     Ty::DateTime => match name.as_str() {
                         "year" | "month" | "day" | "hour" | "minute" | "second" => {
@@ -1055,6 +1072,9 @@ impl Gen {
         if let Some(path) = path_name(obj) {
             let full = format!("{}.{}", path, name);
             if let Some((module, symbol)) = self.modules.resolve_call(&full) {
+                if let Some(r) = self.module_call_code2(&module, &symbol, args, kwargs)? {
+                    return Ok(r);
+                }
                 return self.module_call_code(&module, &symbol, args, kwargs);
             }
         }
@@ -1311,6 +1331,25 @@ impl Gen {
                         let a = self.gen_expr(&args[0])?;
                         Ok(format!("({}).glob(&({}))", o, a))
                     }
+                    "with_suffix" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("__qpath_with_suffix(&({}), &({}))", o, a))
+                    }
+                    "with_name" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("__qpath_with_name(&({}), &({}))", o, a))
+                    }
+                    "relative_to" => {
+                        let a = self.gen_expr(&args[0])?;
+                        let at = self.expr_ty(&args[0])?;
+                        let arg = if at == Ty::Path {
+                            format!("({}).__str()", a)
+                        } else {
+                            a
+                        };
+                        Ok(format!("__qpath_relative_to(&({}), &({}))", o, arg))
+                    }
+                    "stat" => Ok(format!("__qpath_stat(&({}))", o)),
                     _ => Err(format!("method '{}' is not supported on Path", name)),
                 }
             }
@@ -1333,6 +1372,38 @@ impl Gen {
                         Ok(format!("({}).writerow(&({}))", o, a))
                     }
                     _ => Err(format!("method '{}' is not supported on csv DictWriter", name)),
+                }
+            }
+            Ty::CsvWriterDelim => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "writerow" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("({}).writerow(&({}))", o, a))
+                    }
+                    _ => Err(format!("method '{}' is not supported on csv writer", name)),
+                }
+            }
+            Ty::CsvDictWriterDelim => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "writeheader" => Ok(format!("({}).writeheader()", o)),
+                    "writerow" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("({}).writerow(&({}))", o, a))
+                    }
+                    _ => Err(format!("method '{}' is not supported on csv DictWriter", name)),
+                }
+            }
+            Ty::StringIO => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "write" => {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("({}).write(&({}))", o, a))
+                    }
+                    "getvalue" => Ok(format!("({}).getvalue()", o)),
+                    _ => Err(format!("method '{}' is not supported on StringIO", name)),
                 }
             }
             other => Err(format!("method '{}' is not supported on {:?}", name, other)),

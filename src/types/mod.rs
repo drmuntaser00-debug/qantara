@@ -69,6 +69,10 @@ pub enum Ty {
     ArgParser(ArgInfo),
     Args(ArgInfo),
     Slice,
+    StringIO,
+    Stat,
+    CsvWriterDelim,
+    CsvDictWriterDelim,
 }
 
 impl Ty {
@@ -113,6 +117,10 @@ impl Ty {
             Ty::ArgParser(_) => "QArgParser".to_string(),
             Ty::Args(_) => "QArgs".to_string(),
             Ty::Slice => "QSlice".to_string(),
+            Ty::StringIO => "QStringIO".to_string(),
+            Ty::Stat => "QStat".to_string(),
+            Ty::CsvWriterDelim => "QCsvWriterD".to_string(),
+            Ty::CsvDictWriterDelim => "QCsvDictWriterD".to_string(),
         }
     }
 

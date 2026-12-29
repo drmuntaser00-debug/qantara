@@ -25,6 +25,9 @@ impl Gen {
             }
         }
         if let Some((module, symbol)) = self.modules.symbols.get(name).cloned() {
+            if let Some(r) = self.module_call_code2(&module, &symbol, args, kwargs)? {
+                return Ok(r);
+            }
             return self.module_call_code(&module, &symbol, args, kwargs);
         }
         if let Some(info) = self.classes.get(name).cloned() {
@@ -518,7 +521,26 @@ impl Gen {
                     }
                 }
             }
-            _ => Err("key= supports a lambda or a named function".to_string()),
+            _ => {
+                if let Some(idx) = self.itemgetter_key_index(key) {
+                    match elem {
+                        Ty::Tuple(ts) => {
+                            let i = if idx < 0 { ts.len() as i64 + idx } else { idx };
+                            if i < 0 || i as usize >= ts.len() {
+                                return Err("itemgetter index out of range for tuple".to_string());
+                            }
+                            Ok(format!("({}).{}.clone()", arg, i as usize))
+                        }
+                        Ty::List(_) => Ok(format!(
+                            "{{ let __e = ({}).clone(); __e[__qidx(__e.len(), {})].clone() }}",
+                            arg, idx
+                        )),
+                        _ => Err("key=: operator.itemgetter needs tuple or list elements".to_string()),
+                    }
+                } else {
+                    Err("key= supports a lambda or a named function".to_string())
+                }
+            }
         }
     }
 
