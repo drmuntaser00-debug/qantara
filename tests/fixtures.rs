@@ -131,7 +131,7 @@ fn rejects_new_out_of_scope_code() {
 
 #[test]
 fn mixed_type_boolops_are_rejected_until_dynamic_values_exist() {
-    let err = qantara::convert("value = 0 or \"fallback\"\\n").unwrap_err();
+    let err = qantara::convert("value = 0 or \"fallback\"\n").unwrap_err();
     assert!(
         err.contains("mixed-type 'and'/'or'"),
         "unexpected error: {}",
@@ -139,6 +139,7 @@ fn mixed_type_boolops_are_rejected_until_dynamic_values_exist() {
     );
 }
 
+#[test]
 fn input_error_is_clear() {
     let err = qantara::convert("name = input()\n").unwrap_err();
     assert!(err.contains("input()"), "unexpected error: {}", err);
