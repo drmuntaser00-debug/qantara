@@ -2187,13 +2187,30 @@ impl Gen {
                 }
             }
             Expr::BoolOp { op, l, r } => {
-                let a = self.gen_cond(l)?;
-                let b = self.gen_cond(r)?;
-                let sym = match op {
-                    BoolOp::And => "&&",
-                    BoolOp::Or => "||",
+                let left_ty = self.expr_ty(l)?;
+                let right_ty = self.expr_ty(r)?;
+                if left_ty != right_ty {
+                    return Err(
+                        "mixed-type 'and'/'or' expressions require the dynamic value runtime"
+                            .to_string(),
+                    );
+                }
+
+                // Python's 'and'/'or' return one of their operands, not a bool.
+                // Bind the left operand once so side effects are not duplicated and
+                // preserve Python's short-circuit evaluation of the right operand.
+                let left = self.gen_expr(l)?;
+                let right = self.gen_expr(r)?;
+                let temp = self.fresh("__qbool");
+                let result = match op {
+                    BoolOp::And => format!(
+                        "{{ let {temp} = ({left}); if __qtruthy(&{temp}) {{ {right} }} else {{ {temp} }} }}"
+                    ),
+                    BoolOp::Or => format!(
+                        "{{ let {temp} = ({left}); if __qtruthy(&{temp}) {{ {temp} }} else {{ {right} }} }}"
+                    ),
                 };
-                Ok(format!("({} {} {})", a, sym, b))
+                Ok(result)
             }
             Expr::Unary { op, e } => match op {
                 UnOp::Not => {
