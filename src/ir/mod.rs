@@ -101,7 +101,13 @@ pub enum IrExprKind {
     Tuple(Vec<IrExpr>),
     Set(Vec<IrExpr>),
     Dict(Vec<(IrExpr, IrExpr)>),
-    /// تعبير لسه على المسار القديم (lambda، أو أي بناء غير مدعوم بعد).
+    /// lambda: المعاملات والجسم كعقدة IR (الإصدار يعيد بناء AST ليستخدم
+    /// مسار sorted(key=)/map()/filter() القديم المطابق بالبايت).
+    Lambda {
+        params: Vec<String>,
+        body: Box<IrExpr>,
+    },
+    /// تعبير لسه على المسار القديم (أي بناء غير مدعوم بعد).
     Legacy(Box<Expr>),
 }
 
@@ -258,6 +264,10 @@ impl IrExprKind {
                     .map(|(k, v)| Some((k.to_ast()?, v.to_ast()?)))
                     .collect::<Option<Vec<_>>>()?,
             ),
+            IrExprKind::Lambda { params, body } => Expr::Lambda {
+                params: params.clone(),
+                body: Box::new(body.to_ast()?),
+            },
             IrExprKind::Legacy(e) => (**e).clone(),
         })
     }
@@ -277,6 +287,69 @@ pub struct IrMatchCase {
     pub patterns: Vec<Pattern>,
     pub guard: Option<IrExpr>,
     pub body: Vec<IrStmt>,
+}
+
+/// معامل في IR (دالة أو طريقة): الاسم والافتراضي و*args/**kwargs وkeyword-only.
+#[derive(Debug, Clone)]
+pub struct IrParam {
+    pub name: String,
+    pub default: Option<IrExpr>,
+    pub vararg: bool,
+    pub varkw: bool,
+    pub kwonly: bool,
+}
+
+/// تعريف دالة/طريقة في IR مع جسمها المحوَّل لعقد IR (بمقاطع Legacy لكل جملة
+/// غير مدعومة) وقائمة الـdecorators المطبَّقة.
+#[derive(Debug, Clone)]
+pub struct IrMethod {
+    pub name: String,
+    pub params: Vec<IrParam>,
+    pub body: Vec<IrStmt>,
+    pub decorators: Vec<String>,
+    pub is_static: bool,
+    pub is_property: bool,
+}
+
+/// عنصر في جسم صنف: حقل بقيمة افتراضية (dataclass)، أو ثابت صنف، أو طريقة،
+/// أو جملة أخرى (تُحفظ كما هي).
+#[derive(Debug, Clone)]
+pub enum IrClassItem {
+    Field {
+        name: String,
+        annotation: Option<String>,
+        default: Option<IrExpr>,
+    },
+    Const {
+        name: String,
+        value: IrExpr,
+    },
+    Method(IrMethod),
+    Other(Stmt),
+}
+
+/// تعريف صنف في IR: الاسم والأب وflag الـdataclass والـdocstring وعناصر
+/// الجسم وتهيئات الحقول بترتيبها من التحليل النوعي.
+#[derive(Debug, Clone)]
+pub struct IrClassDef {
+    pub name: String,
+    pub base: Option<String>,
+    pub is_dataclass: bool,
+    pub docstring: Option<String>,
+    pub items: Vec<IrClassItem>,
+    pub field_inits: Vec<(String, IrExpr)>,
+}
+
+/// تعريف دالة عادية (أو محلية مدعومة) في IR مع جسمها المحوَّل لعقد IR.
+#[derive(Debug, Clone)]
+pub struct IrFuncDef {
+    pub name: String,
+    pub params: Vec<IrParam>,
+    pub body: Vec<IrStmt>,
+    pub is_static: bool,
+    pub is_property: bool,
+    pub is_generator: bool,
+    pub always_returns: bool,
 }
 
 /// جملة في IR. الجمل غير المدعومة بعد تُحفظ كـ `Legacy` بنص AST الأصلي.
@@ -341,7 +414,10 @@ pub enum IrStmt {
         cond: IrExpr,
         msg: Option<IrExpr>,
     },
-    /// جملة لسه على المسار القديم (أصناف، مولدات/دوال محلية، lambda، ...).
+    FuncDef(IrFuncDef),
+    ClassDef(IrClassDef),
+    Yield(IrExpr),
+    /// جملة لسه على المسار القديم (دوال محلية، with بوضع غير حرفي، ...).
     Legacy(Stmt),
 }
 

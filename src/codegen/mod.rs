@@ -171,8 +171,16 @@ pub fn generate_with_options(stmts: &[Stmt], optimize: bool) -> Result<String, S
     };
     let order = g.class_order.clone();
     for cname in &order {
-        let info = g.classes.get(cname).cloned().unwrap();
-        g.gen_class(&info)?;
+        let cls_stmt = stmts.iter().find(|s| {
+            matches!(s, Stmt::ClassDef { name, .. } if name == cname)
+        });
+        match cls_stmt {
+            Some(stmt) => g.gen_stmt(stmt)?,
+            None => {
+                let info = g.classes.get(cname).cloned().unwrap();
+                g.gen_class(&info)?;
+            }
+        }
     }
     for s in stmts {
         if let Stmt::FuncDef { .. } = s {

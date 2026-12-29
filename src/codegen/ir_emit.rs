@@ -17,16 +17,20 @@ impl Gen {
         lw.lower_stmt(s)
     }
 
-    pub(crate) fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
-        let ir = self.lower_stmt(s);
+    pub(crate) fn gen_lowered_stmt(&mut self, ir: &IrStmt) -> Result<(), String> {
         if self.optimize {
-            for st in crate::ir::opt::optimize_block(std::slice::from_ref(&ir)) {
+            for st in crate::ir::opt::optimize_block(std::slice::from_ref(ir)) {
                 self.gen_stmt_ir(&st)?;
             }
             Ok(())
         } else {
-            self.gen_stmt_ir(&ir)
+            self.gen_stmt_ir(ir)
         }
+    }
+
+    pub(crate) fn gen_stmt(&mut self, s: &Stmt) -> Result<(), String> {
+        let ir = self.lower_stmt(s);
+        self.gen_lowered_stmt(&ir)
     }
 
     pub(crate) fn block_ir(&mut self, body: &[IrStmt]) -> Result<(), String> {
@@ -64,6 +68,118 @@ impl Gen {
     pub(crate) fn gen_stmt_ir(&mut self, s: &IrStmt) -> Result<(), String> {
         match s {
             IrStmt::Legacy(st) => self.gen_stmt_legacy(st),
+            IrStmt::FuncDef(f) => {
+                let sig = self
+                    .funcs
+                    .get(&f.name)
+                    .cloned()
+                    .ok_or_else(|| format!("missing signature for '{}'", f.name))?;
+                let is_gen = f.is_generator;
+                if !is_gen && sig.ret != Ty::Unit && !f.always_returns {
+                    return Err(format!(
+                        "function '{}' may finish without returning a value; add a return on every path",
+                        f.name
+                    ));
+                }
+                if f.params.len() != sig.params.len() {
+                    return Err(format!("function '{}': parameter count mismatch", f.name));
+                }
+                let ps: Vec<String> = f
+                    .params
+                    .iter()
+                    .zip(sig.params.iter())
+                    .map(|(p, t)| {
+                        if p.vararg {
+                            format!("mut {}: Vec<{}>", p.name, t.rust())
+                        } else if p.varkw {
+                            format!("mut {}: HashMap<String, {}>", p.name, t.rust())
+                        } else {
+                            format!("mut {}: {}", p.name, t.rust())
+                        }
+                    })
+                    .collect();
+                self.line(&format!("fn {}({}) -> {} {{", f.name, ps.join(", "), sig.ret.rust()));
+                let saved_env = std::mem::take(&mut self.env);
+                let saved_decl = std::mem::take(&mut self.declared);
+                let old_ret = self.cur_ret.clone();
+                let old_class = self.cur_class.clone();
+                let old_def = self.cur_def_class.clone();
+                let saved_gen_buf = self.gen_buf.clone();
+                let saved_gen_elem = self.gen_elem.clone();
+                let saved_exc = std::mem::take(&mut self.exc_stack);
+                self.cur_ret = sig.ret.clone();
+                self.cur_class = None;
+                self.cur_def_class = None;
+                for (p, t) in f.params.iter().zip(sig.params.iter()) {
+                    let pt = if p.vararg {
+                        Ty::List(Box::new(t.clone()))
+                    } else if p.varkw {
+                        Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+                    } else {
+                        t.clone()
+                    };
+                    self.env.insert(p.name.clone(), pt);
+                    self.declared.insert(p.name.clone());
+                }
+                self.indent += 1;
+                if is_gen {
+                    let elem = match &sig.ret {
+                        Ty::List(inner) => (**inner).clone(),
+                        _ => Ty::Int,
+                    };
+                    let buf = self.fresh("__gen");
+                    self.line(&format!("let mut {}: Vec<{}> = Vec::new();", buf, elem.rust()));
+                    self.gen_buf = Some(buf);
+                    self.gen_elem = Some(elem);
+                }
+                for st in &f.body {
+                    self.gen_lowered_stmt(st)?;
+                }
+                if is_gen {
+                    let buf = self.gen_buf.clone().unwrap_or_else(|| "__gen".to_string());
+                    self.line(&format!("return {};", buf));
+                }
+                self.indent -= 1;
+                self.env = saved_env;
+                self.declared = saved_decl;
+                self.cur_ret = old_ret;
+                self.cur_class = old_class;
+                self.cur_def_class = old_def;
+                self.gen_buf = saved_gen_buf;
+                self.gen_elem = saved_gen_elem;
+                self.exc_stack = saved_exc;
+                self.line("}");
+                Ok(())
+            }
+            IrStmt::ClassDef(cd) => {
+                let info = self
+                    .classes
+                    .get(&cd.name)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown class '{}'", cd.name))?;
+                self.gen_class_ir(cd, &info)
+            }
+            IrStmt::Yield(e) => {
+                let buf = self
+                    .gen_buf
+                    .clone()
+                    .ok_or_else(|| "yield is only supported inside a function".to_string())?;
+                let elem = self
+                    .gen_elem
+                    .clone()
+                    .ok_or_else(|| "yield is only supported inside a generator function".to_string())?;
+                let t = self.ir_ty(e)?;
+                if t != elem {
+                    return Err(format!(
+                        "yield value has type {:?}, expected {:?}",
+                        t, elem
+                    ));
+                }
+                let raw = self.gen_expr_ir(e)?;
+                let val = self.copy_val(&t, raw);
+                self.line(&format!("{}.push({});", buf, val));
+                Ok(())
+            }
             IrStmt::Assign { name, value } => {
                 let partial_ast = match &value.kind {
                     IrExprKind::Legacy(ast) => Some((**ast).clone()),
@@ -670,7 +786,11 @@ impl Gen {
                 IrStmt::Raise { .. }
                 | IrStmt::Assert { .. }
                 | IrStmt::Pass
-                | IrStmt::Expr(_) => {}
+                | IrStmt::Expr(_)
+                | IrStmt::Yield(_) => {}
+                IrStmt::FuncDef(_) | IrStmt::ClassDef(_) => {
+                    return Err("functions/classes inside try are not supported".to_string())
+                }
                 IrStmt::Legacy(st) => {
                     self.check_try_body(std::slice::from_ref(st), local_vars)?;
                 }
@@ -690,7 +810,8 @@ impl Gen {
             | IrExprKind::Index { .. }
             | IrExprKind::Slice { .. }
             | IrExprKind::FStr(_)
-            | IrExprKind::ListComp { .. } => {
+            | IrExprKind::ListComp { .. }
+            | IrExprKind::Lambda { .. } => {
                 let ast = e.to_ast().ok_or_else(|| {
                     "internal IR: expression cannot be reconstructed".to_string()
                 })?;

@@ -6,6 +6,8 @@ use crate::types::{
     stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
 };
 
+use crate::ir::{IrClassDef, IrClassItem, IrStmt};
+
 use super::*;
 
 impl Gen {
@@ -148,7 +150,7 @@ impl Gen {
                 .cloned()
                 .or_else(|| info.methods.get(&mname).cloned())
                 .unwrap();
-            self.gen_one_method(&info.name, &owner, &mname, &mi)?;
+            self.gen_one_method(&info.name, &owner, &mname, &mi, None)?;
         }
         let mut ancestors: Vec<String> = Vec::new();
         let mut cur = info.base.clone();
@@ -164,7 +166,185 @@ impl Gen {
                 for m in am {
                     if let Some(mi) = ai.methods.get(&m).cloned() {
                         let alias = format!("__super_{}_{}", anc, m);
-                        self.gen_one_method(&info.name, anc, &alias, &mi)?;
+                        self.gen_one_method(&info.name, anc, &alias, &mi, None)?;
+                    }
+                }
+            }
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        Ok(())
+    }
+
+    pub(crate) fn gen_class_ir(
+        &mut self,
+        cd: &IrClassDef,
+        info: &ClassInfo,
+    ) -> Result<(), String> {
+        let mut fl = Vec::new();
+        for (fname, fty) in &info.fields {
+            fl.push(format!("{}: {}", fname, fty.rust()));
+        }
+        if fl.is_empty() {
+            self.line(&format!("struct {} {{}}", info.name));
+        } else {
+            self.line(&format!("struct {} {{ {} }}", info.name, fl.join(", ")));
+        }
+        self.indent += 1;
+        // constructor
+        let params: Vec<String> = info
+            .init_params
+            .iter()
+            .zip(info.init_args.iter())
+            .enumerate()
+            .map(|(i, (n, t))| {
+                if Some(i) == info.init_vararg {
+                    format!("mut {}: Vec<{}>", n, t.rust())
+                } else if Some(i) == info.init_varkw {
+                    format!("mut {}: HashMap<String, {}>", n, t.rust())
+                } else {
+                    format!("mut {}: {}", n, t.rust())
+                }
+            })
+            .collect();
+        self.line(&format!("impl {} {{", info.name));
+        self.indent += 1;
+        self.line(&format!(
+            "fn new({}) -> Self {{",
+            params.join(", ")
+        ));
+        self.indent += 1;
+        let saved_env = std::mem::take(&mut self.env);
+        let saved_decl = std::mem::take(&mut self.declared);
+        let saved_class = self.cur_class.clone();
+        let saved_inits = self.init_field_values.clone();
+        self.cur_class = Some(info.name.clone());
+        for (i, (n, t)) in info.init_params.iter().zip(info.init_args.iter()).enumerate() {
+            let pt = if Some(i) == info.init_vararg {
+                Ty::List(Box::new(t.clone()))
+            } else if Some(i) == info.init_varkw {
+                Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+            } else {
+                t.clone()
+            };
+            self.env.insert(n.clone(), pt);
+            self.declared.insert(n.clone());
+        }
+        let mut computed: HashMap<String, String> = HashMap::new();
+        self.init_field_values = Some(HashMap::new());
+        let mut field_codes: Vec<(String, String)> = Vec::new();
+        let inits = cd.field_inits.clone();
+        for (fname, init_e) in &inits {
+            let fty = info
+                .fields
+                .iter()
+                .find(|(n, _)| n == fname)
+                .map(|(_, t)| t.clone())
+                .ok_or_else(|| format!("class '{}': unknown field '{}'", info.name, fname))?;
+            let et = self.ir_ty(init_e)?;
+            if et != fty {
+                return Err(format!(
+                    "class '{}': field '{}' is initialized with {:?}, expected {:?}",
+                    info.name, fname, et, fty
+                ));
+            }
+            let raw = self.gen_expr_ir(init_e)?;
+            let val = self.copy_val(&fty, raw);
+            computed.insert(fname.clone(), val.clone());
+            self.init_field_values = Some(computed.clone());
+            if let Some(pos) = field_codes.iter().position(|(n, _)| n == fname) {
+                field_codes[pos].1 = val;
+            } else {
+                field_codes.push((fname.clone(), val));
+            }
+        }
+        for (fname, _) in &info.fields {
+            if !field_codes.iter().any(|(n, _)| n == fname) {
+                return Err(format!(
+                    "class '{}': field '{}' is not assigned in __init__",
+                    info.name, fname
+                ));
+            }
+        }
+        let ordered: Vec<(String, String)> = info
+            .fields
+            .iter()
+            .map(|(n, _)| {
+                let v = field_codes
+                    .iter()
+                    .find(|(fnm, _)| fnm == n)
+                    .map(|(_, v)| v.clone())
+                    .unwrap();
+                (n.clone(), v)
+            })
+            .collect();
+        let init_text: Vec<String> = ordered
+            .iter()
+            .map(|(n, v)| format!("{}: {}", n, v))
+            .collect();
+        self.line(&format!("{} {{ {} }}", info.name, init_text.join(", ")));
+        self.indent -= 1;
+        self.line("}");
+        self.env = saved_env;
+        self.declared = saved_decl;
+        self.cur_class = saved_class;
+        self.init_field_values = saved_inits;
+
+        // methods
+        let mut mnames: Vec<String> = info.methods.keys().cloned().collect();
+        mnames.sort();
+        for mname in mnames {
+            let owner = if info.own_methods.iter().any(|x| x == &mname) {
+                info.name.clone()
+            } else {
+                let mut o = info.name.clone();
+                let mut cur = info.base.clone();
+                while let Some(b) = cur {
+                    if let Some(bi) = self.classes.get(&b).cloned() {
+                        if bi.own_methods.iter().any(|x| x == &mname) {
+                            o = b.clone();
+                            break;
+                        }
+                        cur = bi.base.clone();
+                    } else {
+                        break;
+                    }
+                }
+                o
+            };
+            let mi = self
+                .classes
+                .get(&owner)
+                .and_then(|ci| ci.methods.get(&mname))
+                .cloned()
+                .or_else(|| info.methods.get(&mname).cloned())
+                .unwrap();
+            let body_ir = if owner == info.name {
+                cd.items.iter().find_map(|it| match it {
+                    IrClassItem::Method(m) if m.name == mname => Some(m.body.as_slice()),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            self.gen_one_method(&info.name, &owner, &mname, &mi, body_ir)?;
+        }
+        let mut ancestors: Vec<String> = Vec::new();
+        let mut cur = info.base.clone();
+        while let Some(b) = cur {
+            if ancestors.contains(&b) { break; }
+            ancestors.push(b.clone());
+            cur = self.classes.get(&b).and_then(|ci| ci.base.clone());
+        }
+        for anc in &ancestors {
+            if let Some(ai) = self.classes.get(anc).cloned() {
+                let mut am: Vec<String> = ai.own_methods.clone();
+                am.sort();
+                for m in am {
+                    if let Some(mi) = ai.methods.get(&m).cloned() {
+                        let alias = format!("__super_{}_{}", anc, m);
+                        self.gen_one_method(&info.name, anc, &alias, &mi, None)?;
                     }
                 }
             }
@@ -181,6 +361,7 @@ impl Gen {
         owner_class: &str,
         emit_name: &str,
         mi: &MethodInfo,
+        body_ir: Option<&[IrStmt]>,
     ) -> Result<(), String> {
         let is_gen = has_yield(&mi.def.body);
         let mut ps: Vec<String> = Vec::new();
@@ -247,8 +428,14 @@ impl Gen {
                 struct_class, emit_name
             ));
         }
-        for st in &mi.def.body {
-            self.gen_stmt(st)?;
+        if let Some(body) = body_ir {
+            for st in body {
+                self.gen_lowered_stmt(st)?;
+            }
+        } else {
+            for st in &mi.def.body {
+                self.gen_stmt(st)?;
+            }
         }
         if is_gen {
             let buf = self.gen_buf.clone().unwrap_or_else(|| "__gen".to_string());

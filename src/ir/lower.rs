@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, Expr, Stmt};
-use crate::codegen::{arith_kind_int, is_num_arith};
+use crate::ast::{BinOp, Expr, Param, Stmt};
+use crate::codegen::{always_returns, arith_kind_int, has_yield, is_num_arith};
 use crate::types::{infer_ty, ClassInfo, FuncSig, ModuleEnv, Ty};
 
-use super::{Callee, IrExceptHandler, IrExpr, IrExprKind, IrFStrPart, IrMatchCase, IrStmt};
+use super::{
+    Callee, IrClassDef, IrClassItem, IrExceptHandler, IrExpr, IrExprKind, IrFStrPart, IrFuncDef,
+    IrMatchCase, IrMethod, IrParam, IrStmt,
+};
 
 /// محوّل AST → IR. بيقرأ بيئة الأنواع الحالية (المتغيرات والدوال والأصناف والوحدات)
 /// باش كل عقدة IR تطلع بنوعها المحلول.
@@ -54,6 +57,16 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn lower_expr(&self, e: &Expr) -> IrExpr {
+        if let Expr::Lambda { params, body } = e {
+            let inner = self.lower_expr(body);
+            return IrExpr {
+                kind: IrExprKind::Lambda {
+                    params: params.clone(),
+                    body: Box::new(inner),
+                },
+                ty: Ty::Lambda,
+            };
+        }
         let ty = match self.expr_ty(e) {
             Some(t) => t,
             None => return self.fallback(e),
@@ -218,6 +231,209 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    fn lower_params(&self, params: &[Param]) -> Vec<IrParam> {
+        params
+            .iter()
+            .map(|p| IrParam {
+                name: p.name.clone(),
+                default: p.default.as_ref().map(|e| self.lower_expr(e)),
+                vararg: p.vararg,
+                varkw: p.varkw,
+                kwonly: p.kwonly,
+            })
+            .collect()
+    }
+
+    fn lower_body_with_params(&self, params: &[Param], tys: &[Ty], body: &[Stmt]) -> Vec<IrStmt> {
+        let mut env: HashMap<String, Ty> = HashMap::new();
+        for (p, t) in params.iter().zip(tys.iter()) {
+            let pt = if p.vararg {
+                Ty::List(Box::new(t.clone()))
+            } else if p.varkw {
+                Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+            } else {
+                t.clone()
+            };
+            env.insert(p.name.clone(), pt);
+        }
+        let mut out = Vec::new();
+        for st in body {
+            let lw = Lowerer {
+                env: &env,
+                funcs: self.funcs,
+                classes: self.classes,
+                modules: self.modules,
+            };
+            let ir = lw.lower_stmt(st);
+            if let IrStmt::Assign { name, value } = &ir {
+                let vt = value.ty.clone();
+                if vt != Ty::Unit {
+                    env.insert(name.clone(), vt);
+                }
+            }
+            out.push(ir);
+        }
+        out
+    }
+
+    fn lower_func_def(
+        &self,
+        s: &Stmt,
+        name: &str,
+        params: &[Param],
+        body: &[Stmt],
+        is_static: bool,
+        is_property: bool,
+    ) -> IrStmt {
+        let sig = match self.funcs.get(name) {
+            Some(sig) if sig.params.len() == params.len() => sig.clone(),
+            _ => return IrStmt::Legacy(s.clone()),
+        };
+        let body_ir = self.lower_body_with_params(params, &sig.params, body);
+        IrStmt::FuncDef(IrFuncDef {
+            name: name.to_string(),
+            params: self.lower_params(params),
+            body: body_ir,
+            is_static,
+            is_property,
+            is_generator: has_yield(body),
+            always_returns: always_returns(body),
+        })
+    }
+
+    fn lower_class_def(
+        &self,
+        name: &str,
+        base: &Option<String>,
+        body: &[Stmt],
+        is_dataclass: bool,
+    ) -> IrClassDef {
+        let mut docstring: Option<String> = None;
+        let mut items: Vec<IrClassItem> = Vec::new();
+        for (idx, st) in body.iter().enumerate() {
+            match st {
+                Stmt::ExprStmt(Expr::Str(doc)) if idx == 0 => {
+                    docstring = Some(doc.clone());
+                }
+                Stmt::FuncDef {
+                    name: mname,
+                    params,
+                    body: mbody,
+                    is_static,
+                    is_property,
+                } => {
+                    let mut menv: HashMap<String, Ty> = HashMap::new();
+                    if let Some(info) = self.classes.get(name) {
+                        if let Some(mi) = info.methods.get(mname) {
+                            if !mi.is_static {
+                                menv.insert("self".to_string(), Ty::Class(name.to_string()));
+                            }
+                            for (p, t) in params.iter().zip(mi.params.iter()) {
+                                let pt = if p.vararg {
+                                    Ty::List(Box::new(t.clone()))
+                                } else if p.varkw {
+                                    Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+                                } else {
+                                    t.clone()
+                                };
+                                menv.insert(p.name.clone(), pt);
+                            }
+                        }
+                    }
+                    let mut body_ir: Vec<IrStmt> = Vec::new();
+                    for st2 in mbody {
+                        let lw = Lowerer {
+                            env: &menv,
+                            funcs: self.funcs,
+                            classes: self.classes,
+                            modules: self.modules,
+                        };
+                        let ir = lw.lower_stmt(st2);
+                        if let IrStmt::Assign { name: vname, value } = &ir {
+                            let vt = value.ty.clone();
+                            if vt != Ty::Unit {
+                                menv.insert(vname.clone(), vt);
+                            }
+                        }
+                        body_ir.push(ir);
+                    }
+                    let mut decorators: Vec<String> = Vec::new();
+                    if *is_static {
+                        decorators.push("staticmethod".to_string());
+                    }
+                    if *is_property {
+                        decorators.push("property".to_string());
+                    }
+                    items.push(IrClassItem::Method(IrMethod {
+                        name: mname.clone(),
+                        params: self.lower_params(params),
+                        body: body_ir,
+                        decorators,
+                        is_static: *is_static,
+                        is_property: *is_property,
+                    }));
+                }
+                Stmt::Assign {
+                    name: cname,
+                    value,
+                } => {
+                    items.push(IrClassItem::Const {
+                        name: cname.clone(),
+                        value: self.lower_expr(value),
+                    });
+                }
+                Stmt::AnnAssign {
+                    name: fname,
+                    annot,
+                    default,
+                } => {
+                    items.push(IrClassItem::Field {
+                        name: fname.clone(),
+                        annotation: Some(annot.clone()),
+                        default: default.as_ref().map(|e| self.lower_expr(e)),
+                    });
+                }
+                other => items.push(IrClassItem::Other(other.clone())),
+            }
+        }
+        let mut field_inits: Vec<(String, IrExpr)> = Vec::new();
+        if let Some(info) = self.classes.get(name) {
+            let mut init_env: HashMap<String, Ty> = HashMap::new();
+            for (i, (n, t)) in info
+                .init_params
+                .iter()
+                .zip(info.init_args.iter())
+                .enumerate()
+            {
+                let pt = if Some(i) == info.init_vararg {
+                    Ty::List(Box::new(t.clone()))
+                } else if Some(i) == info.init_varkw {
+                    Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+                } else {
+                    t.clone()
+                };
+                init_env.insert(n.clone(), pt);
+            }
+            let lw = Lowerer {
+                env: &init_env,
+                funcs: self.funcs,
+                classes: self.classes,
+                modules: self.modules,
+            };
+            for (fname, expr) in &info.field_inits {
+                field_inits.push((fname.clone(), lw.lower_expr(expr)));
+            }
+        }
+        IrClassDef {
+            name: name.to_string(),
+            base: base.clone(),
+            is_dataclass,
+            docstring,
+            items,
+            field_inits,
+        }
+    }
+
     pub fn lower_stmt(&self, s: &Stmt) -> IrStmt {
         match s {
             Stmt::Assign { name, value } => IrStmt::Assign {
@@ -326,6 +542,20 @@ impl<'a> Lowerer<'a> {
                     msg: msg_e.map(|m| self.lower_expr(m)),
                 }
             }
+            Stmt::FuncDef {
+                name,
+                params,
+                body,
+                is_static,
+                is_property,
+            } => self.lower_func_def(s, name, params, body, *is_static, *is_property),
+            Stmt::ClassDef {
+                name,
+                base,
+                body,
+                is_dataclass,
+            } => IrStmt::ClassDef(self.lower_class_def(name, base, body, *is_dataclass)),
+            Stmt::Yield(e) => IrStmt::Yield(self.lower_expr(e)),
             _ => IrStmt::Legacy(s.clone()),
         }
     }
@@ -876,4 +1106,277 @@ mod tests {
             other => panic!("expected Match IR, got {:?}", other),
         }
     }
+    fn sample_class_info() -> ClassInfo {
+        use crate::types::{MethodDef, MethodInfo};
+        let init_def = MethodDef {
+            name: "__init__".to_string(),
+            params: vec!["self".to_string(), "x".to_string()],
+            defaults: vec![None, None],
+            vararg: None,
+            varkw: None,
+            kwonly: vec![false, false],
+            body: vec![],
+            is_property: false,
+        };
+        let scale_def = MethodDef {
+            name: "scale".to_string(),
+            params: vec!["v".to_string()],
+            defaults: vec![None],
+            vararg: None,
+            varkw: None,
+            kwonly: vec![false],
+            body: vec![],
+            is_property: false,
+        };
+        let mut methods = HashMap::new();
+        methods.insert(
+            "__init__".to_string(),
+            MethodInfo {
+                params: vec![Ty::Int],
+                ret: Ty::Unit,
+                mutates: false,
+                is_static: false,
+                is_property: false,
+                def: init_def,
+            },
+        );
+        methods.insert(
+            "scale".to_string(),
+            MethodInfo {
+                params: vec![Ty::Int],
+                ret: Ty::Int,
+                mutates: false,
+                is_static: true,
+                is_property: false,
+                def: scale_def,
+            },
+        );
+        ClassInfo {
+            name: "Point".to_string(),
+            base: Some("Base".to_string()),
+            field_order: vec!["x".to_string()],
+            fields: vec![("x".to_string(), Ty::Int)],
+            methods,
+            init_params: vec!["x".to_string()],
+            init_args: vec![Ty::Int],
+            init_defaults: vec![None],
+            init_vararg: None,
+            init_varkw: None,
+            init_kwonly: vec![false],
+            field_inits: vec![("x".to_string(), Expr::Int(3))],
+            own_methods: vec!["__init__".to_string(), "scale".to_string()],
+            consts: vec![],
+        }
+    }
+
+    #[test]
+    fn lowers_class_defs_methods_and_decorators() {
+        let (env, funcs, mut classes, modules) = empty_maps();
+        classes.insert("Point".to_string(), sample_class_info());
+        let lw = Lowerer {
+            env: &env,
+            funcs: &funcs,
+            classes: &classes,
+            modules: &modules,
+        };
+        let stmt = Stmt::ClassDef {
+            name: "Point".to_string(),
+            base: Some("Base".to_string()),
+            is_dataclass: true,
+            body: vec![
+                Stmt::ExprStmt(Expr::Str("Point doc".to_string())),
+                Stmt::AnnAssign {
+                    name: "x".to_string(),
+                    annot: "int".to_string(),
+                    default: Some(Expr::Int(3)),
+                },
+                Stmt::Assign {
+                    name: "K".to_string(),
+                    value: Expr::Int(7),
+                },
+                Stmt::FuncDef {
+                    name: "scale".to_string(),
+                    params: vec![Param {
+                        name: "v".to_string(),
+                        default: Some(Expr::Int(2)),
+                        vararg: false,
+                        varkw: false,
+                        kwonly: false,
+                    }],
+                    body: vec![Stmt::Return(Some(Expr::Bin {
+                        op: BinOp::Mul,
+                        l: Box::new(Expr::Name("v".to_string())),
+                        r: Box::new(Expr::Int(2)),
+                    }))],
+                    is_static: true,
+                    is_property: false,
+                },
+                Stmt::FuncDef {
+                    name: "__init__".to_string(),
+                    params: vec![
+                        Param {
+                            name: "self".to_string(),
+                            default: None,
+                            vararg: false,
+                            varkw: false,
+                            kwonly: false,
+                        },
+                        Param {
+                            name: "x".to_string(),
+                            default: None,
+                            vararg: false,
+                            varkw: false,
+                            kwonly: false,
+                        },
+                    ],
+                    body: vec![Stmt::AttrAssign {
+                        obj: Expr::Name("self".to_string()),
+                        attr: "x".to_string(),
+                        value: Expr::Name("x".to_string()),
+                    }],
+                    is_static: false,
+                    is_property: false,
+                },
+            ],
+        };
+        match lw.lower_stmt(&stmt) {
+            IrStmt::ClassDef(cd) => {
+                assert_eq!(cd.name, "Point");
+                assert_eq!(cd.base.as_deref(), Some("Base"));
+                assert!(cd.is_dataclass);
+                assert_eq!(cd.docstring.as_deref(), Some("Point doc"));
+                assert_eq!(cd.field_inits.len(), 1);
+                assert_eq!(cd.field_inits[0].0, "x");
+                assert!(matches!(&cd.field_inits[0].1.kind, IrExprKind::Int(3)));
+                let methods: Vec<&IrMethod> = cd
+                    .items
+                    .iter()
+                    .filter_map(|it| match it {
+                        IrClassItem::Method(m) => Some(m),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(methods.len(), 2);
+                let scale = methods
+                    .iter()
+                    .find(|m| m.name == "scale")
+                    .expect("scale method");
+                assert_eq!(scale.decorators, vec!["staticmethod".to_string()]);
+                assert!(scale.is_static);
+                assert_eq!(scale.params.len(), 1);
+                assert_eq!(scale.params[0].name, "v");
+                assert!(matches!(
+                    &scale.params[0].default,
+                    Some(IrExpr { kind: IrExprKind::Int(2), .. })
+                ));
+                match &scale.body[0] {
+                    IrStmt::Return(Some(e)) => {
+                        assert_eq!(e.ty, Ty::Int);
+                        assert!(matches!(
+                            &e.kind,
+                            IrExprKind::Bin { op: BinOp::Mul, .. }
+                        ));
+                    }
+                    other => panic!("expected Return IR, got {:?}", other),
+                }
+                let init = methods
+                    .iter()
+                    .find(|m| m.name == "__init__")
+                    .expect("__init__ method");
+                assert_eq!(init.body.len(), 1);
+                assert!(matches!(
+                    &init.body[0],
+                    IrStmt::Legacy(Stmt::AttrAssign { .. })
+                ));
+                assert!(cd
+                    .items
+                    .iter()
+                    .any(|it| matches!(it, IrClassItem::Const { name, .. } if name == "K")));
+            }
+            other => panic!("expected ClassDef IR, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lowers_lambda_expression_and_roundtrips() {
+        let (env, funcs, classes, modules) = empty_maps();
+        let lw = Lowerer {
+            env: &env,
+            funcs: &funcs,
+            classes: &classes,
+            modules: &modules,
+        };
+        let lam = Expr::Lambda {
+            params: vec!["x".to_string()],
+            body: Box::new(Expr::Bin {
+                op: BinOp::Add,
+                l: Box::new(Expr::Name("x".to_string())),
+                r: Box::new(Expr::Int(1)),
+            }),
+        };
+        let ir = lw.lower_expr(&lam);
+        assert_eq!(ir.ty, Ty::Lambda);
+        match &ir.kind {
+            IrExprKind::Lambda { params, body } => {
+                assert_eq!(params, &vec!["x".to_string()]);
+                assert!(matches!(&body.kind, IrExprKind::Legacy(_)));
+            }
+            other => panic!("expected Lambda IR, got {:?}", other),
+        }
+        let back = ir.to_ast().expect("lambda ast");
+        match back {
+            Expr::Lambda { params, body } => {
+                assert_eq!(params, vec!["x".to_string()]);
+                assert!(matches!(*body, Expr::Bin { .. }));
+            }
+            other => panic!("expected Expr::Lambda, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lowers_func_def_and_generator_yield() {
+        let (env, mut funcs, classes, modules) = empty_maps();
+        funcs.insert(
+            "gen".to_string(),
+            FuncSig {
+                params: vec![],
+                ret: Ty::List(Box::new(Ty::Int)),
+                param_names: vec![],
+                defaults: vec![],
+                vararg: None,
+                varkw: None,
+                kwonly: vec![],
+            },
+        );
+        let lw = Lowerer {
+            env: &env,
+            funcs: &funcs,
+            classes: &classes,
+            modules: &modules,
+        };
+        let stmt = Stmt::FuncDef {
+            name: "gen".to_string(),
+            params: vec![],
+            body: vec![Stmt::Yield(Expr::Int(1)), Stmt::Yield(Expr::Int(2))],
+            is_static: false,
+            is_property: false,
+        };
+        match lw.lower_stmt(&stmt) {
+            IrStmt::FuncDef(f) => {
+                assert_eq!(f.name, "gen");
+                assert!(f.is_generator);
+                assert_eq!(f.body.len(), 2);
+                assert!(matches!(
+                    &f.body[0],
+                    IrStmt::Yield(e) if matches!(&e.kind, IrExprKind::Int(1))
+                ));
+                assert!(matches!(
+                    &f.body[1],
+                    IrStmt::Yield(e) if matches!(&e.kind, IrExprKind::Int(2))
+                ));
+            }
+            other => panic!("expected FuncDef IR, got {:?}", other),
+        }
+    }
+
 }

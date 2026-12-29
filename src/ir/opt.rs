@@ -7,7 +7,9 @@
 use crate::ast::{BinOp, BoolOp, CmpOp, Stmt, UnOp};
 use crate::types::Ty;
 
-use super::{Callee, IrExceptHandler, IrExpr, IrExprKind, IrFStrPart, IrMatchCase, IrStmt};
+use super::{
+    Callee, IrClassItem, IrExceptHandler, IrExpr, IrExprKind, IrFStrPart, IrMatchCase, IrStmt,
+};
 
 /// أقصى طول نص ناتج من طيّ الدمج أو التكرار.
 const MAX_STR_LEN: usize = 64 * 1024;
@@ -585,6 +587,10 @@ pub fn optimize_expr(e: &IrExpr) -> IrExpr {
                 .map(|(k, v)| (optimize_expr(k), optimize_expr(v)))
                 .collect(),
         ),
+        IrExprKind::Lambda { params, body } => IrExprKind::Lambda {
+            params: params.clone(),
+            body: Box::new(optimize_expr(body)),
+        },
     };
     IrExpr { kind, ty }
 }
@@ -721,6 +727,21 @@ pub fn optimize_stmt(s: &IrStmt) -> Vec<IrStmt> {
             cond: optimize_expr(cond),
             msg: msg.as_ref().map(optimize_expr),
         }],
+        IrStmt::FuncDef(f) => {
+            let mut nf = f.clone();
+            nf.body = optimize_block_flat(&f.body);
+            vec![IrStmt::FuncDef(nf)]
+        }
+        IrStmt::ClassDef(cd) => {
+            let mut ncd = cd.clone();
+            for it in &mut ncd.items {
+                if let IrClassItem::Method(m) = it {
+                    m.body = optimize_block_flat(&m.body);
+                }
+            }
+            vec![IrStmt::ClassDef(ncd)]
+        }
+        IrStmt::Yield(e) => vec![IrStmt::Yield(optimize_expr(e))],
         IrStmt::Legacy(st) => vec![IrStmt::Legacy(st.clone())],
     }
 }
