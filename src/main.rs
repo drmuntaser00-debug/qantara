@@ -25,6 +25,8 @@ fn print_help() {
     println!("    --emit-dir <dir>  write a Cargo project (Cargo.toml + src/main.rs)");
     println!("    --json-diagnostics  print each error as one JSON object (alias: --error-format json)");
     println!("    --error-format <text|json>  choose plain diagnostics or JSON diagnostics");
+    println!("    --no-optimize  disable the IR optimizer (constant folding + dead code removal)");
+    println!("    --optimize <basic|off>  choose optimizer level (default: basic)");
     println!("    -j, --jobs <N>  convert modules in parallel with N worker threads (default: cores, max 8)");
     println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or set QANTARA_CACHE)");
     println!("    --cache-stats  print cache hit/miss counts to stderr");
@@ -57,6 +59,7 @@ fn main() {
     let mut jobs: Option<usize> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut cache_stats = false;
+    let mut optimize = true;
     let mut i = 1usize;
     while i < args.len() {
         let a = &args[i];
@@ -71,6 +74,33 @@ fn main() {
             i += 1;
         } else if a == "--cache-stats" {
             cache_stats = true;
+            i += 1;
+        } else if a == "--no-optimize" {
+            optimize = false;
+            i += 1;
+        } else if a == "--optimize" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --optimize needs 'basic' or 'off'");
+                process::exit(2);
+            }
+            match args[i + 1].as_str() {
+                "basic" | "on" | "default" => optimize = true,
+                "off" | "none" => optimize = false,
+                other => {
+                    eprintln!("error: unknown optimizer level '{}' (use basic or off)", other);
+                    process::exit(2);
+                }
+            }
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--optimize=") {
+            match v {
+                "basic" | "on" | "default" => optimize = true,
+                "off" | "none" => optimize = false,
+                other => {
+                    eprintln!("error: unknown optimizer level '{}' (use basic or off)", other);
+                    process::exit(2);
+                }
+            }
             i += 1;
         } else if a == "--jobs" || a == "-j" {
             if i + 1 >= args.len() {
@@ -191,6 +221,7 @@ fn main() {
     if cache_stats {
         opts.cache_stats = true;
     }
+    opts.optimize = optimize;
     if check_only {
         match qantara::check_all(&src) {
             Ok(()) => {
