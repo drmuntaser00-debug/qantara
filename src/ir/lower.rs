@@ -685,6 +685,7 @@ mod tests {
     fn lowers_try_handlers_with_types_and_error_var() {
         let (mut env, funcs, classes, modules) = empty_maps();
         env.insert("msg".to_string(), Ty::Str);
+        env.insert("e".to_string(), Ty::Str);
         let lw = Lowerer {
             env: &env,
             funcs: &funcs,
