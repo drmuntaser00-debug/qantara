@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Stmt, UnOp};
 use crate::types::{
-    collect_program, elem_type_of_iter, infer_ty, module_attr_ty, path_name, ClassInfo, FuncSig,
-    ModuleEnv, Ty,
+    collect_program, elem_type_of_iter, infer_ty, module_attr_ty, path_name, stmts_have_yield,
+    ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
 };
 
 #[derive(Clone)]
@@ -28,6 +28,10 @@ struct Gen {
     init_field_values: Option<HashMap<String, String>>,
     uses_try: bool,
     partials: HashMap<String, PartialDef>,
+    cur_def_class: Option<String>,
+    gen_buf: Option<String>,
+    gen_elem: Option<Ty>,
+    exc_stack: Vec<String>,
 }
 
 pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
@@ -47,6 +51,10 @@ pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
         init_field_values: None,
         uses_try: false,
         partials: HashMap::new(),
+        cur_def_class: None,
+        gen_buf: None,
+        gen_elem: None,
+        exc_stack: Vec::new(),
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -119,6 +127,10 @@ fn bin_sym(op: BinOp) -> &'static str {
     }
 }
 
+fn has_yield(stmts: &[Stmt]) -> bool {
+    stmts_have_yield(stmts)
+}
+
 fn always_returns(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match s {
@@ -128,7 +140,7 @@ fn always_returns(stmts: &[Stmt]) -> bool {
                     return true;
                 }
             }
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, .. } => {
                 if !handlers.is_empty()
                     && always_returns(body)
                     && handlers.iter().all(|h| always_returns(&h.body))
@@ -372,57 +384,135 @@ impl Gen {
         let mut mnames: Vec<String> = info.methods.keys().cloned().collect();
         mnames.sort();
         for mname in mnames {
-            let mi = info.methods.get(&mname).unwrap().clone();
-            let mut ps: Vec<String> = Vec::new();
-            if !mi.is_static {
-                let self_param = if mi.mutates { "&mut self" } else { "&self" };
-                ps.push(self_param.to_string());
+            let owner = if info.own_methods.iter().any(|x| x == &mname) {
+                info.name.clone()
+            } else {
+                let mut o = info.name.clone();
+                let mut cur = info.base.clone();
+                while let Some(b) = cur {
+                    if let Some(bi) = self.classes.get(&b).cloned() {
+                        if bi.own_methods.iter().any(|x| x == &mname) {
+                            o = b.clone();
+                            break;
+                        }
+                        cur = bi.base.clone();
+                    } else {
+                        break;
+                    }
+                }
+                o
+            };
+            let mi = self
+                .classes
+                .get(&owner)
+                .and_then(|ci| ci.methods.get(&mname))
+                .cloned()
+                .or_else(|| info.methods.get(&mname).cloned())
+                .unwrap();
+            self.gen_one_method(&info.name, &owner, &mname, &mi)?;
+        }
+        let mut ancestors: Vec<String> = Vec::new();
+        let mut cur = info.base.clone();
+        while let Some(b) = cur {
+            if ancestors.contains(&b) { break; }
+            ancestors.push(b.clone());
+            cur = self.classes.get(&b).and_then(|ci| ci.base.clone());
+        }
+        for anc in &ancestors {
+            if let Some(ai) = self.classes.get(anc).cloned() {
+                let mut am: Vec<String> = ai.own_methods.clone();
+                am.sort();
+                for m in am {
+                    if let Some(mi) = ai.methods.get(&m).cloned() {
+                        let alias = format!("__super_{}_{}", anc, m);
+                        self.gen_one_method(&info.name, anc, &alias, &mi)?;
+                    }
+                }
             }
-            for (n, t) in mi.def.params.iter().zip(mi.params.iter()) {
-                ps.push(format!("mut {}: {}", n, t.rust()));
-            }
-            self.line(&format!(
-                "fn {}({}) -> {} {{",
-                mname,
-                ps.join(", "),
-                mi.ret.rust()
-            ));
-            self.indent += 1;
-            let saved_env = std::mem::take(&mut self.env);
-            let saved_decl = std::mem::take(&mut self.declared);
-            let saved_ret = self.cur_ret.clone();
-            let saved_class = self.cur_class.clone();
-            let saved_inits = self.init_field_values.clone();
-            self.cur_ret = mi.ret.clone();
-            self.cur_class = Some(info.name.clone());
-            self.init_field_values = None;
-            if !mi.is_static {
-                self.env.insert("self".to_string(), Ty::Class(info.name.clone()));
-            }
-            for (n, t) in mi.def.params.iter().zip(mi.params.iter()) {
-                self.env.insert(n.clone(), t.clone());
-                self.declared.insert(n.clone());
-            }
-            if mi.ret != Ty::Unit && !always_returns(&mi.def.body) {
-                return Err(format!(
-                    "method '{}.{}' may finish without returning a value; add a return on every path",
-                    info.name, mname
-                ));
-            }
-            for s in &mi.def.body {
-                self.gen_stmt(s)?;
-            }
-            self.indent -= 1;
-            self.env = saved_env;
-            self.declared = saved_decl;
-            self.cur_ret = saved_ret;
-            self.cur_class = saved_class;
-            self.init_field_values = saved_inits;
-            self.line("}");
         }
         self.indent -= 1;
         self.line("}");
         self.indent -= 1;
+        Ok(())
+    }
+
+    fn gen_one_method(
+        &mut self,
+        struct_class: &str,
+        owner_class: &str,
+        emit_name: &str,
+        mi: &MethodInfo,
+    ) -> Result<(), String> {
+        let is_gen = has_yield(&mi.def.body);
+        let mut ps: Vec<String> = Vec::new();
+        if !mi.is_static {
+            let self_param = if mi.is_property {
+                "&self"
+            } else if mi.mutates {
+                "&mut self"
+            } else {
+                "&self"
+            };
+            ps.push(self_param.to_string());
+        }
+        for (n, t) in mi.def.params.iter().zip(mi.params.iter()) {
+            ps.push(format!("mut {}: {}", n, t.rust()));
+        }
+        self.line(&format!("fn {}({}) -> {} {{", emit_name, ps.join(", "), mi.ret.rust()));
+        self.indent += 1;
+        let saved_env = std::mem::take(&mut self.env);
+        let saved_decl = std::mem::take(&mut self.declared);
+        let saved_ret = self.cur_ret.clone();
+        let saved_class = self.cur_class.clone();
+        let saved_def = self.cur_def_class.clone();
+        let saved_inits = self.init_field_values.clone();
+        let saved_gen_buf = self.gen_buf.clone();
+        let saved_gen_elem = self.gen_elem.clone();
+        let saved_exc = std::mem::take(&mut self.exc_stack);
+        self.cur_ret = mi.ret.clone();
+        self.cur_class = Some(struct_class.to_string());
+        self.cur_def_class = Some(owner_class.to_string());
+        self.init_field_values = None;
+        if !mi.is_static {
+            self.env.insert("self".to_string(), Ty::Class(struct_class.to_string()));
+        }
+        for (n, t) in mi.def.params.iter().zip(mi.params.iter()) {
+            self.env.insert(n.clone(), t.clone());
+            self.declared.insert(n.clone());
+        }
+        if is_gen {
+            let elem = match &mi.ret {
+                Ty::List(inner) => (**inner).clone(),
+                _ => Ty::Int,
+            };
+            let buf = self.fresh("__gen");
+            self.line(&format!("let mut {}: Vec<{}> = Vec::new();", buf, elem.rust()));
+            self.gen_buf = Some(buf);
+            self.gen_elem = Some(elem);
+        } else if mi.ret != Ty::Unit && !always_returns(&mi.def.body) {
+            return Err(format!(
+                "method '{}.{}' may finish without returning a value; add a return on every path",
+                struct_class, emit_name
+            ));
+        }
+        for st in &mi.def.body {
+            self.gen_stmt(st)?;
+        }
+        if is_gen {
+            let buf = self.gen_buf.clone().unwrap_or_else(|| "__gen".to_string());
+            self.line(&format!("return {};", buf));
+        }
+        self.indent -= 1;
+        self.env = saved_env;
+        self.declared = saved_decl;
+        self.cur_ret = saved_ret;
+        self.cur_class = saved_class;
+        self.cur_def_class = saved_def;
+        self.init_field_values = saved_inits;
+        self.gen_buf = saved_gen_buf;
+        self.gen_elem = saved_gen_elem;
+        self.exc_stack = saved_exc;
+        self.line("}");
         Ok(())
     }
 
@@ -566,6 +656,9 @@ impl Gen {
                         .get(&cname)
                         .cloned()
                         .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                    if info.methods.get(attr).map(|m| m.is_property).unwrap_or(false) {
+                        return Err(format!("property '{}.{}' is read-only", cname, attr));
+                    }
                     let fty = info
                         .fields
                         .iter()
@@ -591,6 +684,9 @@ impl Gen {
                     .get(&cname)
                     .cloned()
                     .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                if info.methods.get(attr).map(|m| m.is_property).unwrap_or(false) {
+                    return Err(format!("property '{}.{}' is read-only", cname, attr));
+                }
                 let fty = info
                     .fields
                     .iter()
@@ -839,7 +935,8 @@ impl Gen {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| format!("missing signature for '{}'", name))?;
-                if sig.ret != Ty::Unit && !always_returns(body) {
+                let is_gen = has_yield(body);
+                if !is_gen && sig.ret != Ty::Unit && !always_returns(body) {
                     return Err(format!(
                         "function '{}' may finish without returning a value; add a return on every path",
                         name
@@ -855,23 +952,70 @@ impl Gen {
                 let saved_decl = std::mem::take(&mut self.declared);
                 let old_ret = self.cur_ret.clone();
                 let old_class = self.cur_class.clone();
+                let old_def = self.cur_def_class.clone();
+                let saved_gen_buf = self.gen_buf.clone();
+                let saved_gen_elem = self.gen_elem.clone();
+                let saved_exc = std::mem::take(&mut self.exc_stack);
                 self.cur_ret = sig.ret.clone();
                 self.cur_class = None;
+                self.cur_def_class = None;
                 for (n, t) in params.iter().zip(sig.params.iter()) {
                     self.env.insert(n.clone(), t.clone());
                     self.declared.insert(n.clone());
                 }
                 self.indent += 1;
-                for s in body {
-                    self.gen_stmt(s)?;
+                if is_gen {
+                    let elem = match &sig.ret {
+                        Ty::List(inner) => (**inner).clone(),
+                        _ => Ty::Int,
+                    };
+                    let buf = self.fresh("__gen");
+                    self.line(&format!("let mut {}: Vec<{}> = Vec::new();", buf, elem.rust()));
+                    self.gen_buf = Some(buf);
+                    self.gen_elem = Some(elem);
+                }
+                for st in body {
+                    self.gen_stmt(st)?;
+                }
+                if is_gen {
+                    let buf = self.gen_buf.clone().unwrap_or_else(|| "__gen".to_string());
+                    self.line(&format!("return {};", buf));
                 }
                 self.indent -= 1;
                 self.env = saved_env;
                 self.declared = saved_decl;
                 self.cur_ret = old_ret;
                 self.cur_class = old_class;
+                self.cur_def_class = old_def;
+                self.gen_buf = saved_gen_buf;
+                self.gen_elem = saved_gen_elem;
+                self.exc_stack = saved_exc;
                 self.line("}");
                 Ok(())
+            }
+            Stmt::Yield(e) => {
+                let buf = self
+                    .gen_buf
+                    .clone()
+                    .ok_or_else(|| "yield is only supported inside a function".to_string())?;
+                let elem = self
+                    .gen_elem
+                    .clone()
+                    .ok_or_else(|| "yield is only supported inside a generator function".to_string())?;
+                let t = self.expr_ty(e)?;
+                if t != elem {
+                    return Err(format!(
+                        "yield value has type {:?}, expected {:?}",
+                        t, elem
+                    ));
+                }
+                let raw = self.gen_expr(e)?;
+                let val = self.copy_val(&t, raw);
+                self.line(&format!("{}.push({});", buf, val));
+                Ok(())
+            }
+            Stmt::AnnAssign { .. } => {
+                Err("annotated assignment is only supported inside @dataclass classes".to_string())
             }
             Stmt::ClassDef { .. } => Err("classes can only be defined at module top level".to_string()),
             Stmt::Import { .. } | Stmt::FromImport { .. } => {
@@ -913,75 +1057,161 @@ impl Gen {
                 self.line("// pass");
                 Ok(())
             }
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, finally } => {
                 self.check_try_body(body, &HashSet::new())?;
+                for h in handlers {
+                    self.check_try_body(&h.body, &HashSet::new())?;
+                }
+                self.check_try_body(finally, &HashSet::new())?;
                 let tmp = self.fresh("__try");
                 self.line(&format!(
                     "let {} = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{",
                     tmp
                 ));
                 self.indent += 1;
-                for s in body {
-                    self.gen_stmt(s)?;
+                for st in body {
+                    self.gen_stmt(st)?;
                 }
                 self.indent -= 1;
                 self.line("}));");
-                let perr = self.fresh("__perr");
-                self.line(&format!("if let Err({}) = {} {{", perr, tmp));
-                self.indent += 1;
-                let qerr = self.fresh("__qerr");
-                self.line(&format!("let {} = __qerror_of(&{});", qerr, perr));
-                let mut first = true;
-                for h in handlers {
-                    let cond = match &h.kind {
-                        Some(k) => format!("__qmatch(&{}, \"{}\")", qerr, escape_str_lit(k)),
-                        None => "true".to_string(),
-                    };
-                    if first {
-                        self.line(&format!("if {} {{", cond));
-                        first = false;
-                    } else {
-                        self.line(&format!("}} else if {} {{", cond));
-                    }
+                let needs_finally = !finally.is_empty();
+                if needs_finally {
+                    let pend = self.fresh("__pending");
+                    self.line(&format!(
+                        "let mut {}: Option<Box<dyn std::any::Any + Send>> = None;",
+                        pend
+                    ));
+                    let perr = self.fresh("__perr");
+                    self.line(&format!("if let Err({}) = {} {{", perr, tmp));
                     self.indent += 1;
-                    if let Some(nm) = &h.name {
-                        self.env.insert(nm.clone(), Ty::Str);
-                        self.declared.insert(nm.clone());
-                        self.line(&format!(
-                            "let mut {}: String = {}.msg.clone();",
-                            nm, qerr
-                        ));
+                    let qerr = self.fresh("__qerr");
+                    self.line(&format!("let {} = __qerror_of(&{});", qerr, perr));
+                    let mut first = true;
+                    for h in handlers {
+                        let cond = if h.kinds.is_empty() {
+                            "true".to_string()
+                        } else {
+                            let parts: Vec<String> = h
+                                .kinds
+                                .iter()
+                                .map(|k| format!("__qmatch(&{}, \"{}\")", qerr, escape_str_lit(k)))
+                                .collect();
+                            format!("({})", parts.join(" || "))
+                        };
+                        if first {
+                            self.line(&format!("if {} {{", cond));
+                            first = false;
+                        } else {
+                            self.line(&format!("}} else if {} {{", cond));
+                        }
+                        self.indent += 1;
+                        self.exc_stack.push(qerr.clone());
+                        if let Some(nm) = &h.name {
+                            self.env.insert(nm.clone(), Ty::Str);
+                            self.declared.insert(nm.clone());
+                            self.line(&format!("let mut {}: String = {}.msg.clone();", nm, qerr));
+                        }
+                        for st in &h.body {
+                            self.gen_stmt(st)?;
+                        }
+                        self.exc_stack.pop();
+                        self.indent -= 1;
                     }
-                    for st in &h.body {
-                        self.gen_stmt(st)?;
+                    if !first {
+                        self.line("} else {");
+                        self.indent += 1;
+                        self.line(&format!("{} = Some({});", pend, perr));
+                        self.indent -= 1;
+                        self.line("}");
+                    } else {
+                        self.line(&format!("{} = Some({});", pend, perr));
                     }
                     self.indent -= 1;
-                }
-                if !first {
-                    self.line("} else {");
+                    self.line("}");
+                    for st in finally {
+                        self.gen_stmt(st)?;
+                    }
+                    let pp = self.fresh("__pend");
+                    self.line(&format!("if let Some({}) = {} {{", pp, pend));
                     self.indent += 1;
-                    self.line(&format!("std::panic::resume_unwind({});", perr));
+                    self.line(&format!("std::panic::resume_unwind({});", pp));
                     self.indent -= 1;
                     self.line("}");
                 } else {
-                    self.line(&format!("std::panic::resume_unwind({});", perr));
+                    let perr = self.fresh("__perr");
+                    self.line(&format!("if let Err({}) = {} {{", perr, tmp));
+                    self.indent += 1;
+                    let qerr = self.fresh("__qerr");
+                    self.line(&format!("let {} = __qerror_of(&{});", qerr, perr));
+                    let mut first = true;
+                    for h in handlers {
+                        let cond = if h.kinds.is_empty() {
+                            "true".to_string()
+                        } else {
+                            let parts: Vec<String> = h
+                                .kinds
+                                .iter()
+                                .map(|k| format!("__qmatch(&{}, \"{}\")", qerr, escape_str_lit(k)))
+                                .collect();
+                            format!("({})", parts.join(" || "))
+                        };
+                        if first {
+                            self.line(&format!("if {} {{", cond));
+                            first = false;
+                        } else {
+                            self.line(&format!("}} else if {} {{", cond));
+                        }
+                        self.indent += 1;
+                        self.exc_stack.push(qerr.clone());
+                        if let Some(nm) = &h.name {
+                            self.env.insert(nm.clone(), Ty::Str);
+                            self.declared.insert(nm.clone());
+                            self.line(&format!("let mut {}: String = {}.msg.clone();", nm, qerr));
+                        }
+                        for st in &h.body {
+                            self.gen_stmt(st)?;
+                        }
+                        self.exc_stack.pop();
+                        self.indent -= 1;
+                    }
+                    if !first {
+                        self.line("} else {");
+                        self.indent += 1;
+                        self.line(&format!("std::panic::resume_unwind({});", perr));
+                        self.indent -= 1;
+                        self.line("}");
+                    } else {
+                        self.line(&format!("std::panic::resume_unwind({});", perr));
+                    }
+                    self.indent -= 1;
+                    self.line("}");
                 }
-                self.indent -= 1;
-                self.line("}");
                 Ok(())
             }
             Stmt::Raise { kind, msg } => {
-                let mcode = match msg {
-                    Some(e) => {
-                        let t = self.expr_ty(e)?;
-                        if t != Ty::Str {
-                            return Err("raise message must be a string".to_string());
-                        }
-                        self.gen_expr(e)?
+                match kind {
+                    None => {
+                        let qerr = self
+                            .exc_stack
+                            .last()
+                            .cloned()
+                            .ok_or_else(|| "bare raise is only valid inside an except block".to_string())?;
+                        self.line(&format!("__qraise(&{}.kind, {}.msg.clone());", qerr, qerr));
                     }
-                    None => "String::new()".to_string(),
-                };
-                self.line(&format!("__qraise(\"{}\", {});", escape_str_lit(kind), mcode));
+                    Some(k) => {
+                        let mcode = match msg {
+                            Some(e) => {
+                                let t = self.expr_ty(e)?;
+                                if t != Ty::Str {
+                                    return Err("raise message must be a string".to_string());
+                                }
+                                self.gen_expr(e)?
+                            }
+                            None => "String::new()".to_string(),
+                        };
+                        self.line(&format!("__qraise(\"{}\", {});", escape_str_lit(k), mcode));
+                    }
+                }
                 Ok(())
             }
             Stmt::With { path, mode, as_name, body } => {
@@ -1085,12 +1315,14 @@ impl Gen {
                     }
                     self.check_try_body(body, &lv)?;
                 }
-                Stmt::Try { body, handlers } => {
+                Stmt::Try { body, handlers, finally } => {
                     self.check_try_body(body, local_vars)?;
                     for h in handlers {
                         self.check_try_body(&h.body, local_vars)?;
                     }
+                    self.check_try_body(finally, local_vars)?;
                 }
+                Stmt::Yield(_) | Stmt::AnnAssign { .. } => {}
                 Stmt::With { as_name, body, .. } => {
                     let mut lv = local_vars.clone();
                     lv.insert(as_name.clone());
@@ -2077,6 +2309,12 @@ impl Gen {
                             let ce = ce.clone();
                             return self.gen_expr(&ce);
                         }
+                        if let Some(m) = info.methods.get(name) {
+                            if m.is_property {
+                                return Ok(format!("self.{}()", name));
+                            }
+                            return Err(format!("'{}' is a method; call it with ()", name));
+                        }
                         if !info.fields.iter().any(|(n, _)| n == name) {
                             return Err(format!(
                                 "class '{}' has no attribute '{}'",
@@ -2099,6 +2337,13 @@ impl Gen {
                         {
                             let ce = ce.clone();
                             return self.gen_expr(&ce);
+                        }
+                        if let Some(m) = info.methods.get(name) {
+                            if m.is_property {
+                                let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
+                                return Ok(format!("({}).{}().{}()", o, borrow, name));
+                            }
+                            return Err(format!("'{}' is a method; call it with ()", name));
                         }
                         if !info.fields.iter().any(|(n, _)| n == name) {
                             return Err(format!(
@@ -2184,6 +2429,33 @@ impl Gen {
                 let rt = self.expr_ty(r)?;
                 let a = self.gen_expr(l)?;
                 let b = self.gen_expr(r)?;
+                if matches!(op, CmpOp::Eq | CmpOp::Ne) {
+                    if let (Ty::Class(c1), Ty::Class(c2)) = (&lt, &rt) {
+                        if c1 == c2 {
+                            let cname = c1.clone();
+                            if let Some(info) = self.classes.get(&cname).cloned() {
+                                if let Some(m) = info.methods.get("__eq__").cloned() {
+                                    let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
+                                    let call = format!("({}).{}().__eq(({}).clone())", a, borrow, b);
+                                    return if op == CmpOp::Ne {
+                                        Ok(format!("(!{})", call))
+                                    } else {
+                                        Ok(call)
+                                    };
+                                }
+                                let base = format!(
+                                    "std::rc::Rc::ptr_eq(&({}), &({}))",
+                                    a, b
+                                );
+                                return if op == CmpOp::Ne {
+                                    Ok(format!("(!{})", base))
+                                } else {
+                                    Ok(base)
+                                };
+                            }
+                        }
+                    }
+                }
                 if matches!(op, CmpOp::Eq | CmpOp::Ne)
                     && (lt == Ty::Json || rt == Ty::Json)
                 {
@@ -2623,6 +2895,68 @@ impl Gen {
         args: &[Expr],
         kwargs: &[(String, Expr)],
     ) -> Result<String, String> {
+        if let Expr::Call { name: sn, args: sa, kwargs: sk } = obj {
+            if sn == "super" && sa.is_empty() && sk.is_empty() {
+                let cur = self
+                    .cur_def_class
+                    .clone()
+                    .ok_or_else(|| "super() is only valid inside a class method".to_string())?;
+                let mut anc = self
+                    .classes
+                    .get(&cur)
+                    .and_then(|ci| ci.base.clone())
+                    .ok_or_else(|| "super() is only valid in a class that has a base class".to_string())?;
+                let mut found: Option<(String, MethodInfo)> = None;
+                let mut guard = 0usize;
+                while guard < 64 {
+                    guard += 1;
+                    let ai = match self.classes.get(&anc) {
+                        Some(x) => x.clone(),
+                        None => break,
+                    };
+                    if ai.own_methods.iter().any(|x| x == name) {
+                        if let Some(m) = ai.methods.get(name) {
+                            found = Some((anc.clone(), m.clone()));
+                            break;
+                        }
+                    }
+                    match &ai.base {
+                        Some(b) => anc = b.clone(),
+                        None => break,
+                    }
+                }
+                let (owner, m) = found.ok_or_else(|| {
+                    format!("super().{}() was not found in any base class", name)
+                })?;
+                if args.len() != m.params.len() {
+                    return Err(format!(
+                        "super().{}() expects {} argument(s), got {}",
+                        name,
+                        m.params.len(),
+                        args.len()
+                    ));
+                }
+                for (i, a) in args.iter().enumerate() {
+                    let at = self.expr_ty(a)?;
+                    if at != m.params[i] {
+                        return Err(format!(
+                            "argument {} to super().{}() has type {:?}, expected {:?}",
+                            i + 1,
+                            name,
+                            at,
+                            m.params[i]
+                        ));
+                    }
+                }
+                let parts = self.gen_args_typed(args, &m.params)?;
+                return Ok(format!(
+                    "self.__super_{}_{}({})",
+                    owner,
+                    name,
+                    parts.join(", ")
+                ));
+            }
+        }
         if let Some(path) = path_name(obj) {
             let full = format!("{}.{}", path, name);
             if let Some((module, symbol)) = self.modules.resolve_call(&full) {
@@ -2680,6 +3014,9 @@ impl Gen {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| format!("class '{}' has no method '{}'", cname, name))?;
+                if m.is_property {
+                    return Err(format!("'{}' is a property; use it without ()", name));
+                }
                 if args.len() != m.params.len() {
                     return Err(format!(
                         "method '{}' of class '{}' expects {} argument(s), got {}",

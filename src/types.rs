@@ -159,9 +159,10 @@ pub const SUPPORTED_MODULES: &[&str] = &[
     "string",
     "hashlib",
     "base64",
+    "dataclasses",
 ];
 
-pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64";
+pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses";
 
 impl ModuleEnv {
     pub fn add_import(&mut self, module: &str, alias: Option<&str>) -> Result<(), String> {
@@ -259,6 +260,7 @@ pub struct MethodDef {
     pub name: String,
     pub params: Vec<String>,
     pub body: Vec<Stmt>,
+    pub is_property: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +269,7 @@ pub struct MethodInfo {
     pub ret: Ty,
     pub mutates: bool,
     pub is_static: bool,
+    pub is_property: bool,
     pub def: MethodDef,
 }
 
@@ -301,6 +304,54 @@ pub fn path_name(e: &Expr) -> Option<String> {
             Some(p)
         }
         _ => None,
+    }
+}
+
+pub fn annotation_ty(annot: &str) -> Result<Ty, String> {
+    match annot {
+        "int" => Ok(Ty::Int),
+        "float" => Ok(Ty::Float),
+        "str" => Ok(Ty::Str),
+        "bool" => Ok(Ty::Bool),
+        other => Err(format!(
+            "unsupported type annotation '{}' (supported: int, float, str, bool)",
+            other
+        )),
+    }
+}
+
+fn find_super_method(
+    classes: &HashMap<String, ClassInfo>,
+    cname: &str,
+    mname: &str,
+) -> Result<(String, MethodInfo), String> {
+    let mut cur = classes
+        .get(cname)
+        .and_then(|i| i.base.clone())
+        .ok_or_else(|| "super() is only valid in a class that has a base class".to_string())?;
+    let mut guard = 0usize;
+    loop {
+        guard += 1;
+        if guard > 64 {
+            return Err("cyclic class inheritance".to_string());
+        }
+        let info = classes
+            .get(&cur)
+            .ok_or_else(|| format!("unknown class '{}'", cur))?;
+        if info.own_methods.iter().any(|x| x == mname) {
+            if let Some(m) = info.methods.get(mname) {
+                return Ok((cur, m.clone()));
+            }
+        }
+        match &info.base {
+            Some(b) => cur = b.clone(),
+            None => {
+                return Err(format!(
+                    "super().{}() was not found in any base class of '{}'",
+                    mname, cname
+                ))
+            }
+        }
     }
 }
 
@@ -869,6 +920,12 @@ pub fn infer_ty(
                     if let Some((_, t, _)) = info.consts.iter().find(|(cn, _, _)| cn == name) {
                         return Ok(t.clone());
                     }
+                    if let Some(m) = info.methods.get(name) {
+                        if m.is_property {
+                            return Ok(m.ret.clone());
+                        }
+                        return Err(format!("'{}' is a method; call it with ()", name));
+                    }
                     info.fields
                         .iter()
                         .find(|(n, _)| n == name)
@@ -897,6 +954,37 @@ pub fn infer_ty(
         }
         Expr::Call { name, args, kwargs } => call_ty(name, args, kwargs, env, funcs, classes, modules),
         Expr::MethodCall { obj, name, args, kwargs } => {
+            if let Expr::Call { name: sname, args: sargs, kwargs: skwargs } = &**obj {
+                if sname == "super" && sargs.is_empty() && skwargs.is_empty() {
+                    let cname = match env.get("self") {
+                        Some(Ty::Class(c)) => c.clone(),
+                        _ => return Err("super() is only valid inside a class method".to_string()),
+                    };
+                    let (_owner, m) = find_super_method(classes, &cname, name)?;
+                    no_kwargs(name, kwargs)?;
+                    if args.len() != m.params.len() {
+                        return Err(format!(
+                            "super().{}() expects {} argument(s), got {}",
+                            name,
+                            m.params.len(),
+                            args.len()
+                        ));
+                    }
+                    for (i, a) in args.iter().enumerate() {
+                        let at = infer_ty(a, env, funcs, classes, modules)?;
+                        if at != m.params[i] {
+                            return Err(format!(
+                                "argument {} to super().{}() has type {:?}, expected {:?}",
+                                i + 1,
+                                name,
+                                at,
+                                m.params[i]
+                            ));
+                        }
+                    }
+                    return Ok(m.ret.clone());
+                }
+            }
             if let Some(path) = path_name(obj) {
                 let full = format!("{}.{}", path, name);
                 if let Some((module, symbol)) = modules.resolve_call(&full) {
@@ -2115,6 +2203,9 @@ fn method_call_ty(
                 .methods
                 .get(name)
                 .ok_or_else(|| format!("class '{}' has no method '{}'", cname, name))?;
+            if m.is_property {
+                return Err(format!("'{}' is a property; use it without ()", name));
+            }
             no_kwargs(name, kwargs)?;
             if args.len() != m.params.len() {
                 return Err(format!(
@@ -2858,7 +2949,7 @@ impl<'a> Scan<'a> {
                 Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Pass => {}
                 Stmt::ExprStmt(e) => self.walk_expr(e, env),
                 Stmt::Import { .. } | Stmt::FromImport { .. } => {}
-                Stmt::Try { body, handlers } => {
+                Stmt::Try { body, handlers, finally } => {
                     let mut e1 = env.clone();
                     self.walk_stmts(body, &mut e1, class);
                     for h in handlers {
@@ -2868,10 +2959,21 @@ impl<'a> Scan<'a> {
                         }
                         self.walk_stmts(&h.body, &mut e2, class);
                     }
+                    let mut e3 = env.clone();
+                    self.walk_stmts(finally, &mut e3, class);
                 }
                 Stmt::Raise { msg, .. } => {
                     if let Some(m) = msg {
                         self.walk_expr(m, env);
+                    }
+                }
+                Stmt::Yield(e) => self.walk_expr(e, env),
+                Stmt::AnnAssign { name, annot, default } => {
+                    if let Some(d) = default {
+                        self.walk_expr(d, env);
+                    }
+                    if let Ok(t) = annotation_ty(annot) {
+                        env.insert(name.clone(), t);
                     }
                 }
                 Stmt::With { path, mode, as_name, body } => {
@@ -2889,6 +2991,173 @@ impl<'a> Scan<'a> {
     }
 }
 
+pub fn stmts_have_yield(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Yield(_) => return true,
+            Stmt::If { body, orelse, .. } => {
+                if stmts_have_yield(body) || stmts_have_yield(orelse) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if stmts_have_yield(body) { return true; }
+            }
+            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                if stmts_have_yield(body) { return true; }
+            }
+            Stmt::Try { body, handlers, finally } => {
+                if stmts_have_yield(body) || stmts_have_yield(finally) {
+                    return true;
+                }
+                for h in handlers {
+                    if stmts_have_yield(&h.body) { return true; }
+                }
+            }
+            Stmt::With { body, .. } => {
+                if stmts_have_yield(body) { return true; }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn stmts_have_return(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Return(_) => return true,
+            Stmt::If { body, orelse, .. } => {
+                if stmts_have_return(body) || stmts_have_return(orelse) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if stmts_have_return(body) { return true; }
+            }
+            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                if stmts_have_return(body) { return true; }
+            }
+            Stmt::Try { body, handlers, finally } => {
+                if stmts_have_return(body) || stmts_have_return(finally) {
+                    return true;
+                }
+                for h in handlers {
+                    if stmts_have_return(&h.body) { return true; }
+                }
+            }
+            Stmt::With { body, .. } => {
+                if stmts_have_return(body) { return true; }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn first_yield_ty(
+    stmts: &[Stmt],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Option<Ty> {
+    let mut e = env.clone();
+    for s in stmts {
+        match s {
+            Stmt::Yield(x) => {
+                if let Ok(t) = infer_ty(x, &e, funcs, classes, modules) {
+                    return Some(t);
+                }
+            }
+            Stmt::Assign { name, value } => {
+                if let Ok(t) = infer_ty(value, &e, funcs, classes, modules) {
+                    e.insert(name.clone(), t);
+                }
+            }
+            Stmt::TupleAssign { targets, value } => {
+                if let Ok(Ty::Tuple(ts)) = infer_ty(value, &e, funcs, classes, modules) {
+                    if ts.len() == targets.len() {
+                        for (n, t) in targets.iter().zip(ts.iter()) {
+                            e.insert(n.clone(), t.clone());
+                        }
+                    }
+                }
+            }
+            Stmt::AnnAssign { name, annot, .. } => {
+                if let Ok(t) = annotation_ty(annot) {
+                    e.insert(name.clone(), t);
+                }
+            }
+            Stmt::If { body, orelse, .. } => {
+                if let Some(t) = first_yield_ty(body, &e, funcs, classes, modules) {
+                    return Some(t);
+                }
+                if let Some(t) = first_yield_ty(orelse, &e, funcs, classes, modules) {
+                    return Some(t);
+                }
+            }
+            Stmt::While { body, .. } => {
+                if let Some(t) = first_yield_ty(body, &e, funcs, classes, modules) {
+                    return Some(t);
+                }
+            }
+            Stmt::ForRange { var, body, .. } => {
+                let mut e1 = e.clone();
+                e1.insert(var.clone(), Ty::Int);
+                if let Some(t) = first_yield_ty(body, &e1, funcs, classes, modules) {
+                    return Some(t);
+                }
+            }
+            Stmt::ForIn { vars, iter, body } => {
+                let mut e1 = e.clone();
+                if let Ok(it) = infer_ty(iter, &e, funcs, classes, modules) {
+                    if let Some(el) = elem_type_of_iter(&it) {
+                        if vars.len() == 1 {
+                            e1.insert(vars[0].clone(), el);
+                        } else if let Ty::Tuple(ts) = el {
+                            if ts.len() == vars.len() {
+                                for (n, t) in vars.iter().zip(ts.iter()) {
+                                    e1.insert(n.clone(), t.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(t) = first_yield_ty(body, &e1, funcs, classes, modules) {
+                    return Some(t);
+                }
+            }
+            Stmt::Try { body, handlers, finally } => {
+                if let Some(t) = first_yield_ty(body, &e, funcs, classes, modules) {
+                    return Some(t);
+                }
+                for h in handlers {
+                    let mut e2 = e.clone();
+                    if let Some(n) = &h.name {
+                        e2.insert(n.clone(), Ty::Str);
+                    }
+                    if let Some(t) = first_yield_ty(&h.body, &e2, funcs, classes, modules) {
+                        return Some(t);
+                    }
+                }
+                if let Some(t) = first_yield_ty(finally, &e, funcs, classes, modules) {
+                    return Some(t);
+                }
+            }
+            Stmt::With { as_name, body, .. } => {
+                let mut e1 = e.clone();
+                e1.insert(as_name.clone(), Ty::File);
+                if let Some(t) = first_yield_ty(body, &e1, funcs, classes, modules) {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn infer_return(
     body: &[Stmt],
     env: &HashMap<String, Ty>,
@@ -2896,6 +3165,10 @@ fn infer_return(
     classes: &HashMap<String, ClassInfo>,
     modules: &ModuleEnv,
 ) -> Ty {
+    if stmts_have_yield(body) {
+        let yt = first_yield_ty(body, env, funcs, classes, modules).unwrap_or(Ty::Int);
+        return Ty::List(Box::new(yt));
+    }
     let mut env2 = env.clone();
     let mut found: Option<Ty> = None;
     scan_return_stmts(body, &mut env2, funcs, classes, modules, &mut found);
@@ -2965,7 +3238,7 @@ fn scan_return_stmts(
                     }
                 }
             }
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, finally } => {
                 let mut e1 = env.clone();
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
                 for h in handlers {
@@ -2975,7 +3248,19 @@ fn scan_return_stmts(
                     }
                     scan_return_stmts(&h.body, &mut e2, funcs, classes, modules, found);
                 }
+                let mut e3 = env.clone();
+                scan_return_stmts(finally, &mut e3, funcs, classes, modules, found);
             }
+            Stmt::AnnAssign { name, annot, default } => {
+                if let Some(d) = default {
+                    if let Ok(t) = infer_ty(d, env, funcs, classes, modules) {
+                        env.insert(name.clone(), t);
+                    }
+                } else if let Ok(t) = annotation_ty(annot) {
+                    env.insert(name.clone(), t);
+                }
+            }
+            Stmt::Yield(_) => {}
             Stmt::With { as_name, body, .. } => {
                 let mut e1 = env.clone();
                 e1.insert(as_name.clone(), Ty::File);
@@ -3089,12 +3374,15 @@ fn method_mutates(
             }
             Stmt::Return(Some(e)) => expr_mutates(e, self_class, known),
             Stmt::ExprStmt(e) => expr_mutates(e, self_class, known),
-            Stmt::Try { body, handlers } => {
+            Stmt::Try { body, handlers, finally } => {
                 body.iter().any(|x| stmt_mutates(x, self_class, known))
                     || handlers.iter().any(|h| {
                         h.body.iter().any(|x| stmt_mutates(x, self_class, known))
                     })
+                    || finally.iter().any(|x| stmt_mutates(x, self_class, known))
             }
+            Stmt::AnnAssign { default: Some(e), .. } => expr_mutates(e, self_class, known),
+            Stmt::Yield(e) => expr_mutates(e, self_class, known),
             Stmt::With { body, .. } => body.iter().any(|x| stmt_mutates(x, self_class, known)),
             Stmt::Assert(e) => expr_mutates(e, self_class, known),
             _ => false,
@@ -3186,20 +3474,32 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
 
     // 2. Raw function defs and class defs
     let mut raw_funcs: Vec<(String, Vec<String>, Vec<Stmt>)> = Vec::new();
-    let mut raw_classes: Vec<(String, Option<String>, Vec<Stmt>)> = Vec::new();
+    let mut raw_classes: Vec<(String, Option<String>, Vec<Stmt>, bool)> = Vec::new();
     for s in stmts {
         match s {
-            Stmt::FuncDef { name, params, body, is_static } => {
+            Stmt::FuncDef { name, params, body, is_static, is_property } => {
                 if *is_static {
                     return Err(format!(
                         "@staticmethod is only supported inside a class (found on '{}')",
                         name
                     ));
                 }
+                if *is_property {
+                    return Err(format!(
+                        "@property is only supported on class methods (found on '{}')",
+                        name
+                    ));
+                }
+                if stmts_have_yield(body) && stmts_have_return(body) {
+                    return Err(format!(
+                        "function '{}': return inside a generator is not supported",
+                        name
+                    ));
+                }
                 raw_funcs.push((name.clone(), params.clone(), body.clone()));
             }
-            Stmt::ClassDef { name, base, body } => {
-                raw_classes.push((name.clone(), base.clone(), body.clone()));
+            Stmt::ClassDef { name, base, body, is_dataclass } => {
+                raw_classes.push((name.clone(), base.clone(), body.clone(), *is_dataclass));
             }
             _ => {}
         }
@@ -3208,7 +3508,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
     // 3. Parse raw classes
     let mut parsed: HashMap<String, RawClass> = HashMap::new();
     let mut class_names: Vec<String> = Vec::new();
-    for (cname, base, body) in &raw_classes {
+    for (cname, base, body, is_dc) in &raw_classes {
         let mut rc = RawClass {
             name: cname.clone(),
             base: base.clone(),
@@ -3222,14 +3522,56 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         };
         for st in body {
             match st {
-                Stmt::FuncDef { name, params, body, is_static } => {
+                Stmt::FuncDef { name, params, body, is_static, is_property } => {
+                    if name == "__init__" && *is_property {
+                        return Err(format!("class '{}': __init__ cannot be a property", cname));
+                    }
+                    if *is_property {
+                        if params.len() != 1 || params[0] != "self" {
+                            return Err(format!(
+                                "property '{}.{}' must take only self (no extra parameters)",
+                                cname, name
+                            ));
+                        }
+                        rc.methods.push(MethodDef {
+                            name: name.clone(),
+                            params: Vec::new(),
+                            body: body.clone(),
+                            is_property: true,
+                        });
+                        continue;
+                    }
                     if *is_static {
+                        if stmts_have_yield(body) && stmts_have_return(body) {
+                            return Err(format!(
+                                "method '{}.{}': return inside a generator is not supported",
+                                cname, name
+                            ));
+                        }
                         rc.static_methods.push(MethodDef {
                             name: name.clone(),
                             params: params.clone(),
                             body: body.clone(),
+                            is_property: false,
                         });
                         continue;
+                    }
+                    if name != "__init__" {
+                        if name.starts_with("__") && name.ends_with("__") {
+                            let allowed = name == "__str__" || name == "__repr__" || name == "__eq__";
+                            if !allowed {
+                                return Err(format!(
+                                    "class '{}': special method '{}' is not supported (supported: __init__, __str__, __repr__, __eq__)",
+                                    cname, name
+                                ));
+                            }
+                        }
+                        if name == "__eq__" && params.len() != 2 {
+                            return Err(format!(
+                                "class '{}': __eq__ must take (self, other)",
+                                cname
+                            ));
+                        }
                     }
                     if name == "__init__" {
                         if params.is_empty() || params[0] != "self" {
@@ -3281,16 +3623,46 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                                 cname, name
                             ));
                         }
+                        if stmts_have_yield(body) && stmts_have_return(body) {
+                            return Err(format!(
+                                "method '{}.{}': return inside a generator is not supported",
+                                cname, name
+                            ));
+                        }
                         rc.methods.push(MethodDef {
                             name: name.clone(),
                             params: params[1..].to_vec(),
                             body: body.clone(),
+                            is_property: false,
                         });
                     }
                 }
                 Stmt::Pass => {}
                 Stmt::Assign { name: kname, value } => {
                     rc.consts.push((kname.clone(), value.clone()));
+                }
+                Stmt::AnnAssign { name: fname, annot, default } => {
+                    if !*is_dc {
+                        return Err(format!(
+                            "class '{}': annotated field '{}: {}' is only supported in @dataclass classes",
+                            cname, fname, annot
+                        ));
+                    }
+                    if default.is_some() {
+                        return Err(format!(
+                            "class '{}': dataclass field '{}' defaults are not supported yet",
+                            cname, fname
+                        ));
+                    }
+                    annotation_ty(annot)?;
+                    if rc.init_own {
+                        return Err(format!(
+                            "class '{}': @dataclass cannot combine automatic fields with a manual __init__",
+                            cname
+                        ));
+                    }
+                    rc.init_params.push(fname.clone());
+                    rc.init_inits.push((fname.clone(), Expr::Name(fname.clone())));
                 }
                 _ => {
                     return Err(format!(
@@ -3299,6 +3671,15 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     ))
                 }
             }
+        }
+        if *is_dc {
+            if rc.init_own {
+                return Err(format!(
+                    "class '{}': @dataclass cannot be combined with a manual __init__",
+                    cname
+                ));
+            }
+            rc.init_own = true;
         }
         parsed.insert(cname.clone(), rc);
         class_names.push(cname.clone());
@@ -3446,6 +3827,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     ret: Ty::Unit,
                     mutates: false,
                     is_static: false,
+                    is_property: m.is_property,
                     def: m.clone(),
                 },
             );
@@ -3459,6 +3841,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     ret: Ty::Unit,
                     mutates: false,
                     is_static: true,
+                    is_property: false,
                     def: m.clone(),
                 },
             );
@@ -3630,6 +4013,9 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     .get(mname)
                     .map(|m| m.is_static)
                     .unwrap_or(false);
+                if mname == "__eq__" && ptypes.len() == 1 {
+                    ptypes[0] = Ty::Class(cname.clone());
+                }
                 let mut menv: HashMap<String, Ty> = HashMap::new();
                 if !is_static {
                     menv.insert("self".to_string(), Ty::Class(cname.clone()));
@@ -3637,7 +4023,10 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 for (n, t) in def.params.iter().zip(ptypes.iter()) {
                     menv.insert(n.clone(), t.clone());
                 }
-                let ret = infer_return(&def.body, &menv, &funcs_prev, &working, &modules);
+                let mut ret = infer_return(&def.body, &menv, &funcs_prev, &working, &modules);
+                if mname == "__eq__" {
+                    ret = Ty::Bool;
+                }
                 let mutates = method_mutates(&def.body, cname, &working);
                 if let Some(mi) = info.methods.get_mut(mname) {
                     mi.params = ptypes;

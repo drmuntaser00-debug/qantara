@@ -7,6 +7,8 @@ use crate::lexer;
 use crate::parser;
 use crate::types::SUPPORTED_MODULES;
 
+fn canon_module(name: &str) -> String { name.replace('.', "__") }
+
 fn parse_source(src: &str, path: &Path) -> Result<Vec<Stmt>, String> {
     let (toks, lines) = lexer::tokenize_with_lines(src)
         .map_err(|e| format!("{}: {}", path.display(), e))?;
@@ -53,7 +55,7 @@ fn collect_locals(body: &[Stmt], params: &[String]) -> Vec<String> {
                     out.push(as_name.clone());
                     walk(body, out);
                 }
-                Stmt::Try { body, handlers } => {
+                Stmt::Try { body, handlers, finally } => {
                     walk(body, out);
                     for h in handlers {
                         if let Some(n) = &h.name {
@@ -61,7 +63,9 @@ fn collect_locals(body: &[Stmt], params: &[String]) -> Vec<String> {
                         }
                         walk(&h.body, out);
                     }
+                    walk(finally, out);
                 }
+                Stmt::AnnAssign { name, .. } => out.push(name.clone()),
                 Stmt::FuncDef { name, .. } => out.push(name.clone()),
                 _ => {}
             }
@@ -92,21 +96,33 @@ impl Xform {
     }
 
     fn mod_attr(&self, e: &Expr) -> Option<(String, String)> {
-        match e {
-            Expr::Name(n) => self
-                .mod_aliases
-                .get(n)
-                .map(|m| (m.clone(), String::new())),
-            Expr::Attr { obj, name } => self.mod_attr(obj).map(|(m, p)| {
-                let np = if p.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{}.{}", p, name)
-                };
-                (m, np)
-            }),
-            _ => None,
+        fn pname(e: &Expr) -> Option<String> {
+            match e {
+                Expr::Name(n) => Some(n.clone()),
+                Expr::Attr { obj, name } => {
+                    let mut p = pname(obj)?;
+                    p.push('.');
+                    p.push_str(name);
+                    Some(p)
+                }
+                _ => None,
+            }
         }
+        let path = pname(e)?;
+        let mut best: Option<(&String, &String)> = None;
+        for (k, v) in &self.mod_aliases {
+            let matches = path == *k
+                || (path.starts_with(k.as_str())
+                    && path.as_bytes().get(k.len()).map(|b| *b == b'.').unwrap_or(false));
+            if matches {
+                if best.map(|(bk, _)| bk.len() < k.len()).unwrap_or(true) {
+                    best = Some((k, v));
+                }
+            }
+        }
+        let (k, v) = best?;
+        let rest = if path == *k { "" } else { &path[k.len() + 1..] };
+        Some((v.clone(), rest.to_string()))
     }
 
     fn expr(&self, e: &Expr) -> Expr {
@@ -344,10 +360,8 @@ impl Xform {
                     params,
                     body,
                     is_static,
+                    is_property,
                 } => {
-                    if *is_static && self.names.is_empty() {
-                        // top-level check is done in types; keep as is
-                    }
                     let mut child = self.clone();
                     for l in collect_locals(body, params) {
                         child.shadow.push(l);
@@ -357,9 +371,10 @@ impl Xform {
                         params: params.clone(),
                         body: child.stmts(body),
                         is_static: *is_static,
+                        is_property: *is_property,
                     });
                 }
-                Stmt::ClassDef { name, base, body } => {
+                Stmt::ClassDef { name, base, body, is_dataclass } => {
                     let mut child = self.clone();
                     child.shadow.push("self".to_string());
                     let mut nb = Vec::new();
@@ -370,6 +385,7 @@ impl Xform {
                                 params,
                                 body: mbody,
                                 is_static,
+                                is_property,
                             } => {
                                 let mut mc = child.clone();
                                 for l in collect_locals(mbody, params) {
@@ -380,12 +396,20 @@ impl Xform {
                                     params: params.clone(),
                                     body: mc.stmts(mbody),
                                     is_static: *is_static,
+                                    is_property: *is_property,
                                 });
                             }
                             Stmt::Assign { name: cn, value } => {
                                 nb.push(Stmt::Assign {
                                     name: cn.clone(),
                                     value: child.expr(value),
+                                });
+                            }
+                            Stmt::AnnAssign { name: an, annot, default } => {
+                                nb.push(Stmt::AnnAssign {
+                                    name: an.clone(),
+                                    annot: annot.clone(),
+                                    default: default.as_ref().map(|d| child.expr(d)),
                                 });
                             }
                             other => nb.push(other.clone()),
@@ -397,11 +421,12 @@ impl Xform {
                             .as_ref()
                             .map(|b| self.name_map(b).unwrap_or_else(|| b.clone())),
                         body: nb,
+                        is_dataclass: *is_dataclass,
                     });
                 }
                 Stmt::Return(e) => out.push(Stmt::Return(e.as_ref().map(|x| self.expr(x)))),
                 Stmt::ExprStmt(e) => out.push(Stmt::ExprStmt(self.expr(e))),
-                Stmt::Try { body, handlers } => out.push(Stmt::Try {
+                Stmt::Try { body, handlers, finally } => out.push(Stmt::Try {
                     body: self.stmts(body),
                     handlers: handlers
                         .iter()
@@ -411,12 +436,13 @@ impl Xform {
                                 child.shadow.push(n.clone());
                             }
                             ExceptHandler {
-                                kind: h.kind.clone(),
+                                kinds: h.kinds.clone(),
                                 name: h.name.clone(),
                                 body: child.stmts(&h.body),
                             }
                         })
                         .collect(),
+                    finally: self.stmts(finally),
                 }),
                 Stmt::With {
                     path,
@@ -437,6 +463,12 @@ impl Xform {
                     kind: kind.clone(),
                     msg: msg.as_ref().map(|m| self.expr(m)),
                 }),
+                Stmt::Yield(e) => out.push(Stmt::Yield(self.expr(e))),
+                Stmt::AnnAssign { name, annot, default } => out.push(Stmt::AnnAssign {
+                    name: name.clone(),
+                    annot: annot.clone(),
+                    default: default.as_ref().map(|d| self.expr(d)),
+                }),
                 Stmt::Break | Stmt::Continue | Stmt::Pass | Stmt::Assert(_) => match s {
                     Stmt::Assert(e) => out.push(Stmt::Assert(self.expr(e))),
                     _ => out.push(s.clone()),
@@ -455,34 +487,46 @@ struct Loader<'a> {
 
 impl<'a> Loader<'a> {
     fn local_file(&self, module: &str) -> Option<std::path::PathBuf> {
-        if module.contains('.') || is_stdlib(module) {
+        if is_stdlib(module) {
             return None;
         }
-        let f = self.base_dir.join(format!("{}.py", module));
-        if f.is_file() {
-            Some(f)
-        } else {
-            None
+        let parts: Vec<&str> = module.split('.').collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return None;
         }
+        let mut p = self.base_dir.to_path_buf();
+        for part in &parts {
+            p.push(part);
+        }
+        let py = p.with_extension("py");
+        if py.is_file() {
+            return Some(py);
+        }
+        let init = p.join("__init__.py");
+        if init.is_file() {
+            return Some(init);
+        }
+        None
     }
 
     fn load_module(&mut self, name: &str) -> Result<Vec<Stmt>, String> {
-        if self.cache.contains_key(name) {
+        let key = canon_module(name);
+        if self.cache.contains_key(&key) {
             return Ok(Vec::new());
         }
-        if self.loading.iter().any(|x| x == name) {
+        if self.loading.iter().any(|x| x == &key) {
             return Err(format!("circular local import involving '{}'", name));
         }
         let file = self
-            .base_dir
-            .join(format!("{}.py", name));
+            .local_file(name)
+            .ok_or_else(|| format!("cannot find local module '{}'", name))?;
         let src = fs::read_to_string(&file)
             .map_err(|e| format!("cannot read local module '{}': {}", name, e))?;
         let stmts = parse_source(&src, &file)?;
-        self.loading.push(name.to_string());
-        let out = self.transform_module(name, &stmts, false)?;
+        self.loading.push(key.clone());
+        let out = self.transform_module(&key, &stmts, false)?;
         self.loading.pop();
-        self.cache.insert(name.to_string(), out.clone());
+        self.cache.insert(key, out.clone());
         Ok(out)
     }
 
@@ -501,20 +545,45 @@ impl<'a> Loader<'a> {
                 Stmt::Import { module, alias } => {
                     if self.local_file(module).is_some() {
                         local_modules.insert(module.clone());
+                        let canon = canon_module(module);
                         let key = alias.clone().unwrap_or_else(|| module.clone());
-                        mod_aliases.insert(key, module.clone());
+                        mod_aliases.insert(key, canon);
                         let dep = self.load_module(module)?;
                         deps.extend(dep);
                     }
                 }
                 Stmt::FromImport { module, names: imported } => {
-                    if self.local_file(module).is_some() {
+                    let is_pkg_dir = self.local_file(module).is_some();
+                    let mut submodule_handled = false;
+                    for (n, al) in imported {
+                        let child = format!("{}.{}", module, n);
+                        if self.local_file(&child).is_some() {
+                            submodule_handled = true;
+                            local_modules.insert(child.clone());
+                            let dep = self.load_module(&child)?;
+                            deps.extend(dep);
+                            let local = al.clone().unwrap_or_else(|| n.clone());
+                            mod_aliases.insert(local, canon_module(&child));
+                        }
+                    }
+                    if submodule_handled {
+                        local_modules.insert(module.clone());
+                        for (n, al) in imported {
+                            let child = format!("{}.{}", module, n);
+                            if self.local_file(&child).is_none() && is_pkg_dir {
+                                let local = al.clone().unwrap_or_else(|| n.clone());
+                                names.insert(local, format!("{}__{}", canon_module(module), n));
+                            }
+                        }
+                        continue;
+                    }
+                    if is_pkg_dir {
                         local_modules.insert(module.clone());
                         let dep = self.load_module(module)?;
                         deps.extend(dep);
                         for (n, al) in imported {
                             let local = al.clone().unwrap_or_else(|| n.clone());
-                            names.insert(local, format!("{}__{}", module, n));
+                            names.insert(local, format!("{}__{}", canon_module(module), n));
                         }
                     }
                 }

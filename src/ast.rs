@@ -43,7 +43,7 @@ pub enum FStrPart {
 
 #[derive(Debug, Clone)]
 pub struct ExceptHandler {
-    pub kind: Option<String>,
+    pub kinds: Vec<String>,
     pub name: Option<String>,
     pub body: Vec<Stmt>,
 }
@@ -99,11 +99,18 @@ pub enum Stmt {
         params: Vec<String>,
         body: Vec<Stmt>,
         is_static: bool,
+        is_property: bool,
     },
     ClassDef {
         name: String,
         base: Option<String>,
         body: Vec<Stmt>,
+        is_dataclass: bool,
+    },
+    AnnAssign {
+        name: String,
+        annot: String,
+        default: Option<Expr>,
     },
     Return(Option<Expr>),
     ExprStmt(Expr),
@@ -121,11 +128,13 @@ pub enum Stmt {
     Try {
         body: Vec<Stmt>,
         handlers: Vec<ExceptHandler>,
+        finally: Vec<Stmt>,
     },
     Raise {
-        kind: String,
+        kind: Option<String>,
         msg: Option<Expr>,
     },
+    Yield(Expr),
     With {
         path: Expr,
         mode: Option<Expr>,
