@@ -1,0 +1,36 @@
+name: apply-patch15
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply
+        run: |
+          python3 - <<'PYEOF'
+          import base64, lzma, glob, json, os
+          data = b''.join(open(p, 'rb').read().strip() for p in sorted(glob.glob('patch15/*.b64')))
+          obj = json.loads(lzma.decompress(base64.b64decode(data)).decode())
+          if obj.get("diff"):
+              with open('/tmp/change.patch', 'w', encoding='utf-8') as f:
+                  f.write(obj["diff"])
+          for path in obj.get("deletes", []):
+              if os.path.exists(path):
+                  os.remove(path)
+          PYEOF
+          if [ -s /tmp/change.patch ]; then
+            git apply --whitespace=nowarn /tmp/change.patch || patch -p1 --forward < /tmp/change.patch
+          fi
+          rm -rf patch15
+          git rm -f .github/workflows/apply-patch15.yml
+          git config user.name "qantara-bot"
+          git config user.email "drmuntaser00@icloud.com"
+          git add -A
+          git commit -m "feat: v0.5 stdlib (csv dict, json indent, itertools, pathlib, os.path), docs, examples, 0.5.0"
+          git push
