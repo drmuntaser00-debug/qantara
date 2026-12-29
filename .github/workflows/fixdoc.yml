@@ -1,0 +1,22 @@
+name: fixdoc
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fix README example
+        run: python3 scripts/_fixdoc.py
+      - name: Commit
+        run: |
+          git config user.email "drmuntaser00@icloud.com"
+          git config user.name "Muntaser"
+          git add README.md
+          git commit -m "README: fix diagnostics example command"
+          git push
