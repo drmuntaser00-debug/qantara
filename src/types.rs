@@ -3,6 +3,28 @@ use std::collections::HashMap;
 use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Stmt, UnOp};
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum ArgDefault {
+    Str(String),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArgSpec {
+    pub name: String,
+    pub ty: Ty,
+    pub default: Option<ArgDefault>,
+    pub flag: bool,
+    pub positional: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ArgInfo {
+    pub specs: Vec<ArgSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Ty {
     Int,
     Float,
@@ -30,6 +52,8 @@ pub enum Ty {
     Hash,
     Environ,
     Stderr,
+    ArgParser(ArgInfo),
+    Args(ArgInfo),
 }
 
 impl Ty {
@@ -70,6 +94,8 @@ impl Ty {
             Ty::Hash => "QHash".to_string(),
             Ty::Environ => "QEnv".to_string(),
             Ty::Stderr => "QStderr".to_string(),
+            Ty::ArgParser(_) => "QArgParser".to_string(),
+            Ty::Args(_) => "QArgs".to_string(),
         }
     }
 
@@ -160,9 +186,10 @@ pub const SUPPORTED_MODULES: &[&str] = &[
     "hashlib",
     "base64",
     "dataclasses",
+    "argparse",
 ];
 
-pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses";
+pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse";
 
 impl ModuleEnv {
     pub fn add_import(&mut self, module: &str, alias: Option<&str>) -> Result<(), String> {
@@ -318,6 +345,86 @@ pub fn annotation_ty(annot: &str) -> Result<Ty, String> {
             other
         )),
     }
+}
+
+pub fn parse_arg_spec(args: &[Expr], kwargs: &[(String, Expr)]) -> Result<ArgSpec, String> {
+    if args.is_empty() {
+        return Err("add_argument() needs an argument name".to_string());
+    }
+    let raw_name = match &args[0] {
+        Expr::Str(s) => s.clone(),
+        _ => return Err("add_argument() name must be a string literal".to_string()),
+    };
+    let positional = !raw_name.starts_with('-');
+    let name = raw_name.trim_start_matches('-').to_string();
+    if name.is_empty() || name.contains('-') {
+        return Err(format!("unsupported argument name '{}'", raw_name));
+    }
+    let mut ty: Option<Ty> = None;
+    let mut default: Option<ArgDefault> = None;
+    let mut flag = false;
+    for (k, v) in kwargs {
+        match k.as_str() {
+            "type" => {
+                let tname = match v {
+                    Expr::Name(n) => n.clone(),
+                    _ => return Err("add_argument(type=...) must be int, str, float or bool".to_string()),
+                };
+                ty = Some(match tname.as_str() {
+                    "int" => Ty::Int,
+                    "str" => Ty::Str,
+                    "float" => Ty::Float,
+                    "bool" => Ty::Bool,
+                    _ => return Err(format!("unsupported add_argument type '{}'", tname)),
+                });
+            }
+            "default" => {
+                default = Some(match v {
+                    Expr::Str(x) => ArgDefault::Str(x.clone()),
+                    Expr::Int(n) => ArgDefault::Int(*n),
+                    Expr::Float(f) => ArgDefault::Float(*f),
+                    Expr::Bool(b) => ArgDefault::Bool(*b),
+                    _ => return Err("add_argument(default=...) must be a literal".to_string()),
+                });
+            }
+            "action" => {
+                match v {
+                    Expr::Str(s) if s == "store_true" => flag = true,
+                    _ => return Err("add_argument(action=...) only supports "store_true"".to_string()),
+                }
+            }
+            other => return Err(format!("add_argument() keyword '{}' is not supported", other)),
+        }
+    }
+    if flag && ty.is_none() {
+        ty = Some(Ty::Bool);
+    }
+    if ty.is_none() {
+        if let Some(d) = &default {
+            ty = Some(match d {
+                ArgDefault::Str(_) => Ty::Str,
+                ArgDefault::Int(_) => Ty::Int,
+                ArgDefault::Float(_) => Ty::Float,
+                ArgDefault::Bool(_) => Ty::Bool,
+            });
+        } else {
+            ty = Some(Ty::Str);
+        }
+    }
+    let t = ty.unwrap();
+    if let Some(d) = &default {
+        let ok = matches!(
+            (&t, d),
+            (Ty::Str, ArgDefault::Str(_))
+                | (Ty::Int, ArgDefault::Int(_))
+                | (Ty::Float, ArgDefault::Float(_))
+                | (Ty::Bool, ArgDefault::Bool(_))
+        );
+        if !ok {
+            return Err(format!("add_argument default does not match type for '{}'", name));
+        }
+    }
+    Ok(ArgSpec { name, ty: t, default, flag, positional })
 }
 
 fn find_super_method(
@@ -931,6 +1038,13 @@ pub fn infer_ty(
                         .find(|(n, _)| n == name)
                         .map(|(_, t)| t.clone())
                         .ok_or_else(|| format!("class '{}' has no attribute '{}'", cname, name))
+                }
+                Ty::Args(info) => {
+                    if let Some(sp) = info.specs.iter().find(|sp| sp.name == name) {
+                        Ok(sp.ty.clone())
+                    } else {
+                        Err(format!("unknown argument '{}'", name))
+                    }
                 }
                 Ty::Path => match name.as_str() {
                     "name" | "suffix" | "stem" => Ok(Ty::Str),
@@ -1683,6 +1797,16 @@ pub fn module_call_ty(
                 _ => Err(format!("statistics.{}() is not supported yet", symbol)),
             }
         }
+        "argparse" => {
+            no_kwargs(&format!("argparse.{}", symbol), kwargs)?;
+            match symbol {
+                "ArgumentParser" => {
+                    need_args("ArgumentParser", args, 0)?;
+                    Ok(Ty::ArgParser(ArgInfo::default()))
+                }
+                _ => Err(format!("argparse.{}() is not supported yet", symbol)),
+            }
+        }
         "hashlib" => {
             no_kwargs(&format!("hashlib.{}", symbol), kwargs)?;
             match symbol {
@@ -2217,6 +2341,25 @@ fn method_call_ty(
                 ));
             }
             Ok(m.ret.clone())
+        }
+        Ty::ArgParser(info) => match name {
+            "add_argument" => {
+                let _ = parse_arg_spec(args, kwargs)?;
+                Ok(Ty::Unit)
+            }
+            "parse_args" => {
+                no_kwargs("parse_args", kwargs)?;
+                need_args("parse_args", args, 0)?;
+                Ok(Ty::Args(info.clone()))
+            }
+            _ => Err(format!("method '{}' is not supported on ArgumentParser", name)),
+        },
+        Ty::Args(info) => {
+            if let Some(sp) = info.specs.iter().find(|sp| sp.name == name) {
+                Ok(sp.ty.clone())
+            } else {
+                Err(format!("unknown argument '{}'", name))
+            }
         }
         Ty::Json => match name {
             "get" => {
@@ -2947,7 +3090,22 @@ impl<'a> Scan<'a> {
                 }
                 Stmt::Return(Some(e)) => self.walk_expr(e, env),
                 Stmt::Return(None) | Stmt::Break | Stmt::Continue | Stmt::Pass => {}
-                Stmt::ExprStmt(e) => self.walk_expr(e, env),
+                Stmt::ExprStmt(e) => {
+                    if let Expr::MethodCall { obj, name, args, kwargs } = e {
+                        if name == "add_argument" {
+                            if let Expr::Name(pvar) = &**obj {
+                                if let Some(Ty::ArgParser(info)) = env.get(pvar).cloned() {
+                                    if let Ok(sp) = parse_arg_spec(args, kwargs) {
+                                        let mut ni = info.clone();
+                                        ni.specs.push(sp);
+                                        env.insert(pvar.clone(), Ty::ArgParser(ni));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.walk_expr(e, env);
+                }
                 Stmt::Import { .. } | Stmt::FromImport { .. } => {}
                 Stmt::Try { body, handlers, finally } => {
                     let mut e1 = env.clone();

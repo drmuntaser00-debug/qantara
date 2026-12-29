@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Stmt, UnOp};
 use crate::types::{
     collect_program, elem_type_of_iter, infer_ty, module_attr_ty, path_name, stmts_have_yield,
-    ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
+    ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
 };
 
 #[derive(Clone)]
@@ -1637,6 +1637,19 @@ impl Gen {
     }
 
     fn gen_expr_stmt(&mut self, e: &Expr) -> Result<(), String> {
+        if let Expr::MethodCall { obj, name, args, kwargs } = e {
+            if name == "add_argument" {
+                if let Expr::Name(pvar) = &**obj {
+                    if let Some(Ty::ArgParser(info)) = self.env.get(pvar).cloned() {
+                        let sp = crate::types::parse_arg_spec(args, kwargs)?;
+                        let mut ni = info.clone();
+                        ni.specs.push(sp);
+                        self.env.insert(pvar.clone(), Ty::ArgParser(ni));
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if let Expr::Call { name, args, kwargs } = e {
             if name == "print" {
                 let mut parts = Vec::new();
@@ -2353,6 +2366,19 @@ impl Gen {
                         }
                         Ok(format!("({}).borrow().{}.clone()", o, name))
                     }
+                    Ty::Args(info) => {
+                        if let Some(sp) = info.specs.iter().find(|sp| sp.name == name) {
+                            let m = match sp.ty {
+                                Ty::Int => "get_int",
+                                Ty::Float => "get_float",
+                                Ty::Bool => "get_bool",
+                                _ => "get_str",
+                            };
+                            Ok(format!("({}).{}(\"{}\")", o, m, name))
+                        } else {
+                            Err(format!("unknown argument '{}'", name))
+                        }
+                    }
                     Ty::Path => match name.as_str() {
                         "name" => Ok(format!("({}).name()", o)),
                         "suffix" => Ok(format!("({}).suffix()", o)),
@@ -2436,7 +2462,7 @@ impl Gen {
                             if let Some(info) = self.classes.get(&cname).cloned() {
                                 if let Some(m) = info.methods.get("__eq__").cloned() {
                                     let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
-                                    let call = format!("({}).{}().__eq(({}).clone())", a, borrow, b);
+                                    let call = format!("({}).{}().__eq__(({}).clone())", a, borrow, b);
                                     return if op == CmpOp::Ne {
                                         Ok(format!("(!{})", call))
                                     } else {
@@ -3078,6 +3104,45 @@ impl Gen {
                     }
                     "close" => Ok(format!("({}).close()", o)),
                     _ => Err(format!("method '{}' is not supported on files", name)),
+                }
+            }
+            Ty::ArgParser(info) => {
+                match name {
+                    "parse_args" => {
+                        let mut parts: Vec<String> = Vec::new();
+                        for sp in &info.specs {
+                            let kind = match sp.ty {
+                                Ty::Int => "int",
+                                Ty::Float => "float",
+                                Ty::Bool => "bool",
+                                _ => "str",
+                            };
+                            let dflt = match &sp.default {
+                                Some(ArgDefault::Str(x)) => x.clone(),
+                                Some(ArgDefault::Int(n)) => n.to_string(),
+                                Some(ArgDefault::Float(f)) => format!("{:?}", f),
+                                Some(ArgDefault::Bool(b)) => if *b { "1".to_string() } else { "0".to_string() },
+                                None => match sp.ty {
+                                    Ty::Int => "0".to_string(),
+                                    Ty::Float => "0.0".to_string(),
+                                    Ty::Bool => "0".to_string(),
+                                    _ => String::new(),
+                                },
+                            };
+                            parts.push(format!(
+                                "QArgSpec::new(\"{}\", \"{}\", \"{}\", {}, {})",
+                                sp.name,
+                                kind,
+                                escape_str_lit(&dflt),
+                                sp.flag,
+                                sp.positional
+                            ));
+                        }
+                        let o = self.gen_expr(obj)?;
+                        let _ = o;
+                        Ok(format!("QArgs::parse(&[{}])", parts.join(", ")))
+                    }
+                    _ => Err(format!("method '{}' is not supported on ArgumentParser", name)),
                 }
             }
             Ty::Json => {
@@ -4081,6 +4146,10 @@ impl Gen {
                     _ => Err(format!("statistics.{} is not supported", symbol)),
                 }
             }
+            "argparse" => match symbol {
+                "ArgumentParser" => Ok("QArgParser::new()".to_string()),
+                _ => Err(format!("argparse.{} is not supported", symbol)),
+            },
             "hashlib" => match symbol {
                 "sha256" => {
                     let a = self.gen_expr(&args[0])?;
@@ -5964,5 +6033,64 @@ fn __qaccumulate<T: Clone + std::ops::Add<Output = T>>(v: &[T]) -> Vec<T> {
         out.push(acc.clone());
     }
     out
+}
+
+// ---------------- argparse ----------------
+struct QArgParser;
+impl QArgParser { fn new() -> QArgParser { QArgParser } }
+#[derive(Clone)]
+struct QArgSpec { name: String, kind: String, default: String, flag: bool, positional: bool }
+impl QArgSpec {
+    fn new(name: &str, kind: &str, default: &str, flag: bool, positional: bool) -> QArgSpec {
+        QArgSpec { name: name.to_string(), kind: kind.to_string(), default: default.to_string(), flag, positional }
+    }
+}
+struct QArgs { values: HashMap<String, String> }
+impl QArgs {
+    fn parse(specs: &[QArgSpec]) -> QArgs {
+        let argv: Vec<String> = std::env::args().skip(1).collect();
+        let mut values: HashMap<String, String> = HashMap::new();
+        for sp in specs { values.insert(sp.name.clone(), sp.default.clone()); }
+        let mut pos_idx = 0usize;
+        let mut i = 0usize;
+        while i < argv.len() {
+            let a = argv[i].clone();
+            if a.starts_with("--") {
+                let body = &a[2..];
+                let (key, inline) = match body.find('=') {
+                    Some(k) => (&body[..k], Some(body[k + 1..].to_string())),
+                    None => (body, None),
+                };
+                if let Some(sp) = specs.iter().find(|sp| !sp.positional && sp.name == key) {
+                    if sp.flag {
+                        values.insert(sp.name.clone(), "1".to_string());
+                    } else if let Some(v) = inline {
+                        values.insert(sp.name.clone(), v);
+                    } else if i + 1 < argv.len() {
+                        i += 1;
+                        values.insert(sp.name.clone(), argv[i].clone());
+                    }
+                }
+            } else {
+                let pos: Vec<&QArgSpec> = specs.iter().filter(|sp| sp.positional).collect();
+                if pos_idx < pos.len() {
+                    values.insert(pos[pos_idx].name.clone(), a.clone());
+                    pos_idx += 1;
+                }
+            }
+            i += 1;
+        }
+        QArgs { values }
+    }
+    fn get_str(&self, k: &str) -> String { self.values.get(k).cloned().unwrap_or_default() }
+    fn get_int(&self, k: &str) -> i64 {
+        self.values.get(k).map(|s| s.trim().parse::<i64>().unwrap_or_else(|_| __qraise("ValueError", format!("invalid int value for {}", k)))).unwrap_or(0)
+    }
+    fn get_float(&self, k: &str) -> f64 {
+        self.values.get(k).map(|s| s.trim().parse::<f64>().unwrap_or_else(|_| __qraise("ValueError", format!("invalid float value for {}", k)))).unwrap_or(0.0)
+    }
+    fn get_bool(&self, k: &str) -> bool {
+        self.values.get(k).map(|s| s == "1" || s == "true" || s == "True").unwrap_or(false)
+    }
 }
 "##;
