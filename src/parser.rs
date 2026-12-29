@@ -168,11 +168,33 @@ impl Parser {
             }
             Token::Name(n) => {
                 self.next();
-                if self.at(&Token::LParen) || self.at(&Token::LBracket) {
-                    return Err(
-                        "class and sequence patterns are not supported; use literals, names, _ or '1 | 2'"
-                            .to_string(),
-                    );
+                if self.at(&Token::LParen) {
+                    self.next();
+                    let mut fields: Vec<(String, Pattern)> = Vec::new();
+                    while !self.at(&Token::RParen) {
+                        if self.at(&Token::Comma) {
+                            self.next();
+                            continue;
+                        }
+                        if self.at(&Token::Star) {
+                            return Err("star patterns are not supported".to_string());
+                        }
+                        let fname = self.expect_name()?;
+                        if !self.at(&Token::Assign) {
+                            return Err(
+                                "class patterns only support keyword fields like Point(x=0)"
+                                    .to_string(),
+                            );
+                        }
+                        self.next();
+                        let pat = self.parse_pattern()?;
+                        fields.push((fname, pat));
+                        if self.at(&Token::Comma) {
+                            self.next();
+                        }
+                    }
+                    self.expect(&Token::RParen)?;
+                    return Ok(Pattern::Class { name: n, fields });
                 }
                 if self.at(&Token::Dot) {
                     return Err(
@@ -202,6 +224,10 @@ impl Parser {
                 self.next();
                 Ok(Pattern::Bool(false))
             }
+            Token::KwNone => {
+                self.next();
+                Ok(Pattern::None)
+            }
             Token::Minus => {
                 self.next();
                 match self.peek().clone() {
@@ -219,11 +245,34 @@ impl Parser {
                     )),
                 }
             }
-            Token::LBracket | Token::LParen | Token::LBrace => Err(
-                "class and sequence patterns are not supported; use literals, names, _ or '1 | 2'"
+            Token::LBracket | Token::LParen => {
+                let close = if self.at(&Token::LBracket) {
+                    Token::RBracket
+                } else {
+                    Token::RParen
+                };
+                self.next();
+                let mut items: Vec<Pattern> = Vec::new();
+                while !self.at(&close) {
+                    if self.at(&Token::Comma) {
+                        self.next();
+                        continue;
+                    }
+                    if self.at(&Token::Star) {
+                        return Err("star patterns are not supported".to_string());
+                    }
+                    items.push(self.parse_pattern()?);
+                    if self.at(&Token::Comma) {
+                        self.next();
+                    }
+                }
+                self.expect(&close)?;
+                Ok(Pattern::Seq(items))
+            }
+            Token::LBrace => Err(
+                "mapping patterns are not supported; use literals, sequences, class patterns, names, _ or '1 | 2'"
                     .to_string(),
             ),
-            Token::KwNone => Err("None patterns are not supported".to_string()),
             other => Err(format!(
                 "unsupported match pattern starting with {:?}",
                 other
@@ -235,7 +284,12 @@ impl Parser {
         let mut params: Vec<Param> = Vec::new();
         let mut seen_default = false;
         let mut seen_star = false;
+        let mut kwonly_mode = false;
+        let mut seen_varkw = false;
         while !self.at(&Token::RParen) {
+            if seen_varkw {
+                return Err("**kwargs must be the last parameter".to_string());
+            }
             if self.at(&Token::Slash) {
                 self.next();
                 if self.at(&Token::Comma) {
@@ -245,19 +299,66 @@ impl Parser {
                 break;
             }
             if self.at(&Token::Pow) {
-                return Err("**kwargs is not supported yet".to_string());
+                self.next();
+                let name = self.expect_name()?;
+                params.push(Param {
+                    name,
+                    default: None,
+                    vararg: false,
+                    varkw: true,
+                    kwonly: true,
+                });
+                seen_varkw = true;
+                if self.at(&Token::Comma) {
+                    self.next();
+                }
+                continue;
             }
-            let mut vararg = false;
             if self.at(&Token::Star) {
                 self.next();
-                if self.at(&Token::Comma) || self.at(&Token::RParen) {
-                    return Err("bare '*' keyword-only parameters are not supported".to_string());
+                if self.at(&Token::Comma) {
+                    self.next();
+                    if seen_star {
+                        return Err("only one *args parameter is allowed".to_string());
+                    }
+                    seen_star = true;
+                    kwonly_mode = true;
+                    continue;
+                }
+                if self.at(&Token::RParen) {
+                    if seen_star {
+                        return Err("only one *args parameter is allowed".to_string());
+                    }
+                    seen_star = true;
+                    kwonly_mode = true;
+                    break;
                 }
                 if seen_star {
                     return Err("only one *args parameter is allowed".to_string());
                 }
                 seen_star = true;
-                vararg = true;
+                let name = self.expect_name()?;
+                if self.at(&Token::Colon) {
+                    self.next();
+                    self.skip_annotation()?;
+                }
+                if self.at(&Token::Assign) {
+                    return Err("*args cannot have a default value".to_string());
+                }
+                params.push(Param {
+                    name,
+                    default: None,
+                    vararg: true,
+                    varkw: false,
+                    kwonly: false,
+                });
+                kwonly_mode = true;
+                if self.at(&Token::Comma) {
+                    self.next();
+                } else {
+                    break;
+                }
+                continue;
             }
             let name = self.expect_name()?;
             if self.at(&Token::Colon) {
@@ -265,37 +366,37 @@ impl Parser {
                 self.skip_annotation()?;
             }
             let default = if self.at(&Token::Assign) {
-                if vararg {
-                    return Err("*args cannot have a default value".to_string());
-                }
                 self.next();
-                let e = self.parse_expr()?;
-                Some(e)
+                Some(self.parse_expr()?)
             } else {
                 None
             };
-            if vararg {
+            if !kwonly_mode {
                 if default.is_some() {
-                    return Err("*args cannot have a default value".to_string());
+                    seen_default = true;
+                } else if seen_default {
+                    return Err(
+                        "non-default argument follows default argument".to_string(),
+                    );
                 }
-            } else if default.is_some() {
-                seen_default = true;
-            } else if seen_default {
-                return Err(
-                    "non-default argument follows default argument".to_string(),
-                );
             }
-            params.push(Param { name, default, vararg });
+            params.push(Param {
+                name,
+                default,
+                vararg: false,
+                varkw: false,
+                kwonly: kwonly_mode,
+            });
             if self.at(&Token::Comma) {
                 self.next();
             } else {
                 break;
             }
         }
-        if seen_star {
+        if seen_varkw {
             if let Some(last) = params.last() {
-                if !last.vararg {
-                    return Err("*args must be the last parameter".to_string());
+                if !last.varkw {
+                    return Err("**kwargs must be the last parameter".to_string());
                 }
             }
         }
@@ -464,7 +565,7 @@ impl Parser {
                     }
                     if patterns.len() > 1 {
                         for p in &patterns {
-                            if let Pattern::Capture(_) = p {
+                            if parser_pattern_has_capture(p) {
                                 return Err(
                                     "OR patterns may only contain literals or _".to_string(),
                                 );
@@ -700,6 +801,19 @@ impl Parser {
                     return Err("finally outside try is not valid".to_string());
                 }
                 Ok(Stmt::Try { body, handlers, orelse, finally })
+            }
+            Token::KwAssert => {
+                self.next();
+                let cond = self.parse_expr()?;
+                let cond = if self.at(&Token::Comma) {
+                    self.next();
+                    let msg = self.parse_expr()?;
+                    Expr::Tuple(vec![cond, msg])
+                } else {
+                    cond
+                };
+                self.expect(&Token::Newline)?;
+                Ok(Stmt::Assert(cond))
             }
             Token::KwRaise => {
                 self.next();
@@ -1467,4 +1581,13 @@ fn parse_fstring(content: &str) -> Result<Expr, String> {
         parts.push(FStrPart::Lit(lit));
     }
     Ok(Expr::FStr(parts))
+}
+
+fn parser_pattern_has_capture(p: &Pattern) -> bool {
+    match p {
+        Pattern::Capture(_) => true,
+        Pattern::Seq(ps) => ps.iter().any(parser_pattern_has_capture),
+        Pattern::Class { fields, .. } => fields.iter().any(|(_, q)| parser_pattern_has_capture(q)),
+        _ => false,
+    }
 }

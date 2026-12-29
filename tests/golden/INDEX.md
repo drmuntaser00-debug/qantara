@@ -69,3 +69,7 @@
 64_try_else 7517724ceb3d90e7 32
 multifile a1e7a632138c9210 12
 package_demo c0ef1ca76c4c388d 18
+65_method_defaults 5a05b329c05c95e5 32
+66_kwargs 184dc76dd709e164 39
+67_match_patterns aec4f462e41f8532 23
+68_assert_raise b7a18a46b9cf9f8b 38

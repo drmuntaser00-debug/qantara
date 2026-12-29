@@ -56,6 +56,8 @@ pub struct Param {
     pub name: String,
     pub default: Option<Expr>,
     pub vararg: bool,
+    pub varkw: bool,
+    pub kwonly: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -66,6 +68,12 @@ pub enum Pattern {
     Float(f64),
     Str(String),
     Bool(bool),
+    None,
+    Seq(Vec<Pattern>),
+    Class {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+    },
 }
 
 #[derive(Debug, Clone)]

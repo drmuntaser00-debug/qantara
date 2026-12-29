@@ -169,6 +169,8 @@ pub struct FuncSig {
     pub param_names: Vec<String>,
     pub defaults: Vec<Option<DefVal>>,
     pub vararg: Option<usize>,
+    pub varkw: Option<usize>,
+    pub kwonly: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -299,6 +301,10 @@ impl ModuleEnv {
 pub struct MethodDef {
     pub name: String,
     pub params: Vec<String>,
+    pub defaults: Vec<Option<DefVal>>,
+    pub vararg: Option<usize>,
+    pub varkw: Option<usize>,
+    pub kwonly: Vec<bool>,
     pub body: Vec<Stmt>,
     pub is_property: bool,
 }
@@ -322,6 +328,10 @@ pub struct ClassInfo {
     pub methods: HashMap<String, MethodInfo>,
     pub init_params: Vec<String>,
     pub init_args: Vec<Ty>,
+    pub init_defaults: Vec<Option<DefVal>>,
+    pub init_vararg: Option<usize>,
+    pub init_varkw: Option<usize>,
+    pub init_kwonly: Vec<bool>,
     pub field_inits: Vec<(String, Expr)>,
     pub own_methods: Vec<String>,
     pub consts: Vec<(String, Ty, Expr)>,
@@ -565,14 +575,25 @@ pub fn def_val_to_expr(d: &DefVal) -> Expr {
     }
 }
 
-pub struct BoundCall {
-    pub fixed: Vec<Expr>,
-    pub extras: Vec<Expr>,
+pub enum BoundArg {
+    One(Expr),
+    Many(Vec<Expr>),
+    Kw(Vec<(String, Expr)>, Ty),
 }
 
-pub fn bind_user_call(
-    name: &str,
-    sig: &FuncSig,
+pub struct BoundCall {
+    pub slots: Vec<BoundArg>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bind_call(
+    ctx: &str,
+    param_names: &[String],
+    params: &[Ty],
+    defaults: &[Option<DefVal>],
+    vararg: Option<usize>,
+    varkw: Option<usize>,
+    kwonly: &[bool],
     args: &[Expr],
     kwargs: &[(String, Expr)],
     env: &HashMap<String, Ty>,
@@ -580,88 +601,128 @@ pub fn bind_user_call(
     classes: &HashMap<String, ClassInfo>,
     modules: &ModuleEnv,
 ) -> Result<BoundCall, String> {
-    let vararg = sig.vararg;
-    let fixed_n = if vararg.is_some() {
-        sig.params.len().saturating_sub(1)
-    } else {
-        sig.params.len()
-    };
-    let mut slots: Vec<Option<Expr>> = vec![None; fixed_n];
+    let n = params.len();
+    let is_kwonly = |i: usize| kwonly.get(i).copied().unwrap_or(false);
+    let mut slots: Vec<Option<Expr>> = vec![None; n];
     let mut extras: Vec<Expr> = Vec::new();
-    for (i, a) in args.iter().enumerate() {
-        if i < fixed_n {
-            slots[i] = Some(a.clone());
+    let mut kw_pairs: Vec<(String, Expr)> = Vec::new();
+    let mut i_arg = 0usize;
+    for a in args {
+        while i_arg < n
+            && (Some(i_arg) == vararg || Some(i_arg) == varkw || is_kwonly(i_arg))
+        {
+            i_arg += 1;
+        }
+        if i_arg < n {
+            slots[i_arg] = Some(a.clone());
+            i_arg += 1;
         } else if vararg.is_some() {
             extras.push(a.clone());
         } else {
+            let fixed_n = (0..n)
+                .filter(|i| Some(*i) != vararg && Some(*i) != varkw && !is_kwonly(*i))
+                .count();
             return Err(format!(
-                "function '{}' expects at most {} argument(s), got {}",
-                name,
+                "{} expects at most {} argument(s), got {}",
+                ctx,
                 fixed_n,
                 args.len()
             ));
         }
     }
     for (k, v) in kwargs {
-        if let Some(j) = sig.param_names.iter().take(fixed_n).position(|n| n == k) {
+        let found = (0..n).find(|i| {
+            Some(*i) != vararg
+                && Some(*i) != varkw
+                && param_names.get(*i).map(|x| x == k).unwrap_or(false)
+        });
+        if let Some(j) = found {
             if slots[j].is_some() {
                 return Err(format!(
-                    "function '{}': multiple values for argument '{}'",
-                    name, k
+                    "{}: multiple values for argument '{}'",
+                    ctx, k
                 ));
             }
             slots[j] = Some(v.clone());
+        } else if varkw.is_some() {
+            kw_pairs.push((k.clone(), v.clone()));
         } else {
-            let is_var = match vararg {
-                Some(vi) => sig.param_names.get(vi).map(|n| n == k).unwrap_or(false),
-                None => false,
-            };
-            if is_var {
-                return Err(format!("function '{}': cannot pass *{} by keyword", name, k));
-            }
             return Err(format!(
-                "function '{}' got an unexpected keyword argument '{}'",
-                name, k
+                "{} got an unexpected keyword argument '{}'",
+                ctx, k
             ));
         }
     }
-    let mut fixed: Vec<Expr> = Vec::new();
-    for j in 0..fixed_n {
-        let e = match &slots[j] {
+    let mut out: Vec<BoundArg> = Vec::with_capacity(n);
+    for i in 0..n {
+        if Some(i) == vararg {
+            out.push(BoundArg::Many(extras.clone()));
+            continue;
+        }
+        if Some(i) == varkw {
+            let mut kt: Option<Ty> = None;
+            for (_, v) in &kw_pairs {
+                let t = infer_ty(v, env, funcs, classes, modules)?;
+                match &kt {
+                    Some(prev) if *prev != t => {
+                        return Err(format!(
+                            "{}: **kwargs values must share one type, got {:?} and {:?}",
+                            ctx, prev, t
+                        ));
+                    }
+                    _ => kt = Some(t),
+                }
+            }
+            let kt = kt.unwrap_or_else(|| params[i].clone());
+            if kt != params[i] {
+                return Err(format!(
+                    "{}: **kwargs values have type {:?}, expected {:?}",
+                    ctx, kt, params[i]
+                ));
+            }
+            out.push(BoundArg::Kw(kw_pairs.clone(), kt));
+            continue;
+        }
+        let e = match &slots[i] {
             Some(e) => e.clone(),
             None => {
-                if let Some(Some(d)) = sig.defaults.get(j) {
+                if let Some(Some(d)) = defaults.get(i) {
                     def_val_to_expr(d)
+                } else if is_kwonly(i) {
+                    return Err(format!(
+                        "{} is missing required keyword-only argument '{}'",
+                        ctx, param_names[i]
+                    ));
                 } else {
                     return Err(format!(
-                        "function '{}' is missing required argument '{}'",
-                        name, sig.param_names[j]
+                        "{} is missing required argument '{}'",
+                        ctx, param_names[i]
                     ));
                 }
             }
         };
         let t = infer_ty(&e, env, funcs, classes, modules)?;
-        if t != sig.params[j] {
+        if t != params[i] {
             return Err(format!(
-                "argument '{}' to function '{}' has type {:?}, expected {:?}",
-                sig.param_names[j], name, t, sig.params[j]
+                "argument '{}' to {} has type {:?}, expected {:?}",
+                param_names[i], ctx, t, params[i]
             ));
         }
-        fixed.push(e);
+        out.push(BoundArg::One(e));
     }
     if let Some(vi) = vararg {
-        let vt = &sig.params[vi];
+        let vt = &params[vi];
         for a in &extras {
             let t = infer_ty(a, env, funcs, classes, modules)?;
             if t != *vt {
                 return Err(format!(
-                    "extra argument to function '{}' has type {:?}, expected {:?} (all *{} values must share one type)",
-                    name, t, vt, sig.param_names[vi]
+                    "extra argument to {} has type {:?}, expected {:?} (all *{} values must share one type)",
+                    ctx, t, vt, param_names[vi]
                 ));
             }
         }
     }
-    Ok(BoundCall { fixed, extras })
+    Ok(BoundCall { slots: out })
 }
 
 fn key_fn_ty(
@@ -2796,16 +2857,22 @@ fn method_call_ty(
             if m.is_property {
                 return Err(format!("'{}' is a property; use it without ()", name));
             }
-            no_kwargs(name, kwargs)?;
-            if args.len() != m.params.len() {
-                return Err(format!(
-                    "method '{}' of class '{}' expects {} argument(s), got {}",
-                    name,
-                    cname,
-                    m.params.len(),
-                    args.len()
-                ));
-            }
+            let ctx = format!("method '{}' of class '{}'", name, cname);
+            bind_call(
+                &ctx,
+                &m.def.params,
+                &m.params,
+                &m.def.defaults,
+                m.def.vararg,
+                m.def.varkw,
+                &m.def.kwonly,
+                args,
+                kwargs,
+                env,
+                funcs,
+                classes,
+                modules,
+            )?;
             Ok(m.ret.clone())
         }
         Ty::ArgParser(info) => match name {
@@ -3037,17 +3104,22 @@ fn call_ty(
         return module_call_ty(&m, &s, args, kwargs, env, funcs, classes, modules);
     }
     if let Some(info) = classes.get(name) {
-        if !kwargs.is_empty() {
-            return Err(format!("class '{}' does not support keyword arguments here", name));
-        }
-        if args.len() != info.init_args.len() {
-            return Err(format!(
-                "class '{}' expects {} constructor argument(s), got {}",
-                name,
-                info.init_args.len(),
-                args.len()
-            ));
-        }
+        let ctx = format!("class '{}'", name);
+        bind_call(
+            &ctx,
+            &info.init_params,
+            &info.init_args,
+            &info.init_defaults,
+            info.init_vararg,
+            info.init_varkw,
+            &info.init_kwonly,
+            args,
+            kwargs,
+            env,
+            funcs,
+            classes,
+            modules,
+        )?;
         return Ok(Ty::Class(name.to_string()));
     }
     match name {
@@ -3469,7 +3541,22 @@ fn call_ty(
         "type" => Err("type() is not supported".to_string()),
         _ => match funcs.get(name) {
             Some(sig) => {
-                bind_user_call(name, sig, args, kwargs, env, funcs, classes, modules)?;
+                let ctx = format!("function '{}'", name);
+                bind_call(
+                    &ctx,
+                    &sig.param_names,
+                    &sig.params,
+                    &sig.defaults,
+                    sig.vararg,
+                    sig.varkw,
+                    &sig.kwonly,
+                    args,
+                    kwargs,
+                    env,
+                    funcs,
+                    classes,
+                    modules,
+                )?;
                 Ok(sig.ret.clone())
             }
             None => Err(format!("unknown function '{}'", name)),
@@ -3485,12 +3572,56 @@ struct RawClass {
     name: String,
     base: Option<String>,
     init_params: Vec<String>,
+    init_defaults: Vec<Option<DefVal>>,
+    init_vararg: Option<usize>,
+    init_varkw: Option<usize>,
+    init_kwonly: Vec<bool>,
     init_inits: Vec<(String, Expr)>,
     super_call: Option<Vec<Expr>>,
     init_own: bool,
     methods: Vec<MethodDef>,
     static_methods: Vec<MethodDef>,
     consts: Vec<(String, Expr)>,
+}
+
+fn collect_pattern_captures(
+    p: &Pattern,
+    t: &Ty,
+    classes: &HashMap<String, ClassInfo>,
+    env: &mut HashMap<String, Ty>,
+) {
+    match p {
+        Pattern::Capture(n) => {
+            env.insert(n.clone(), t.clone());
+        }
+        Pattern::Seq(items) => match t {
+            Ty::List(inner) => {
+                for it in items {
+                    collect_pattern_captures(it, inner, classes, env);
+                }
+            }
+            Ty::Tuple(ts) => {
+                for (i, it) in items.iter().enumerate() {
+                    if let Some(et) = ts.get(i) {
+                        collect_pattern_captures(it, et, classes, env);
+                    }
+                }
+            }
+            _ => {}
+        },
+        Pattern::Class { name, fields } => {
+            if let Ty::Class(cname) = t {
+                if let Some(info) = classes.get(cname).or_else(|| classes.get(name)) {
+                    for (f, q) in fields {
+                        if let Some((_, ft)) = info.fields.iter().find(|(n, _)| n == f) {
+                            collect_pattern_captures(q, ft, classes, env);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 struct Scan<'a> {
@@ -3500,6 +3631,9 @@ struct Scan<'a> {
     func_calls: HashMap<String, Vec<Option<Ty>>>,
     ctor_calls: HashMap<String, Vec<Option<Ty>>>,
     method_calls: HashMap<(String, String), Vec<Option<Ty>>>,
+    func_kws: HashMap<String, Vec<Option<Ty>>>,
+    ctor_kws: HashMap<String, Vec<Option<Ty>>>,
+    method_kws: HashMap<(String, String), Vec<Option<Ty>>>,
 }
 
 impl<'a> Scan<'a> {
@@ -3511,37 +3645,86 @@ impl<'a> Scan<'a> {
         match e {
             Expr::Call { name, args, kwargs } => {
                 let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
+                let kwtys: Vec<Option<Ty>> = kwargs.iter().map(|(_, v)| self.ty(v, env)).collect();
                 if self.classes.contains_key(name) {
-                    self.ctor_calls.insert(name.clone(), tys);
-                } else if let Some(sig) = self.funcs.get(name) {
-                    let fixed_n = if sig.vararg.is_some() {
-                        sig.params.len().saturating_sub(1)
-                    } else {
-                        sig.params.len()
-                    };
-                    let mut slots: Vec<Option<Ty>> = vec![None; sig.params.len()];
-                    for (i, t) in tys.iter().enumerate() {
-                        let idx = if i < fixed_n {
-                            i
-                        } else if let Some(vi) = sig.vararg {
-                            vi
-                        } else {
-                            continue;
-                        };
-                        if let Some(tt) = t {
-                            slots[idx] = Some(tt.clone());
+                    if let Some(info) = self.classes.get(name).cloned() {
+                        let n = info.init_args.len();
+                        let mut slots: Vec<Option<Ty>> = vec![None; n];
+                        let mut i_arg = 0usize;
+                        for t in &tys {
+                            while i_arg < n
+                                && (Some(i_arg) == info.init_vararg
+                                    || Some(i_arg) == info.init_varkw
+                                    || info.init_kwonly.get(i_arg).copied().unwrap_or(false))
+                            {
+                                i_arg += 1;
+                            }
+                            if i_arg < n {
+                                slots[i_arg] = t.clone();
+                                i_arg += 1;
+                            } else if let Some(vi) = info.init_vararg {
+                                slots[vi] = t.clone();
+                            }
+                        }
+                        let mut kw_left: Vec<Option<Ty>> = Vec::new();
+                        for ((k, _), t) in kwargs.iter().zip(kwtys.iter()) {
+                            let j = (0..n).find(|i| {
+                                Some(*i) != info.init_vararg
+                                    && Some(*i) != info.init_varkw
+                                    && info.init_params.get(*i).map(|x| x == k).unwrap_or(false)
+                            });
+                            if let Some(j) = j {
+                                slots[j] = t.clone();
+                            } else if info.init_varkw.is_some() {
+                                kw_left.push(t.clone());
+                            }
+                        }
+                        let entry = self
+                            .ctor_calls
+                            .entry(name.clone())
+                            .or_insert_with(|| vec![None; n]);
+                        if entry.len() < n {
+                            entry.resize(n, None);
+                        }
+                        for i in 0..n {
+                            if entry[i].is_none() {
+                                entry[i] = slots[i].clone();
+                            }
+                        }
+                        if info.init_varkw.is_some() {
+                            self.ctor_kws.entry(name.clone()).or_default().extend(kw_left);
                         }
                     }
-                    for (k, v) in kwargs {
-                        if let Some(j) = sig
-                            .param_names
-                            .iter()
-                            .take(fixed_n)
-                            .position(|n| n == k)
+                } else if let Some(sig) = self.funcs.get(name).cloned() {
+                    let n = sig.params.len();
+                    let mut slots: Vec<Option<Ty>> = vec![None; n];
+                    let mut i_arg = 0usize;
+                    for t in &tys {
+                        while i_arg < n
+                            && (Some(i_arg) == sig.vararg
+                                || Some(i_arg) == sig.varkw
+                                || sig.kwonly.get(i_arg).copied().unwrap_or(false))
                         {
-                            if let Some(tt) = self.ty(v, env) {
-                                slots[j] = Some(tt);
-                            }
+                            i_arg += 1;
+                        }
+                        if i_arg < n {
+                            slots[i_arg] = t.clone();
+                            i_arg += 1;
+                        } else if let Some(vi) = sig.vararg {
+                            slots[vi] = t.clone();
+                        }
+                    }
+                    let mut kw_left: Vec<Option<Ty>> = Vec::new();
+                    for ((k, _), t) in kwargs.iter().zip(kwtys.iter()) {
+                        let j = (0..n).find(|i| {
+                            Some(*i) != sig.vararg
+                                && Some(*i) != sig.varkw
+                                && sig.param_names.get(*i).map(|x| x == k).unwrap_or(false)
+                        });
+                        if let Some(j) = j {
+                            slots[j] = t.clone();
+                        } else if sig.varkw.is_some() {
+                            kw_left.push(t.clone());
                         }
                     }
                     if let Some(prev) = self.func_calls.get(name) {
@@ -3552,6 +3735,9 @@ impl<'a> Scan<'a> {
                         }
                     }
                     self.func_calls.insert(name.clone(), slots);
+                    if sig.varkw.is_some() {
+                        self.func_kws.entry(name.clone()).or_default().extend(kw_left);
+                    }
                 }
                 for a in args {
                     self.walk_expr(a, env);
@@ -3561,22 +3747,73 @@ impl<'a> Scan<'a> {
                 }
             }
             Expr::MethodCall { obj, name, args, kwargs } => {
-                if let Some(Ty::Class(cname)) = self.ty(obj, env) {
-                    let has = self.classes.get(&cname).map(|info| info.methods.contains_key(name)).unwrap_or(false);
-                    if has {
-                        let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
-                        self.method_calls.insert((cname.clone(), name.clone()), tys);
-                    }
+                let recv_class: Option<String> = if let Some(Ty::Class(cname)) = self.ty(obj, env) {
+                    Some(cname)
                 } else if let Expr::Name(cn) = &**obj {
                     if !env.contains_key(cn) {
-                        let is_cls_method = self
-                            .classes
-                            .get(cn)
-                            .map(|info| info.methods.contains_key(name))
-                            .unwrap_or(false);
-                        if is_cls_method {
-                            let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
-                            self.method_calls.insert((cn.clone(), name.clone()), tys);
+                        Some(cn.clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(cname) = recv_class {
+                    let mi = self
+                        .classes
+                        .get(&cname)
+                        .and_then(|info| info.methods.get(name))
+                        .cloned();
+                    if let Some(mi) = mi {
+                        let tys: Vec<Option<Ty>> = args.iter().map(|a| self.ty(a, env)).collect();
+                        let kwtys: Vec<Option<Ty>> =
+                            kwargs.iter().map(|(_, v)| self.ty(v, env)).collect();
+                        let n = mi.params.len();
+                        let mut slots: Vec<Option<Ty>> = vec![None; n];
+                        let mut i_arg = 0usize;
+                        for t in &tys {
+                            while i_arg < n
+                                && (Some(i_arg) == mi.def.vararg
+                                    || Some(i_arg) == mi.def.varkw
+                                    || mi.def.kwonly.get(i_arg).copied().unwrap_or(false))
+                            {
+                                i_arg += 1;
+                            }
+                            if i_arg < n {
+                                slots[i_arg] = t.clone();
+                                i_arg += 1;
+                            } else if let Some(vi) = mi.def.vararg {
+                                slots[vi] = t.clone();
+                            }
+                        }
+                        let mut kw_left: Vec<Option<Ty>> = Vec::new();
+                        for ((k, _), t) in kwargs.iter().zip(kwtys.iter()) {
+                            let j = (0..n).find(|i| {
+                                Some(*i) != mi.def.vararg
+                                    && Some(*i) != mi.def.varkw
+                                    && mi.def.params.get(*i).map(|x| x == k).unwrap_or(false)
+                            });
+                            if let Some(j) = j {
+                                slots[j] = t.clone();
+                            } else if mi.def.varkw.is_some() {
+                                kw_left.push(t.clone());
+                            }
+                        }
+                        let key = (cname.clone(), name.clone());
+                        let entry = self
+                            .method_calls
+                            .entry(key.clone())
+                            .or_insert_with(|| vec![None; n]);
+                        if entry.len() < n {
+                            entry.resize(n, None);
+                        }
+                        for i in 0..n {
+                            if slots[i].is_some() {
+                                entry[i] = slots[i].clone();
+                            }
+                        }
+                        if mi.def.varkw.is_some() {
+                            self.method_kws.entry(key).or_default().extend(kw_left);
                         }
                     }
                 }
@@ -3743,6 +3980,8 @@ impl<'a> Scan<'a> {
                         for (p, t) in params.iter().zip(sig.params.iter()) {
                             let pt = if p.vararg {
                                 Ty::List(Box::new(t.clone()))
+                            } else if p.varkw {
+                                Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
                             } else {
                                 t.clone()
                             };
@@ -3761,12 +4000,22 @@ impl<'a> Scan<'a> {
                                 let mut menv = cenv.clone();
                                 if mname == "__init__" {
                                     for (p, t) in params.iter().skip(1).zip(info.init_args.iter()) {
-                                        menv.insert(p.name.clone(), t.clone());
+                                        let pt = if p.vararg {
+                                            Ty::List(Box::new(t.clone()))
+                                        } else {
+                                            t.clone()
+                                        };
+                                        menv.insert(p.name.clone(), pt);
                                     }
                                 } else if let Some(mi) = info.methods.get(mname) {
                                     let skip = if mi.is_static { 0 } else { 1 };
                                     for (p, t) in params.iter().skip(skip).zip(mi.params.iter()) {
-                                        menv.insert(p.name.clone(), t.clone());
+                                        let pt = if p.vararg {
+                                            Ty::List(Box::new(t.clone()))
+                                        } else {
+                                            t.clone()
+                                        };
+                                        menv.insert(p.name.clone(), pt);
                                     }
                                 }
                                 self.walk_stmts(mbody, &mut menv, Some(name.as_str()));
@@ -3781,9 +4030,7 @@ impl<'a> Scan<'a> {
                         let mut e2 = env.clone();
                         if let Some(t) = &st {
                             for p in &c.patterns {
-                                if let Pattern::Capture(n) = p {
-                                    e2.insert(n.clone(), t.clone());
-                                }
+                                collect_pattern_captures(p, t, self.classes, &mut e2);
                             }
                         }
                         if let Some(g) = &c.guard {
@@ -4367,6 +4614,62 @@ fn substitute_expr(e: &Expr, map: &HashMap<String, Expr>) -> Expr {
     }
 }
 
+fn method_param_spec(
+    cname: &str,
+    mname: &str,
+    params: &[Param],
+) -> Result<(Vec<String>, Vec<Option<DefVal>>, Option<usize>, Option<usize>, Vec<bool>), String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut defaults: Vec<Option<DefVal>> = Vec::new();
+    let mut vararg: Option<usize> = None;
+    let mut varkw: Option<usize> = None;
+    let mut kwonly: Vec<bool> = Vec::new();
+    for (i, p) in params.iter().enumerate() {
+        if p.vararg {
+            if vararg.is_some() {
+                return Err(format!(
+                    "class '{}': method '{}': only one *args parameter is allowed",
+                    cname, mname
+                ));
+            }
+            if p.default.is_some() {
+                return Err(format!(
+                    "class '{}': method '{}': *args cannot have a default value",
+                    cname, mname
+                ));
+            }
+            vararg = Some(i);
+        }
+        if p.varkw {
+            if varkw.is_some() {
+                return Err(format!(
+                    "class '{}': method '{}': only one **kwargs parameter is allowed",
+                    cname, mname
+                ));
+            }
+            varkw = Some(i);
+        }
+        if let Some(vi) = varkw {
+            if i != vi {
+                return Err(format!(
+                    "class '{}': method '{}': **kwargs must be the last parameter",
+                    cname, mname
+                ));
+            }
+        }
+        names.push(p.name.clone());
+        if p.varkw {
+            defaults.push(None);
+        } else if let Some(e) = &p.default {
+            defaults.push(Some(def_val_of(e)?));
+        } else {
+            defaults.push(None);
+        }
+        kwonly.push(p.kwonly);
+    }
+    Ok((names, defaults, vararg, varkw, kwonly))
+}
+
 pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
     // 1. Imports
     let mut modules = ModuleEnv::default();
@@ -4423,6 +4726,10 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             name: cname.clone(),
             base: base.clone(),
             init_params: Vec::new(),
+            init_defaults: Vec::new(),
+            init_vararg: None,
+            init_varkw: None,
+            init_kwonly: Vec::new(),
             init_inits: Vec::new(),
             super_call: None,
             init_own: false,
@@ -4433,12 +4740,6 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         for st in body {
             match st {
                 Stmt::FuncDef { name, params, body, is_static, is_property } => {
-                    if params.iter().any(|p| p.default.is_some() || p.vararg) {
-                        return Err(format!(
-                            "class '{}': method '{}': default arguments and *args are only supported on top-level functions",
-                            cname, name
-                        ));
-                    }
                     if name == "__init__" && *is_property {
                         return Err(format!("class '{}': __init__ cannot be a property", cname));
                     }
@@ -4452,6 +4753,10 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         rc.methods.push(MethodDef {
                             name: name.clone(),
                             params: Vec::new(),
+                            defaults: Vec::new(),
+                            vararg: None,
+                            varkw: None,
+                            kwonly: Vec::new(),
                             body: body.clone(),
                             is_property: true,
                         });
@@ -4464,9 +4769,15 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                                 cname, name
                             ));
                         }
+                        let (snames, sdefaults, svararg, svarkw, skwonly) =
+                            method_param_spec(cname, name, params)?;
                         rc.static_methods.push(MethodDef {
                             name: name.clone(),
-                            params: params.iter().map(|p| p.name.clone()).collect(),
+                            params: snames,
+                            defaults: sdefaults,
+                            vararg: svararg,
+                            varkw: svarkw,
+                            kwonly: skwonly,
                             body: body.clone(),
                             is_property: false,
                         });
@@ -4497,7 +4808,13 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                             ));
                         }
                         rc.init_own = true;
-                        rc.init_params = params[1..].iter().map(|p| p.name.clone()).collect();
+                        let (inames, idefaults, ivararg, ivarkw, ikwonly) =
+                            method_param_spec(cname, name, &params[1..])?;
+                        rc.init_params = inames;
+                        rc.init_defaults = idefaults;
+                        rc.init_vararg = ivararg;
+                        rc.init_varkw = ivarkw;
+                        rc.init_kwonly = ikwonly;
                         for st2 in body {
                             match st2 {
                                 Stmt::AttrAssign { obj, attr, value } => {
@@ -4545,9 +4862,15 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                                 cname, name
                             ));
                         }
+                        let (mnames, mdefaults, mvararg, mvarkw, mkwonly) =
+                            method_param_spec(cname, name, &params[1..])?;
                         rc.methods.push(MethodDef {
                             name: name.clone(),
-                            params: params[1..].iter().map(|p| p.name.clone()).collect(),
+                            params: mnames,
+                            defaults: mdefaults,
+                            vararg: mvararg,
+                            varkw: mvarkw,
+                            kwonly: mkwonly,
                             body: body.clone(),
                             is_property: false,
                         });
@@ -4578,6 +4901,8 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         ));
                     }
                     rc.init_params.push(fname.clone());
+                    rc.init_defaults.push(None);
+                    rc.init_kwonly.push(false);
                     rc.init_inits.push((fname.clone(), Expr::Name(fname.clone())));
                 }
                 _ => {
@@ -4653,17 +4978,36 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                             name
                         )
                     })?;
-                if super_args.len() != base_raw.init_params.len() {
+                let base_fixed = base_raw
+                    .init_params
+                    .len()
+                    .saturating_sub(if base_raw.init_vararg.is_some() { 1 } else { 0 })
+                    .saturating_sub(if base_raw.init_varkw.is_some() { 1 } else { 0 });
+                if super_args.len() > base_fixed {
                     return Err(format!(
-                        "class '{}': super().__init__() takes {} argument(s), got {}",
+                        "class '{}': super().__init__() takes at most {} argument(s), got {}",
                         name,
-                        base_raw.init_params.len(),
+                        base_fixed,
                         super_args.len()
                     ));
                 }
                 let mut map: HashMap<String, Expr> = HashMap::new();
-                for (pn, a) in base_raw.init_params.iter().zip(super_args.iter()) {
-                    map.insert(pn.clone(), substitute_expr(a, &HashMap::new()));
+                for (i, pn) in base_raw.init_params.iter().enumerate() {
+                    if Some(i) == base_raw.init_vararg || Some(i) == base_raw.init_varkw {
+                        continue;
+                    }
+                    if let Some(a) = super_args.get(i) {
+                        map.insert(pn.clone(), substitute_expr(a, &HashMap::new()));
+                    } else if let Some(Some(d)) = base_raw.init_defaults.get(i) {
+                        map.insert(pn.clone(), def_val_to_expr(d));
+                    } else if base_raw.init_kwonly.get(i).copied().unwrap_or(false) {
+                        break;
+                    } else {
+                        return Err(format!(
+                            "class '{}': super().__init__() is missing required argument '{}'",
+                            name, pn
+                        ));
+                    }
                 }
                 for (f, init_e) in &base_raw.field_inits {
                     let sub = substitute_expr(init_e, &map);
@@ -4730,6 +5074,34 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         } else {
             Vec::new()
         };
+        let init_defaults = if raw.init_own {
+            raw.init_defaults.clone()
+        } else if let Some(bi) = &base_info {
+            bi.init_defaults.clone()
+        } else {
+            Vec::new()
+        };
+        let init_vararg = if raw.init_own {
+            raw.init_vararg
+        } else if let Some(bi) = &base_info {
+            bi.init_vararg
+        } else {
+            None
+        };
+        let init_varkw = if raw.init_own {
+            raw.init_varkw
+        } else if let Some(bi) = &base_info {
+            bi.init_varkw
+        } else {
+            None
+        };
+        let init_kwonly = if raw.init_own {
+            raw.init_kwonly.clone()
+        } else if let Some(bi) = &base_info {
+            bi.init_kwonly.clone()
+        } else {
+            Vec::new()
+        };
         // methods
         let mut methods: HashMap<String, MethodInfo> = HashMap::new();
         if let Some(bi) = &base_info {
@@ -4739,10 +5111,22 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         }
         let mut own_methods = Vec::new();
         for m in &raw.methods {
+            let mut ptypes: Vec<Ty> = Vec::new();
+            for i in 0..m.params.len() {
+                if Some(i) == m.vararg {
+                    ptypes.push(Ty::Int);
+                } else if Some(i) == m.varkw {
+                    ptypes.push(Ty::Str);
+                } else if let Some(Some(d)) = m.defaults.get(i) {
+                    ptypes.push(def_val_ty(d));
+                } else {
+                    ptypes.push(Ty::Int);
+                }
+            }
             methods.insert(
                 m.name.clone(),
                 MethodInfo {
-                    params: vec![Ty::Int; m.params.len()],
+                    params: ptypes,
                     ret: Ty::Unit,
                     mutates: false,
                     is_static: false,
@@ -4753,10 +5137,22 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             own_methods.push(m.name.clone());
         }
         for m in &raw.static_methods {
+            let mut ptypes: Vec<Ty> = Vec::new();
+            for i in 0..m.params.len() {
+                if Some(i) == m.vararg {
+                    ptypes.push(Ty::Int);
+                } else if Some(i) == m.varkw {
+                    ptypes.push(Ty::Str);
+                } else if let Some(Some(d)) = m.defaults.get(i) {
+                    ptypes.push(def_val_ty(d));
+                } else {
+                    ptypes.push(Ty::Int);
+                }
+            }
             methods.insert(
                 m.name.clone(),
                 MethodInfo {
-                    params: vec![Ty::Int; m.params.len()],
+                    params: ptypes,
                     ret: Ty::Unit,
                     mutates: false,
                     is_static: true,
@@ -4770,7 +5166,18 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             .iter()
             .map(|f| (f.clone(), Ty::Int))
             .collect();
-        let init_args = vec![Ty::Int; init_params.len()];
+        let mut init_args: Vec<Ty> = Vec::new();
+        for i in 0..init_params.len() {
+            if Some(i) == init_vararg {
+                init_args.push(Ty::Int);
+            } else if Some(i) == init_varkw {
+                init_args.push(Ty::Str);
+            } else if let Some(Some(d)) = init_defaults.get(i) {
+                init_args.push(def_val_ty(d));
+            } else {
+                init_args.push(Ty::Int);
+            }
+        }
         let info = ClassInfo {
             name: name.to_string(),
             base: raw.base.clone(),
@@ -4779,6 +5186,10 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             methods,
             init_params,
             init_args,
+            init_defaults,
+            init_vararg,
+            init_varkw,
+            init_kwonly,
             field_inits,
             own_methods,
             consts,
@@ -4796,23 +5207,56 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
     let mut funcs: HashMap<String, FuncSig> = HashMap::new();
     for (name, params, body) in &raw_funcs {
         let mut vararg: Option<usize> = None;
+        let mut varkw: Option<usize> = None;
         for (i, p) in params.iter().enumerate() {
             if p.vararg {
-                if i + 1 != params.len() {
+                if vararg.is_some() {
                     return Err(format!(
-                        "function '{}': *args must be the last parameter",
+                        "function '{}': only one *args parameter is allowed",
+                        name
+                    ));
+                }
+                if params[i + 1..]
+                    .iter()
+                    .any(|q| !(q.kwonly || q.varkw || q.vararg))
+                {
+                    return Err(format!(
+                        "function '{}': *args must come after positional parameters",
                         name
                     ));
                 }
                 vararg = Some(i);
             }
+            if p.varkw {
+                if varkw.is_some() {
+                    return Err(format!(
+                        "function '{}': only one **kwargs parameter is allowed",
+                        name
+                    ));
+                }
+                if i + 1 != params.len() {
+                    return Err(format!(
+                        "function '{}': **kwargs must be the last parameter",
+                        name
+                    ));
+                }
+                varkw = Some(i);
+            }
         }
         let mut ptypes: Vec<Ty> = Vec::new();
         let mut defaults: Vec<Option<DefVal>> = Vec::new();
         let mut param_names: Vec<String> = Vec::new();
+        let mut kwonly: Vec<bool> = Vec::new();
         for p in params.iter() {
             param_names.push(p.name.clone());
-            if let Some(d) = &p.default {
+            kwonly.push(p.kwonly);
+            if p.varkw {
+                ptypes.push(Ty::Str);
+                defaults.push(None);
+            } else if p.vararg {
+                ptypes.push(Ty::Int);
+                defaults.push(None);
+            } else if let Some(d) = &p.default {
                 let dv = def_val_of(d)?;
                 ptypes.push(def_val_ty(&dv));
                 defaults.push(Some(dv));
@@ -4829,6 +5273,8 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 param_names,
                 defaults,
                 vararg,
+                varkw,
+                kwonly,
             },
         );
         let _ = body;
@@ -4845,6 +5291,9 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             func_calls: HashMap::new(),
             ctor_calls: HashMap::new(),
             method_calls: HashMap::new(),
+            func_kws: HashMap::new(),
+            ctor_kws: HashMap::new(),
+            method_kws: HashMap::new(),
         };
         let mut top_env: HashMap<String, Ty> = HashMap::new();
         scan.walk_stmts(stmts, &mut top_env, None);
@@ -4857,6 +5306,8 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 param_names: params.iter().map(|p| p.name.clone()).collect(),
                 defaults: vec![None; params.len()],
                 vararg: params.iter().position(|p| p.vararg),
+                varkw: params.iter().position(|p| p.varkw),
+                kwonly: params.iter().map(|p| p.kwonly).collect(),
             });
             let mut ptypes = sig.params.clone();
             if let Some(tys) = scan.func_calls.get(name) {
@@ -4868,6 +5319,27 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     }
                 }
             }
+            if let Some(vi) = sig.varkw {
+                let mut unif: Option<Ty> = None;
+                if let Some(ts) = scan.func_kws.get(name) {
+                    for t in ts.iter().flatten() {
+                        match &unif {
+                            Some(prev) if prev != t => {
+                                return Err(format!(
+                                    "function '{}': **kwargs values must share one type, got {:?} and {:?}",
+                                    name, prev, t
+                                ));
+                            }
+                            _ => unif = Some(t.clone()),
+                        }
+                    }
+                }
+                if let Some(t) = unif {
+                    if vi < ptypes.len() {
+                        ptypes[vi] = t;
+                    }
+                }
+            }
             sig.params = ptypes.clone();
             let mut env: HashMap<String, Ty> = HashMap::new();
             for (i, p) in params.iter().enumerate() {
@@ -4876,6 +5348,8 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 }
                 let pt = if p.vararg {
                     Ty::List(Box::new(ptypes[i].clone()))
+                } else if p.varkw {
+                    Ty::Dict(Box::new(Ty::Str), Box::new(ptypes[i].clone()))
                 } else {
                     ptypes[i].clone()
                 };
@@ -4911,10 +5385,38 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     }
                 }
             }
+            if let Some(vi) = info.init_varkw {
+                let mut unif: Option<Ty> = None;
+                if let Some(ts) = scan.ctor_kws.get(cname) {
+                    for t in ts.iter().flatten() {
+                        match &unif {
+                            Some(prev) if prev != t => {
+                                return Err(format!(
+                                    "class '{}': **kwargs values must share one type, got {:?} and {:?}",
+                                    cname, prev, t
+                                ));
+                            }
+                            _ => unif = Some(t.clone()),
+                        }
+                    }
+                }
+                if let Some(t) = unif {
+                    if vi < info.init_args.len() {
+                        info.init_args[vi] = t;
+                    }
+                }
+            }
             // fields from init expressions
             let mut env: HashMap<String, Ty> = HashMap::new();
-            for (n, t) in info.init_params.iter().zip(info.init_args.iter()) {
-                env.insert(n.clone(), t.clone());
+            for (i, (n, t)) in info.init_params.iter().zip(info.init_args.iter()).enumerate() {
+                let pt = if Some(i) == info.init_vararg {
+                    Ty::List(Box::new(t.clone()))
+                } else if Some(i) == info.init_varkw {
+                    Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+                } else {
+                    t.clone()
+                };
+                env.insert(n.clone(), pt);
             }
             let init_inits = info.field_inits.clone();
             for (f, init_e) in &init_inits {
@@ -4972,12 +5474,40 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 if mname == "__eq__" && ptypes.len() == 1 {
                     ptypes[0] = Ty::Class(cname.clone());
                 }
+                if let Some(vi) = def.varkw {
+                    let mut unif: Option<Ty> = None;
+                    if let Some(ts) = scan.method_kws.get(&(cname.clone(), mname.clone())) {
+                        for t in ts.iter().flatten() {
+                            match &unif {
+                                Some(prev) if prev != t => {
+                                    return Err(format!(
+                                        "method '{}.{}': **kwargs values must share one type, got {:?} and {:?}",
+                                        cname, mname, prev, t
+                                    ));
+                                }
+                                _ => unif = Some(t.clone()),
+                            }
+                        }
+                    }
+                    if let Some(t) = unif {
+                        if vi < ptypes.len() {
+                            ptypes[vi] = t;
+                        }
+                    }
+                }
                 let mut menv: HashMap<String, Ty> = HashMap::new();
                 if !is_static {
                     menv.insert("self".to_string(), Ty::Class(cname.clone()));
                 }
-                for (n, t) in def.params.iter().zip(ptypes.iter()) {
-                    menv.insert(n.clone(), t.clone());
+                for (i, (n, t)) in def.params.iter().zip(ptypes.iter()).enumerate() {
+                    let pt = if Some(i) == def.vararg {
+                        Ty::List(Box::new(t.clone()))
+                    } else if Some(i) == def.varkw {
+                        Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+                    } else {
+                        t.clone()
+                    };
+                    menv.insert(n.clone(), pt);
                 }
                 let mut ret = infer_return(&def.body, &menv, &funcs_prev, &working, &modules);
                 if mname == "__eq__" {

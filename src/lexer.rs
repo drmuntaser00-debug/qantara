@@ -35,6 +35,7 @@ pub enum Token {
     KwIs,
     KwYield,
     KwRaise,
+    KwAssert,
     KwFinally,
     KwMatch,
     KwCase,
@@ -119,6 +120,7 @@ fn is_keyword(word: &str) -> Option<Token> {
         "is" => Token::KwIs,
         "yield" => Token::KwYield,
         "raise" => Token::KwRaise,
+        "assert" => Token::KwAssert,
         "finally" => Token::KwFinally,
         _ => return None,
     })

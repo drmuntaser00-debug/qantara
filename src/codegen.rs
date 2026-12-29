@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
 use crate::types::{
-    bind_user_call, collect_program, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
+    bind_call, collect_program, BoundArg, BoundCall, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
     stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
 };
 
@@ -257,6 +257,225 @@ impl Gen {
         }
     }
 
+    fn bind_var_line(&mut self, nm: &str, t: &Ty, val: String) -> Result<String, String> {
+        if self.declared.contains(nm) {
+            let old = self.env.get(nm).cloned().unwrap_or(Ty::Int);
+            if old != *t {
+                return Err(format!(
+                    "variable '{}' changes type ({:?} -> {:?}); needs manual review",
+                    nm, old, t
+                ));
+            }
+            Ok(format!("{} = {};", nm, val))
+        } else {
+            self.env.insert(nm.to_string(), t.clone());
+            self.declared.insert(nm.to_string());
+            Ok(format!("let mut {}: {} = {};", nm, t.rust(), val))
+        }
+    }
+
+    fn gen_pattern(
+        &mut self,
+        p: &Pattern,
+        sty: &Ty,
+        acc: &str,
+    ) -> Result<(String, Vec<String>), String> {
+        match p {
+            Pattern::Wildcard => Ok(("true".to_string(), Vec::new())),
+            Pattern::Capture(nm) => {
+                let line = self.bind_var_line(nm, sty, format!("({}).clone()", acc))?;
+                Ok(("true".to_string(), vec![line]))
+            }
+            Pattern::Int(v) => {
+                if *sty != Ty::Int {
+                    return Err(format!(
+                        "match pattern type mismatch: subject is {:?}, pattern is int",
+                        sty
+                    ));
+                }
+                Ok((format!("(({}) == {}i64)", acc, v), Vec::new()))
+            }
+            Pattern::Float(v) => {
+                if *sty != Ty::Float && *sty != Ty::Int {
+                    return Err(format!(
+                        "match pattern type mismatch: subject is {:?}, pattern is float",
+                        sty
+                    ));
+                }
+                Ok((
+                    format!("((({}) as f64) == {:?}f64)", acc, v),
+                    Vec::new(),
+                ))
+            }
+            Pattern::Str(s) => {
+                if *sty != Ty::Str {
+                    return Err(format!(
+                        "match pattern type mismatch: subject is {:?}, pattern is str",
+                        sty
+                    ));
+                }
+                Ok((
+                    format!("(({}).as_str() == \"{}\")", acc, escape_str_lit(s)),
+                    Vec::new(),
+                ))
+            }
+            Pattern::Bool(b) => {
+                if *sty != Ty::Bool {
+                    return Err(format!(
+                        "match pattern type mismatch: subject is {:?}, pattern is bool",
+                        sty
+                    ));
+                }
+                Ok((
+                    format!("(({}) == {})", acc, if *b { "true" } else { "false" }),
+                    Vec::new(),
+                ))
+            }
+            Pattern::None => Ok((format!("__qis_none(&({}))", acc), Vec::new())),
+            Pattern::Seq(items) => match sty {
+                Ty::List(inner) => {
+                    let mut conds: Vec<String> = vec![format!("(({}).len() == {})", acc, items.len())];
+                    let mut binds: Vec<String> = Vec::new();
+                    for (i, p2) in items.iter().enumerate() {
+                        let (c, b) =
+                            self.gen_pattern(p2, inner, &format!("({})[{}].clone()", acc, i))?;
+                        conds.push(c);
+                        binds.extend(b);
+                    }
+                    Ok((format!("({})", conds.join(" && ")), binds))
+                }
+                Ty::Tuple(ts) => {
+                    if ts.len() != items.len() {
+                        return Err(format!(
+                            "match pattern has {} element(s) but subject tuple has {}; tuple patterns must have the same length",
+                            items.len(),
+                            ts.len()
+                        ));
+                    }
+                    let mut conds: Vec<String> = Vec::new();
+                    let mut binds: Vec<String> = Vec::new();
+                    for (i, p2) in items.iter().enumerate() {
+                        let (c, b) =
+                            self.gen_pattern(p2, &ts[i], &format!("({}).{}.clone()", acc, i))?;
+                        conds.push(c);
+                        binds.extend(b);
+                    }
+                    let cond = if conds.is_empty() {
+                        "true".to_string()
+                    } else {
+                        format!("({})", conds.join(" && "))
+                    };
+                    Ok((cond, binds))
+                }
+                _ => Err(format!(
+                    "match pattern type mismatch: subject is {:?}, pattern is a sequence",
+                    sty
+                )),
+            },
+            Pattern::Class { name, fields } => match sty {
+                Ty::Class(cname) => {
+                    let mut ok = cname == name;
+                    if !ok {
+                        let mut cur = self
+                            .classes
+                            .get(cname)
+                            .and_then(|i| i.base.clone());
+                        while let Some(b) = cur {
+                            if &b == name {
+                                ok = true;
+                                break;
+                            }
+                            cur = self.classes.get(&b).and_then(|i| i.base.clone());
+                        }
+                    }
+                    if !ok {
+                        return Err(format!(
+                            "match pattern class '{}' does not match subject class '{}'",
+                            name, cname
+                        ));
+                    }
+                    let info = self
+                        .classes
+                        .get(cname)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                    let mut conds: Vec<String> = Vec::new();
+                    let mut binds: Vec<String> = Vec::new();
+                    for (fname, p2) in fields {
+                        let fty = info
+                            .fields
+                            .iter()
+                            .find(|(n, _)| n == fname)
+                            .map(|(_, t)| t.clone())
+                            .ok_or_else(|| {
+                                format!(
+                                    "class '{}' has no field '{}' for class pattern",
+                                    cname, fname
+                                )
+                            })?;
+                        let (c, b) = self.gen_pattern(
+                            p2,
+                            &fty,
+                            &format!("({}).borrow().{}.clone()", acc, fname),
+                        )?;
+                        conds.push(c);
+                        binds.extend(b);
+                    }
+                    let cond = if conds.is_empty() {
+                        "true".to_string()
+                    } else {
+                        format!("({})", conds.join(" && "))
+                    };
+                    Ok((cond, binds))
+                }
+                _ => Err(format!(
+                    "match pattern type mismatch: subject is {:?}, pattern is class '{}'",
+                    sty, name
+                )),
+            },
+        }
+    }
+
+    fn gen_bound(&mut self, params: &[Ty], bound: &BoundCall) -> Result<Vec<String>, String> {
+        let mut parts: Vec<String> = Vec::new();
+        for (i, slot) in bound.slots.iter().enumerate() {
+            match slot {
+                BoundArg::One(e) => {
+                    let t = params[i].clone();
+                    let code = self.gen_expr(e)?;
+                    parts.push(self.copy_val(&t, code));
+                }
+                BoundArg::Many(es) => {
+                    let et = params[i].clone();
+                    let mut items: Vec<String> = Vec::new();
+                    for e in es {
+                        let code = self.gen_expr(e)?;
+                        items.push(self.copy_val(&et, code));
+                    }
+                    parts.push(format!("vec![{}]", items.join(", ")));
+                }
+                BoundArg::Kw(pairs, kt) => {
+                    let mut body = format!(
+                        "{{ let mut __qkw: HashMap<String, {}> = HashMap::new();",
+                        kt.rust()
+                    );
+                    for (k, v) in pairs {
+                        let code = self.gen_expr(v)?;
+                        let val = self.copy_val(kt, code);
+                        body.push_str(&format!(
+                            " __qkw.insert(\"{}\".to_string(), {});",
+                            escape_str_lit(k),
+                            val
+                        ));
+                    }
+                    body.push_str(" __qkw }");
+                    parts.push(body);
+                }
+            }
+        }
+        Ok(parts)
+    }
+
     fn gen_args_typed(&mut self, args: &[Expr], tys: &[Ty]) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for (i, a) in args.iter().enumerate() {
@@ -329,7 +548,16 @@ impl Gen {
             .init_params
             .iter()
             .zip(info.init_args.iter())
-            .map(|(n, t)| format!("mut {}: {}", n, t.rust()))
+            .enumerate()
+            .map(|(i, (n, t))| {
+                if Some(i) == info.init_vararg {
+                    format!("mut {}: Vec<{}>", n, t.rust())
+                } else if Some(i) == info.init_varkw {
+                    format!("mut {}: HashMap<String, {}>", n, t.rust())
+                } else {
+                    format!("mut {}: {}", n, t.rust())
+                }
+            })
             .collect();
         self.line(&format!("impl {} {{", info.name));
         self.indent += 1;
@@ -343,8 +571,15 @@ impl Gen {
         let saved_class = self.cur_class.clone();
         let saved_inits = self.init_field_values.clone();
         self.cur_class = Some(info.name.clone());
-        for (n, t) in info.init_params.iter().zip(info.init_args.iter()) {
-            self.env.insert(n.clone(), t.clone());
+        for (i, (n, t)) in info.init_params.iter().zip(info.init_args.iter()).enumerate() {
+            let pt = if Some(i) == info.init_vararg {
+                Ty::List(Box::new(t.clone()))
+            } else if Some(i) == info.init_varkw {
+                Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+            } else {
+                t.clone()
+            };
+            self.env.insert(n.clone(), pt);
             self.declared.insert(n.clone());
         }
         let mut computed: HashMap<String, String> = HashMap::new();
@@ -482,8 +717,14 @@ impl Gen {
             };
             ps.push(self_param.to_string());
         }
-        for (n, t) in mi.def.params.iter().zip(mi.params.iter()) {
-            ps.push(format!("mut {}: {}", n, t.rust()));
+        for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
+            if Some(i) == mi.def.vararg {
+                ps.push(format!("mut {}: Vec<{}>", n, t.rust()));
+            } else if Some(i) == mi.def.varkw {
+                ps.push(format!("mut {}: HashMap<String, {}>", n, t.rust()));
+            } else {
+                ps.push(format!("mut {}: {}", n, t.rust()));
+            }
         }
         self.line(&format!("fn {}({}) -> {} {{", emit_name, ps.join(", "), mi.ret.rust()));
         self.indent += 1;
@@ -503,8 +744,15 @@ impl Gen {
         if !mi.is_static {
             self.env.insert("self".to_string(), Ty::Class(struct_class.to_string()));
         }
-        for (n, t) in mi.def.params.iter().zip(mi.params.iter()) {
-            self.env.insert(n.clone(), t.clone());
+        for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
+            let pt = if Some(i) == mi.def.vararg {
+                Ty::List(Box::new(t.clone()))
+            } else if Some(i) == mi.def.varkw {
+                Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+            } else {
+                t.clone()
+            };
+            self.env.insert(n.clone(), pt);
             self.declared.insert(n.clone());
         }
         if is_gen {
@@ -978,6 +1226,8 @@ impl Gen {
                     .map(|(p, t)| {
                         if p.vararg {
                             format!("mut {}: Vec<{}>", p.name, t.rust())
+                        } else if p.varkw {
+                            format!("mut {}: HashMap<String, {}>", p.name, t.rust())
                         } else {
                             format!("mut {}: {}", p.name, t.rust())
                         }
@@ -998,6 +1248,8 @@ impl Gen {
                 for (p, t) in params.iter().zip(sig.params.iter()) {
                     let pt = if p.vararg {
                         Ty::List(Box::new(t.clone()))
+                    } else if p.varkw {
+                        Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
                     } else {
                         t.clone()
                     };
@@ -1208,133 +1460,85 @@ impl Gen {
                 let init = self.copy_val(&sty, scode);
                 self.line(&format!("let {}: {} = {};", tmp, sty.rust(), init));
                 for (ci, c) in cases.iter().enumerate() {
-                    let is_capture =
+                    let is_plain_capture =
                         c.patterns.len() == 1 && matches!(c.patterns[0], Pattern::Capture(_));
-                    let is_wild =
-                        c.patterns.len() == 1 && matches!(c.patterns[0], Pattern::Wildcard);
-                    if is_capture && ci + 1 != cases.len() {
+                    if is_plain_capture && ci + 1 != cases.len() {
                         return Err(
                             "capture pattern 'case name:' must be the last case".to_string()
                         );
                     }
-                    let mut lit_parts: Vec<String> = Vec::new();
+                    let mut captured: Vec<String> = Vec::new();
                     for p in &c.patterns {
-                        match p {
-                            Pattern::Int(v) => {
-                                if sty != Ty::Int {
-                                    return Err(format!(
-                                        "match pattern type mismatch: subject is {:?}, pattern is int",
-                                        sty
-                                    ));
-                                }
-                                lit_parts.push(format!("({} == {}i64)", tmp, v));
-                            }
-                            Pattern::Float(v) => {
-                                if sty != Ty::Float && sty != Ty::Int {
-                                    return Err(format!(
-                                        "match pattern type mismatch: subject is {:?}, pattern is float",
-                                        sty
-                                    ));
-                                }
-                                lit_parts.push(format!("(({} as f64) == {:?}f64)", tmp, v));
-                            }
-                            Pattern::Str(s) => {
-                                if sty != Ty::Str {
-                                    return Err(format!(
-                                        "match pattern type mismatch: subject is {:?}, pattern is str",
-                                        sty
-                                    ));
-                                }
-                                lit_parts.push(format!(
-                                    "({}.as_str() == \"{}\")",
-                                    tmp,
-                                    escape_str_lit(s)
-                                ));
-                            }
-                            Pattern::Bool(b) => {
-                                if sty != Ty::Bool {
-                                    return Err(format!(
-                                        "match pattern type mismatch: subject is {:?}, pattern is bool",
-                                        sty
-                                    ));
-                                }
-                                lit_parts.push(format!(
-                                    "({} == {})",
-                                    tmp,
-                                    if *b { "true" } else { "false" }
-                                ));
-                            }
-                            Pattern::Wildcard | Pattern::Capture(_) => {}
+                        pattern_captures(p, &mut captured);
+                    }
+                    let saved: Vec<(String, Option<Ty>, bool)> = captured
+                        .iter()
+                        .map(|n| {
+                            (
+                                n.clone(),
+                                self.env.get(n).cloned(),
+                                self.declared.contains(n),
+                            )
+                        })
+                        .collect();
+                    let mut cond_parts: Vec<String> = Vec::new();
+                    let mut bind_lines: Vec<String> = Vec::new();
+                    for p in &c.patterns {
+                        let (cond, binds) = self.gen_pattern(p, &sty, &tmp)?;
+                        cond_parts.push(cond);
+                        if c.patterns.len() > 1 && !binds.is_empty() {
+                            return Err("OR patterns cannot bind variables".to_string());
+                        }
+                        bind_lines.extend(binds);
+                    }
+                    let mut base = format!("({})", cond_parts.join(" || "));
+                    let guard_code = match &c.guard {
+                        Some(g) => Some(self.gen_cond(g)?),
+                        None => None,
+                    };
+                    if let Some(gc) = &guard_code {
+                        if bind_lines.is_empty() {
+                            base = format!("({}) && ({})", base, gc);
                         }
                     }
-                    let cond = if is_capture {
-                        "true".to_string()
-                    } else {
-                        let base = if is_wild {
-                            "true".to_string()
-                        } else {
-                            format!("({})", lit_parts.join(" || "))
-                        };
-                        if let Some(g) = &c.guard {
-                            let gc = self.gen_cond(g)?;
-                            if is_wild {
-                                gc
-                            } else {
-                                format!("({}) && ({})", base, gc)
-                            }
-                        } else {
-                            base
-                        }
-                    };
                     if ci == 0 {
-                        self.line(&format!("if {} {{", cond));
+                        self.line(&format!("if {} {{", base));
                     } else {
-                        self.line(&format!("}} else if {} {{", cond));
+                        self.line(&format!("}} else if {} {{", base));
                     }
                     self.indent += 1;
-                    if is_capture {
-                        if let Pattern::Capture(nm) = &c.patterns[0] {
-                            let val = self.copy_val(&sty, tmp.clone());
-                            if self.declared.contains(nm) {
-                                let old = self.env.get(nm).cloned().unwrap_or(Ty::Int);
-                                if old != sty {
-                                    return Err(format!(
-                                        "variable '{}' changes type ({:?} -> {:?}); needs manual review",
-                                        nm, old, sty
-                                    ));
-                                }
-                                self.line(&format!("{} = {};", nm, val));
-                            } else {
-                                self.env.insert(nm.clone(), sty.clone());
-                                self.declared.insert(nm.clone());
-                                self.line(&format!(
-                                    "let mut {}: {} = {};",
-                                    nm,
-                                    sty.rust(),
-                                    val
-                                ));
-                            }
+                    for b in &bind_lines {
+                        self.line(b);
+                    }
+                    if let Some(gc) = guard_code.as_ref().filter(|_| !bind_lines.is_empty()) {
+                        self.line(&format!("if {} {{", gc));
+                        self.indent += 1;
+                        for st in &c.body {
+                            self.gen_stmt(st)?;
                         }
-                        if let Some(g) = &c.guard {
-                            let gc = self.gen_cond(g)?;
-                            self.line(&format!("if {} {{", gc));
-                            self.indent += 1;
-                            for st in &c.body {
-                                self.gen_stmt(st)?;
-                            }
-                            self.indent -= 1;
-                            self.line("}");
-                        } else {
-                            for st in &c.body {
-                                self.gen_stmt(st)?;
-                            }
-                        }
+                        self.indent -= 1;
+                        self.line("}");
                     } else {
                         for st in &c.body {
                             self.gen_stmt(st)?;
                         }
                     }
                     self.indent -= 1;
+                    for (n, old_env, old_decl) in saved {
+                        match old_env {
+                            Some(t) => {
+                                self.env.insert(n.clone(), t);
+                            }
+                            None => {
+                                self.env.remove(&n);
+                            }
+                        }
+                        if old_decl {
+                            self.declared.insert(n);
+                        } else {
+                            self.declared.remove(&n);
+                        }
+                    }
                 }
                 self.line("}");
                 Ok(())
@@ -1392,10 +1596,24 @@ impl Gen {
                 Ok(())
             }
             Stmt::Assert(e) => {
-                let c = self.gen_cond(e)?;
+                let (cond_e, msg_e) = match e {
+                    Expr::Tuple(items) if items.len() == 2 => (&items[0], Some(&items[1])),
+                    _ => (e, None),
+                };
+                let c = self.gen_cond(cond_e)?;
+                let mcode = match msg_e {
+                    Some(me) => {
+                        let t = self.expr_ty(me)?;
+                        if t != Ty::Str {
+                            return Err("assert message must be a string".to_string());
+                        }
+                        self.gen_expr(me)?
+                    }
+                    None => "String::new()".to_string(),
+                };
                 self.line(&format!(
-                    "if !({}) {{ panic!(\"assertion failed\"); }}",
-                    c
+                    "if !({}) {{ __qraise(\"AssertionError\", {}); }}",
+                    c, mcode
                 ));
                 Ok(())
             }
@@ -2871,30 +3089,23 @@ impl Gen {
             return self.module_call_code(&module, &symbol, args, kwargs);
         }
         if let Some(info) = self.classes.get(name).cloned() {
-            if !kwargs.is_empty() {
-                return Err(format!("class '{}' does not support keyword arguments", name));
-            }
-            if args.len() != info.init_args.len() {
-                return Err(format!(
-                    "class '{}' expects {} constructor argument(s), got {}",
-                    name,
-                    info.init_args.len(),
-                    args.len()
-                ));
-            }
-            for (i, a) in args.iter().enumerate() {
-                let at = self.expr_ty(a)?;
-                if at != info.init_args[i] {
-                    return Err(format!(
-                        "argument {} to '{}' has type {:?}, expected {:?}",
-                        i + 1,
-                        name,
-                        at,
-                        info.init_args[i]
-                    ));
-                }
-            }
-            let parts = self.gen_args_typed(args, &info.init_args)?;
+            let ctx = format!("class '{}'", name);
+            let bound = bind_call(
+                &ctx,
+                &info.init_params,
+                &info.init_args,
+                &info.init_defaults,
+                info.init_vararg,
+                info.init_varkw,
+                &info.init_kwonly,
+                args,
+                kwargs,
+                &self.env,
+                &self.funcs,
+                &self.classes,
+                &self.modules,
+            )?;
+            let parts = self.gen_bound(&info.init_args, &bound)?;
             return Ok(format!(
                 "Rc::new(RefCell::new({}::new({})))",
                 name,
@@ -3197,9 +3408,15 @@ impl Gen {
             "type" => Err(format!("{}() is not supported", name)),
             _ => match self.funcs.get(name).cloned() {
                 Some(sig) => {
-                    let bound = bind_user_call(
-                        name,
-                        &sig,
+                    let ctx = format!("function '{}'", name);
+                    let bound = bind_call(
+                        &ctx,
+                        &sig.param_names,
+                        &sig.params,
+                        &sig.defaults,
+                        sig.vararg,
+                        sig.varkw,
+                        &sig.kwonly,
                         args,
                         kwargs,
                         &self.env,
@@ -3207,21 +3424,7 @@ impl Gen {
                         &self.classes,
                         &self.modules,
                     )?;
-                    let mut parts: Vec<String> = Vec::new();
-                    for (i, e) in bound.fixed.iter().enumerate() {
-                        let t = sig.params[i].clone();
-                        let code = self.gen_expr(e)?;
-                        parts.push(self.copy_val(&t, code));
-                    }
-                    if let Some(vi) = sig.vararg {
-                        let et = sig.params[vi].clone();
-                        let mut items: Vec<String> = Vec::new();
-                        for e in &bound.extras {
-                            let code = self.gen_expr(e)?;
-                            items.push(self.copy_val(&et, code));
-                        }
-                        parts.push(format!("vec![{}]", items.join(", ")));
-                    }
+                    let parts = self.gen_bound(&sig.params, &bound)?;
                     Ok(format!("{}({})", name, parts.join(", ")))
                 }
                 None => Err(format!("unknown function '{}'", name)),
@@ -3561,27 +3764,23 @@ impl Gen {
                 let (owner, m) = found.ok_or_else(|| {
                     format!("super().{}() was not found in any base class", name)
                 })?;
-                if args.len() != m.params.len() {
-                    return Err(format!(
-                        "super().{}() expects {} argument(s), got {}",
-                        name,
-                        m.params.len(),
-                        args.len()
-                    ));
-                }
-                for (i, a) in args.iter().enumerate() {
-                    let at = self.expr_ty(a)?;
-                    if at != m.params[i] {
-                        return Err(format!(
-                            "argument {} to super().{}() has type {:?}, expected {:?}",
-                            i + 1,
-                            name,
-                            at,
-                            m.params[i]
-                        ));
-                    }
-                }
-                let parts = self.gen_args_typed(args, &m.params)?;
+                let ctx = format!("method '{}' of class '{}'", name, owner);
+                let bound = bind_call(
+                    &ctx,
+                    &m.def.params,
+                    &m.params,
+                    &m.def.defaults,
+                    m.def.vararg,
+                    m.def.varkw,
+                    &m.def.kwonly,
+                    args,
+                    kwargs,
+                    &self.env,
+                    &self.funcs,
+                    &self.classes,
+                    &self.modules,
+                )?;
+                let parts = self.gen_bound(&m.params, &bound)?;
                 return Ok(format!(
                     "self.__super_{}_{}({})",
                     owner,
@@ -3606,29 +3805,23 @@ impl Gen {
                                 cn, name
                             ));
                         }
-                        if args.len() != m.params.len() {
-                            return Err(format!(
-                                "method '{}.{}' expects {} argument(s), got {}",
-                                cn,
-                                name,
-                                m.params.len(),
-                                args.len()
-                            ));
-                        }
-                        for (i, a) in args.iter().enumerate() {
-                            let at = self.expr_ty(a)?;
-                            if at != m.params[i] {
-                                return Err(format!(
-                                    "argument {} to '{}.{}' has type {:?}, expected {:?}",
-                                    i + 1,
-                                    cn,
-                                    name,
-                                    at,
-                                    m.params[i]
-                                ));
-                            }
-                        }
-                        let parts = self.gen_args_typed(args, &m.params)?;
+                        let ctx = format!("method '{}.{}'", cn, name);
+                        let bound = bind_call(
+                            &ctx,
+                            &m.def.params,
+                            &m.params,
+                            &m.def.defaults,
+                            m.def.vararg,
+                            m.def.varkw,
+                            &m.def.kwonly,
+                            args,
+                            kwargs,
+                            &self.env,
+                            &self.funcs,
+                            &self.classes,
+                            &self.modules,
+                        )?;
+                        let parts = self.gen_bound(&m.params, &bound)?;
                         return Ok(format!("{}::{}({})", cn, name, parts.join(", ")));
                     }
                 }
@@ -3650,29 +3843,23 @@ impl Gen {
                 if m.is_property {
                     return Err(format!("'{}' is a property; use it without ()", name));
                 }
-                if args.len() != m.params.len() {
-                    return Err(format!(
-                        "method '{}' of class '{}' expects {} argument(s), got {}",
-                        name,
-                        cname,
-                        m.params.len(),
-                        args.len()
-                    ));
-                }
-                for (i, a) in args.iter().enumerate() {
-                    let at = self.expr_ty(a)?;
-                    if at != m.params[i] {
-                        return Err(format!(
-                            "argument {} to '{}.{}' has type {:?}, expected {:?}",
-                            i + 1,
-                            cname,
-                            name,
-                            at,
-                            m.params[i]
-                        ));
-                    }
-                }
-                let parts = self.gen_args_typed(args, &m.params)?;
+                let ctx = format!("method '{}' of class '{}'", name, cname);
+                let bound = bind_call(
+                    &ctx,
+                    &m.def.params,
+                    &m.params,
+                    &m.def.defaults,
+                    m.def.vararg,
+                    m.def.varkw,
+                    &m.def.kwonly,
+                    args,
+                    kwargs,
+                    &self.env,
+                    &self.funcs,
+                    &self.classes,
+                    &self.modules,
+                )?;
+                let parts = self.gen_bound(&m.params, &bound)?;
                 if m.is_static {
                     return Ok(format!("{}::{}({})", cname, name, parts.join(", ")));
                 }
@@ -7280,3 +7467,20 @@ impl QArgs {
     }
 }
 "##;
+
+fn pattern_captures(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Capture(n) => out.push(n.clone()),
+        Pattern::Seq(items) => {
+            for it in items {
+                pattern_captures(it, out);
+            }
+        }
+        Pattern::Class { fields, .. } => {
+            for (_, q) in fields {
+                pattern_captures(q, out);
+            }
+        }
+        _ => {}
+    }
+}

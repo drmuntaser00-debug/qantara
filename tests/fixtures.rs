@@ -280,17 +280,16 @@ fn unsupported_import_is_clear() {
 
 #[test]
 fn rejects_v09_out_of_scope() {
-    let e1 = qantara::convert("def f(**kw):\n    return 1\n").unwrap_err();
-    assert!(e1.contains("**kwargs"), "unexpected error: {}", e1);
+    assert!(qantara::convert("def f(**kw):\n    return 1\n").is_ok());
     let e2 = qantara::convert("@deco\ndef g():\n    return 1\n").unwrap_err();
     assert!(
         e2.contains("decorator @deco is not supported"),
         "unexpected error: {}",
         e2
     );
-    let e3 = qantara::convert("match 1:\n    case [a, b]:\n        print(a)\n").unwrap_err();
+    let e3 = qantara::convert("match 1:\n    case [a, *rest]:\n        print(a)\n").unwrap_err();
     assert!(
-        e3.contains("class and sequence patterns are not supported"),
+        e3.contains("star patterns are not supported"),
         "unexpected error: {}",
         e3
     );
@@ -317,5 +316,41 @@ fn rejects_v09_out_of_scope() {
         e7.contains("missing required argument 'a'"),
         "unexpected error: {}",
         e7
+    );
+}
+
+
+#[test]
+fn rejects_v10_out_of_scope() {
+    let e1 = qantara::convert("def f(a, *, b):\n    return a\nprint(f(1))\n").unwrap_err();
+    assert!(
+        e1.contains("missing required keyword-only argument 'b'"),
+        "unexpected error: {}",
+        e1
+    );
+    let e2 = qantara::convert("def f(a, **kw):\n    return a\nprint(f(1, x=1, y=\"s\"))\n")
+        .unwrap_err();
+    assert!(
+        e2.contains("**kwargs values must share one type"),
+        "unexpected error: {}",
+        e2
+    );
+    let e3 = qantara::convert("match 1:\n    case [a, b]:\n        print(a)\n").unwrap_err();
+    assert!(
+        e3.contains("pattern is a sequence"),
+        "unexpected error: {}",
+        e3
+    );
+    let e4 = qantara::convert("assert 1 == 1, 5\n").unwrap_err();
+    assert!(
+        e4.contains("assert message must be a string"),
+        "unexpected error: {}",
+        e4
+    );
+    let e5 = qantara::convert("match 1:\n    case Point(x=0):\n        print(1)\n").unwrap_err();
+    assert!(
+        e5.contains("pattern is class 'Point'"),
+        "unexpected error: {}",
+        e5
     );
 }
