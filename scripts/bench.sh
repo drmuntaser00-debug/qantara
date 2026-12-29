@@ -93,17 +93,16 @@ lines = []
 lines.append("# نتائج قياس الأداء")
 lines.append("")
 lines.append("- التاريخ (UTC): %s" % os.environ["BENCH_DATE_UTC"])
-lines.append("- Ø§ÙÙÙÙÙØª: %s" % os.environ["BENCH_COMMIT"])
-lines.append("- Ø§ÙØ¬ÙØ§Ø²: %s â Ø£Ø±ÙØ§Ù§Ø³ØªØ±Ø´Ø§Ø¯ÙØ© (ÙØ³ÙØ· 3 ØªØ´ØºÙÙØ§ØªØØ¤ÙØª CI ÙÙÙ Ø¶Ø¬ÙØ¬)" % os.environ["BENCH_MACHINE"])
+lines.append("- الكوميت: %s" % os.environ["BENCH_COMMIT"])
+lines.append("- الجهاز: %s — أرقام استرشادية (وسيط 3 تشغيلات، مؤقت CI فيه ضجيج)" % os.environ["BENCH_MACHINE"])
 lines.append("")
-lines.append("| Ø§ÙØ¨Ø±ÙØ§Ù | Python (ÙÙÙ Ø«Ø§ÙÙØ©) | ØªØ±Ø¬Ùc -O (ÙÙÙÙ Ø«Ø§ÙÙØ©) | Rust (ÙÙÙ Ø«Ø§ÙÙØ©) | Ø­Ø¬ÙÙÙØ¯Ø± (Ø¨Ø§ÙØª) | Ø³Ø±Ø¹Ø© Rust ÙØ§Ø¨Ù Python |")
+lines.append("| البرنامج | Python (مللي ثانية) | ترجمة rustc -O (مللي ثانية) | Rust (مللي ثانية) | حجم المصدر (بايت) | سرعة Rust مقابل Python |")
 lines.append("|---|---:|---:|---:|---:|---:|")
 for name, py_t, cc_t, rs_t, sz in rows:
     speed = (py_t / rs_t) if rs_t > 0 else 0.0
     lines.append("| %s | %s | %s | %s | %d | %.1fx |" % (name, ms(py_t), ms(cc_t), ms(rs_t), sz, speed))
 lines.append("")
-lines.append("ØªÙÙÙØª Python ÙRust ÙÙ Ø²Ù ØªØ´ØºÙÙ Ø§ÙØ¹ÙÙØ© ÙØ§ÙØ© (Ø¨Ø¯Ø¡ Ø§ÙØªØ´ØºÙÙ + Ø§ÙØªÙÙÙØ°). Ø§ÙØªØ±Ø¬Ù Ø¨Ù rustc --edition=2021 -O. ÙØ§ ØªÙØ¬Ø¯ Ø£Ù Ø§Ø®ØªØ¨Ø§Ø±Ø§Øª Ø¹ÙÙ Ø§ÙØ£Ø²ÙÙØ©Ø ÙØ§ÙØ§Ø®ØªØ¨Ø§Ø± Ø§ÙÙØ­ÙØ¯ Ø£Ù Ø§ÙØ¨Ø±Ø§Ù ØªØ¹Ù ÙÙØ§ØªØ¬ Rust ÙØ·Ø§Ø¨Ù Python.")
-
+lines.append("توقيت Python وRust هو زمن تشغيل العملية كاملة (بدء التشغيل + التنفيذ). الترجمة بـ rustc --edition=2021 -O. لا توجد أي اختبارات على الأزمنة، والاختبار الوحيد أن البرامج تعمل وناتج Rust يطابق Python.")
 # Parallel conversion synthetic benchmark: 200 chained modules, -j1 vs default jobs.
 tdir = tempfile.mkdtemp(prefix="qantara_scale_")
 try:

@@ -138,6 +138,26 @@ cd /tmp/qantara_app && cargo run
 ./target/release/qantara - -o out.rs < example.py
 ./target/release/qantara --version
 ./target/release/qantara --help
+./target/release/qantara --jobs 4 examples/multifile/main.py -o out.rs
+./target/release/qantara examples/multifile/main.py --cache-dir .qantara-cache --cache-stats
+```
+
+## التوسّع والأداء
+
+- **جدول الرموز الموحّد (`src/symtab.rs`)**: عند ترجمة مشروع متعدد الملفات تُبنى فهرسة واحدة لكل الموديولات المحلية (الدوال والأصناف والثوابت مع الموديول والسطر والتوقيع)، وتُحلّ الاستيرادات من خلالها (`import pkg.mod`، `from pkg.mod import name`، والـ aliases). الاستيراد الدائري والتعريف المكرّر داخل نفس الموديول يُبلَّغ عنهما برسالة واضحة، والملفات المحلية تُحلّ بنفس قواعد بايثون (`module.py` أو `package/__init__.py`).
+- **تحويل متوازٍ (`--jobs N` أو `-j N`)**: الموديولات المستقلة تُحلَّل وتُحوَّل بالتوازي عبر خيوط `std` (بدون مكتبات خارجية). الافتراضي عدد أنوية الجهاز بحد أقصى 8، و`--jobs 1` للتشغيل التسلسلي. النتائج تُجمع بترتيب المصدر، فالمخرجات مطابقة بالبايت مهما اختلف عدد الخيوط (مثبت على `fixtures/multifile` وعلى مشروع صناعي بـ200 موديول في `tests/scale.rs`).
+- **كاش بمفتاح المحتوى (اختياري، مطفأ افتراضيًا)**: `--cache-dir <dir>` أو متغير البيئة `QANTARA_CACHE` يخزّن ناتج تحويل كل موديول تحت بصمة FNV-1a 64 للإصدار واسم الموديول ومحتواه. عند تطابق البصمة يُعاد استخدام الموديول المحوَّل بدون إعادة تحليله، ويبقى ضمن الناتج بنفس الشكل. عدّل أي ملف فيتغيّر مفتاحه فقط ويعيد ترجمته؛ أضف `--cache-stats` لطباعة عدد الإصابات والغيابات على stderr.
+- **تشخيص عدة أخطاء في تشغيل واحد**: المحلل يستعيد بعد الجملة الفاسدة ويتخطى إلى أول جملة عليا تالية، فيجمع حتى 20 خطأ في المرة (أكواد E001/E010 مع أرقام الأسطر والأعمدة)، والـCLI يطبعها كلها ويخرج بخطأ. أي ملف به أخطاء لا يُنتج له Rust جزئي إطلاقًا.
+
+```bash
+# تسلسلي مقابل متوازٍ (الناتج نفسه بالبايت)
+./target/release/qantara examples/multifile/main.py -j 1 -o out-j1.rs
+./target/release/qantara examples/multifile/main.py -j 4 -o out-j4.rs
+cmp out-j1.rs out-j4.rs && echo identical
+
+# الكاش الاختياري: أول تشغيل غياب ثم إصابة
+QANTARA_CACHE_STATS=1 ./target/release/qantara examples/multifile/main.py --cache-dir .qantara-cache
+QANTARA_CACHE_STATS=1 ./target/release/qantara examples/multifile/main.py --cache-dir .qantara-cache
 ```
 
 ## استخدام قنطرة مع مساعدات الذكاء الاصطناعي (MCP)
@@ -282,6 +302,15 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.14.0
+
+- جدول رموز موحّد للمشروع كله (`src/symtab.rs`) يحلّ الاستيرادات ويكشف الدورات والتعريفات المكرّرة.
+- تحويل متوازٍ لكل موديول مع `--jobs N` (افتراضي: الأنوية بحد 8) ومخرجات حتمية مطابقة لـ`-j1`.
+- كاش اختياري بمفتاح تجزئة المحتوى (`--cache-dir` / `QANTARA_CACHE`) مع `--cache-stats`.
+- استرجاع من أخطاء المحلل: حتى 20 خطأ في التشغيل الواحد مع بقاء الملف الفاسد بلا ناتج جزئي.
+- إصلاح اختبار MCP HTTP غير المستقر (انتظار `/health` + إعادة محاولة الاتصال).
+- 68 fixture + multifile + package_demo + أخطاء + 200 موديول صناعي كلها مطابقة، وCargo إلى 0.14.0.
 
 ## ما الجديد في v0.13.0
 
