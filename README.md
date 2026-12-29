@@ -1,1 +1,17 @@
-IyDZgtmG2LfYsdipIChRYW50YXJhKQoK2YLZhti32LHYqSA9IMKr2KzYs9ixwrsuINij2K/Yp9ipINmF2YPYqtmI2KjYqSDYqNmAIFJ1c3Qg2KrYrdmI2ZHZhCDZg9mI2K8gUHl0aG9uINil2YTZiSDZg9mI2K8gUnVzdNiMINmE2YbYt9in2YIg2YXYudmE2YYg2YXZhiDYp9mE2YTYutip2Iwg2YjZhdiq2K3ZgtmC2Kkg2KjYp9iu2KrYqNin2LHYp9iqINiq2YLYp9ix2YYg2YbYp9iq2Kwg2KfZhNiq2LTYutmK2YQg2YXYuSBQeXRob24uCgojIyDYp9mE2K3Yp9mE2KkKCtmG2LPYrtipIHYwLjcuMC4g2KfZhNiq2K3ZiNmK2YQg2YrZhdixINio2KvZhNin2Ksg2YXYsdin2K3ZhDoKCjEuINiq2K3ZhNmK2YQgUHl0aG9uINil2YTZiSDYtNis2LHYqSDYp9mE2YPZiNivIChBU1QpINi52KjYsSBsZXhlciDZiCBwYXJzZXIg2K7Yp9i12YrZhiDYqNin2YTYo9iv2KfYqSAo2KjYr9mI2YYg2KrYqNi52YrYp9iqINiu2KfYsdis2YrYqSkKMi4g2KfYs9iq2YbYqtin2Kwg2KfZhNij2YbZiNin2Lkg2YjYqNmG2KfYoSDYqNmK2KbYqSDYp9mE2LHZhdmI2LIgKNiv2YjYp9mE2Iwg2KPYtdmG2KfZgdiMINir2YjYp9io2Kog2KfZhNij2LXZhtin2YHYjCDZiNit2K/Yp9iqINmF2LPYqtmI2LHYr9ip2Iwg2K3YstmFINmF2K3ZhNmK2KkpCjMuINiq2YjZhNmK2K8g2YPZiNivIFJ1c3Qg2YXYs9iq2YLZhNiMINmF2Lkg2K/ZiNin2YQg2YXYs9in2LnYr9ipINmF2K/Zhdis2Kkg2YHZiiDYp9mE2YXZhNmBINin2YTZhtin2KrYrCAo2KjYr9mI2YYgY3JhdGVzINiu2KfYsdis2YrYqSkKCtin2YTZg9mI2K8g2KfZhNmF2YjZhNmR2K8g2YrYudiq2YXYryDYudmE2YkgUnVzdCDYp9mE2YLZitin2LPZiiDZgdmC2LcgKGBzdGRgKdiMINmB2YrZhdmD2YYg2KrYsdis2YXYqtmHINio2YAgYHJ1c3RjYCDZhdio2KfYtNix2Kkg2KPZiCDYqti02LrZitmE2Ycg2YPZhUmV2YXIiOiBudWxsfQ==
+# قنطرة (Qantara)
+
+قنطرة = «جسر». أداة مكتوبة بـ Rust تحوّل كود Python إلى كود Rust، لنطاق معلن من اللغة، ومتحققة باختبارات تقارن ناتج التشغيل مع Python.
+
+## الحالة
+
+نسخة v0.7.0. التحويل يمر بثلاث مراحل:
+
+1. تحليل Python إلى شجرة الكود (AST) عبر lexer و parser خاصين بالأداة (بدون تبعيات خارجية)
+2. استنتاج الأنواع وبناء بيئة الرموز (دوال، أصناف، ثوابت الأصناف، وحدات مستوردة، حزم محلية)
+3. توليد كود Rust مستقل، مع دوال مساعدة مدمجة في الملف الناتج (بدون crates خارجية)
+
+الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن ترجمته بـ `rustc` مباشرة أو تشغيله كمI�ناتاب (بدون crates خارجية)
+
+## الميزات المدعومة
+
+| المجال | المدعوم i�اة المييرات والأنواع تُستنبص͌ بـ دوال مساعدة مدمجة في الملف الناتج (بدون crates خارجية)
