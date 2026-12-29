@@ -1,8 +1,10 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
+
+use qantara::Options;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -23,6 +25,9 @@ fn print_help() {
     println!("    --emit-dir <dir>  write a Cargo project (Cargo.toml + src/main.rs)");
     println!("    --json-diagnostics  print each error as one JSON object (alias: --error-format json)");
     println!("    --error-format <text|json>  choose plain diagnostics or JSON diagnostics");
+    println!("    -j, --jobs <N>  convert modules in parallel with N worker threads (default: cores, max 8)");
+    println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or set QANTARA_CACHE)");
+    println!("    --cache-stats  print cache hit/miss counts to stderr");
     println!("    -h, --help     show this help");
     println!("    -V, --version  show the version");
 }
@@ -36,6 +41,12 @@ fn report_error(raw: &str, src: &str, file: &str, json_diag: bool) {
     }
 }
 
+fn report_errors(errs: &[String], src: &str, file: &str, json_diag: bool) {
+    for e in errs {
+        report_error(e, src, file, json_diag);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut input: Option<String> = None;
@@ -43,6 +54,9 @@ fn main() {
     let mut check_only = false;
     let mut emit_dir: Option<String> = None;
     let mut json_diag = false;
+    let mut jobs: Option<usize> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_stats = false;
     let mut i = 1usize;
     while i < args.len() {
         let a = &args[i];
@@ -54,6 +68,41 @@ fn main() {
             return;
         } else if a == "--check" {
             check_only = true;
+            i += 1;
+        } else if a == "--cache-stats" {
+            cache_stats = true;
+            i += 1;
+        } else if a == "--jobs" || a == "-j" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --jobs needs a positive number");
+                process::exit(2);
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n >= 1 => jobs = Some(n),
+                _ => {
+                    eprintln!("error: --jobs needs a positive number");
+                    process::exit(2);
+                }
+            }
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--jobs=") {
+            match v.parse::<usize>() {
+                Ok(n) if n >= 1 => jobs = Some(n),
+                _ => {
+                    eprintln!("error: --jobs needs a positive number");
+                    process::exit(2);
+                }
+            }
+            i += 1;
+        } else if a == "--cache-dir" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --cache-dir needs a directory");
+                process::exit(2);
+            }
+            cache_dir = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--cache-dir=") {
+            cache_dir = Some(PathBuf::from(v));
             i += 1;
         } else if a == "--json-diagnostics" {
             json_diag = true;
@@ -132,22 +181,32 @@ fn main() {
     } else {
         path.clone()
     };
+    let mut opts = Options::new();
+    if let Some(n) = jobs {
+        opts.jobs = n;
+    }
+    if let Some(d) = cache_dir {
+        opts.cache_dir = Some(d);
+    }
+    if cache_stats {
+        opts.cache_stats = true;
+    }
     if check_only {
-        match qantara::check(&src) {
+        match qantara::check_all(&src) {
             Ok(()) => {
                 println!("ok");
             }
-            Err(e) => {
-                report_error(&e, &src, &file_label, json_diag);
+            Err(errs) => {
+                report_errors(&errs, &src, &file_label, json_diag);
                 process::exit(1);
             }
         }
         return;
     }
     let result = if path == "-" {
-        qantara::convert(&src)
+        qantara::convert_file_opts(&src, Path::new("main.py"), &opts)
     } else {
-        qantara::convert_file(&src, Path::new(&path))
+        qantara::convert_file_opts(&src, Path::new(&path), &opts)
     };
     match result {
         Ok(code) => {
@@ -185,8 +244,8 @@ fn main() {
                 None => print!("{}", code),
             }
         }
-        Err(e) => {
-            report_error(&e, &src, &file_label, json_diag);
+        Err(errs) => {
+            report_errors(&errs, &src, &file_label, json_diag);
             process::exit(1);
         }
     }

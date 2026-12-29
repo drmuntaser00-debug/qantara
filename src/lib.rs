@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod cache;
 pub mod codegen;
 pub mod diag;
 pub mod http;
@@ -6,12 +7,54 @@ pub mod ir;
 pub mod json;
 pub mod lexer;
 pub mod mcp;
+pub mod multierror;
 pub mod parser;
 pub mod project;
+pub mod project_v2;
+pub mod symtab;
 pub mod types;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use ast::Stmt;
+
+/// Conversion options shared by the CLI and library callers.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// Number of worker threads for per-module parsing/conversion (1 = sequential).
+    pub jobs: usize,
+    /// Optional directory for the opt-in content-hash module cache.
+    pub cache_dir: Option<PathBuf>,
+    /// Print cache hit/miss counts to stderr (used by tests; off by default).
+    pub cache_stats: bool,
+}
+
+impl Options {
+    pub fn new() -> Self {
+        let default_jobs = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let cache_dir = std::env::var("QANTARA_CACHE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let cache_stats = std::env::var("QANTARA_CACHE_STATS")
+            .ok()
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false);
+        Options {
+            jobs: default_jobs,
+            cache_dir,
+            cache_stats,
+        }
+    }
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options::new()
+    }
+}
 
 /// Translate Python source (within the declared subset) to Rust source.
 pub fn convert(source: &str) -> Result<String, String> {
@@ -26,13 +69,30 @@ pub fn check(source: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate syntax only and report every recoverable syntax error.
+pub fn check_all(source: &str) -> Result<(), Vec<String>> {
+    match multierror::parse_module_multi(source) {
+        Ok(_) => Ok(()),
+        Err(errs) => Err(errs),
+    }
+}
+
 /// Convert a main file together with local modules it imports (merged into one file).
 pub fn convert_project(source: &str, path: &Path) -> Result<Vec<Stmt>, String> {
-    project::convert_project(source, path)
+    project_v2::convert_project(source, path)
 }
 
 /// Convert a main file (with local imports) straight to Rust source.
 pub fn convert_file(source: &str, path: &Path) -> Result<String, String> {
-    let stmts = convert_project(source, path)?;
-    codegen::generate(&stmts)
+    convert_file_opts(source, path, &Options::default()).map_err(|es| es.join("\n"))
+}
+
+/// Convert with explicit options; reports all syntax errors from a file at once.
+pub fn convert_file_opts(
+    source: &str,
+    path: &Path,
+    opts: &Options,
+) -> Result<String, Vec<String>> {
+    let stmts = project_v2::convert_project_opts(source, path, opts)?;
+    codegen::generate(&stmts).map_err(|e| vec![e])
 }
