@@ -1,0 +1,20 @@
+name: apply-patch
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch
+        run: |
+          base64 -d patch.b64 | gunzip > /tmp/p.diff
+          git apply --check /tmp/p.diff
+          git apply /tmp/p.diff
+          git config user.email "drmuntaser00@icloud.com"
+          git config user.name "منتصر محمد احمد محمد"
+          git add -A
+          git commit -m "IR slice 4: class/func/yield/lambda in IR"
+          git push
