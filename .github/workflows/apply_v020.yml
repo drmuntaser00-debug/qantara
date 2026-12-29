@@ -21,6 +21,7 @@ jobs:
           python3 patch_v020/b2.py
           python3 patch_v020/b3.py
           python3 patch_v020/c.py
+          python3 patch_v020/fix2.py
       - name: Test
         run: cargo test
       - name: Commit and push
