@@ -1,4 +1,6 @@
-use crate::ast::{BinOp, Stmt, UnOp};
+use std::collections::HashSet;
+
+use crate::ast::{BinOp, Pattern, Stmt, UnOp};
 use crate::ir::{IrExpr, IrExprKind, IrStmt, Lowerer};
 use crate::types::{elem_type_of_iter, module_attr_ty, Ty};
 
@@ -318,7 +320,363 @@ impl Gen {
                     Ok(())
                 }
             },
+            IrStmt::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            } => {
+                self.check_try_body_ir(body, &HashSet::new())?;
+                for h in handlers {
+                    self.check_try_body_ir(&h.body, &HashSet::new())?;
+                }
+                self.check_try_body_ir(orelse, &HashSet::new())?;
+                self.check_try_body_ir(finally, &HashSet::new())?;
+                let tmp = self.fresh("__try");
+                self.line(&format!(
+                    "let {} = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{",
+                    tmp
+                ));
+                self.indent += 1;
+                for st in body {
+                    self.gen_stmt_ir(st)?;
+                }
+                self.indent -= 1;
+                self.line("}));");
+                let needs_finally = !finally.is_empty();
+                let perr = self.fresh("__perr");
+                let pend = self.fresh("__pending");
+                if needs_finally {
+                    self.line(&format!(
+                        "let mut {}: Option<Box<dyn std::any::Any + Send>> = None;",
+                        pend
+                    ));
+                }
+                self.line(&format!("if let Err({}) = {} {{", perr, tmp));
+                self.indent += 1;
+                let qerr = self.fresh("__qerr");
+                self.line(&format!("let {} = __qerror_of(&{});", qerr, perr));
+                let mut first = true;
+                for h in handlers {
+                    let cond = if h.kinds.is_empty() {
+                        "true".to_string()
+                    } else {
+                        let parts: Vec<String> = h
+                            .kinds
+                            .iter()
+                            .map(|k| format!("__qmatch(&{}, \"{}\")", qerr, escape_str_lit(k)))
+                            .collect();
+                        format!("({})", parts.join(" || "))
+                    };
+                    if first {
+                        self.line(&format!("if {} {{", cond));
+                        first = false;
+                    } else {
+                        self.line(&format!("}} else if {} {{", cond));
+                    }
+                    self.indent += 1;
+                    self.exc_stack.push(qerr.clone());
+                    if let Some(nm) = &h.name {
+                        self.env.insert(nm.clone(), Ty::Str);
+                        self.declared.insert(nm.clone());
+                        self.line(&format!("let mut {}: String = {}.msg.clone();", nm, qerr));
+                    }
+                    for st in &h.body {
+                        self.gen_stmt_ir(st)?;
+                    }
+                    self.exc_stack.pop();
+                    self.indent -= 1;
+                }
+                if !first {
+                    self.line("} else {");
+                    self.indent += 1;
+                    if needs_finally {
+                        self.line(&format!("{} = Some({});", pend, perr));
+                    } else {
+                        self.line(&format!("std::panic::resume_unwind({});", perr));
+                    }
+                    self.indent -= 1;
+                    self.line("}");
+                } else {
+                    if needs_finally {
+                        self.line(&format!("{} = Some({});", pend, perr));
+                    } else {
+                        self.line(&format!("std::panic::resume_unwind({});", perr));
+                    }
+                }
+                self.indent -= 1;
+                self.line("} else {");
+                self.indent += 1;
+                for st in orelse {
+                    self.gen_stmt_ir(st)?;
+                }
+                self.indent -= 1;
+                self.line("}");
+                if needs_finally {
+                    for st in finally {
+                        self.gen_stmt_ir(st)?;
+                    }
+                    let pp = self.fresh("__pend");
+                    self.line(&format!("if let Some({}) = {} {{", pp, pend));
+                    self.indent += 1;
+                    self.line(&format!("std::panic::resume_unwind({});", pp));
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                Ok(())
+            }
+            IrStmt::With {
+                path,
+                mode,
+                as_name,
+                body,
+            } => {
+                let mode_str = match mode {
+                    None => "r".to_string(),
+                    Some(s) => s.clone(),
+                };
+                if !matches!(mode_str.as_str(), "r" | "w" | "a") {
+                    return Err(format!(
+                        "file mode '{}' is not supported (use \"r\", \"w\" or \"a\")",
+                        mode_str
+                    ));
+                }
+                let pt = self.ir_ty(path)?;
+                if pt != Ty::Str {
+                    return Err("open() path must be a string".to_string());
+                }
+                let pcode = self.gen_expr_ir(path)?;
+                self.env.insert(as_name.clone(), Ty::File);
+                self.declared.insert(as_name.clone());
+                self.line(&format!(
+                    "let mut {}: QFile = QFile::open(({}).as_str(), \"{}\");",
+                    as_name, pcode, mode_str
+                ));
+                self.block_ir(body)?;
+                Ok(())
+            }
+            IrStmt::Match { subject, cases } => {
+                let sty = self.ir_ty(subject)?;
+                if sty == Ty::Unit {
+                    return Err("match subject has no value".to_string());
+                }
+                let scode = self.gen_expr_ir(subject)?;
+                let tmp = self.fresh("__match");
+                let init = self.copy_val(&sty, scode);
+                self.line(&format!("let {}: {} = {};", tmp, sty.rust(), init));
+                for (ci, c) in cases.iter().enumerate() {
+                    let is_plain_capture =
+                        c.patterns.len() == 1 && matches!(c.patterns[0], Pattern::Capture(_));
+                    if is_plain_capture && ci + 1 != cases.len() {
+                        return Err(
+                            "capture pattern 'case name:' must be the last case".to_string()
+                        );
+                    }
+                    let mut captured: Vec<String> = Vec::new();
+                    for p in &c.patterns {
+                        pattern_captures(p, &mut captured);
+                    }
+                    let saved: Vec<(String, Option<Ty>, bool)> = captured
+                        .iter()
+                        .map(|n| {
+                            (
+                                n.clone(),
+                                self.env.get(n).cloned(),
+                                self.declared.contains(n),
+                            )
+                        })
+                        .collect();
+                    let mut cond_parts: Vec<String> = Vec::new();
+                    let mut bind_lines: Vec<String> = Vec::new();
+                    for p in &c.patterns {
+                        let (cond, binds) = self.gen_pattern(p, &sty, &tmp)?;
+                        cond_parts.push(cond);
+                        if c.patterns.len() > 1 && !binds.is_empty() {
+                            return Err("OR patterns cannot bind variables".to_string());
+                        }
+                        bind_lines.extend(binds);
+                    }
+                    let mut base = format!("({})", cond_parts.join(" || "));
+                    let guard_code = match &c.guard {
+                        Some(g) => Some(self.gen_cond_ir(g)?),
+                        None => None,
+                    };
+                    if let Some(gc) = &guard_code {
+                        if bind_lines.is_empty() {
+                            base = format!("({}) && ({})", base, gc);
+                        }
+                    }
+                    if ci == 0 {
+                        self.line(&format!("if {} {{", base));
+                    } else {
+                        self.line(&format!("}} else if {} {{", base));
+                    }
+                    self.indent += 1;
+                    for b in &bind_lines {
+                        self.line(b);
+                    }
+                    if let Some(gc) = guard_code.as_ref().filter(|_| !bind_lines.is_empty()) {
+                        self.line(&format!("if {} {{", gc));
+                        self.indent += 1;
+                        for st in &c.body {
+                            self.gen_stmt_ir(st)?;
+                        }
+                        self.indent -= 1;
+                        self.line("}");
+                    } else {
+                        for st in &c.body {
+                            self.gen_stmt_ir(st)?;
+                        }
+                    }
+                    self.indent -= 1;
+                    for (n, old_env, old_decl) in saved {
+                        match old_env {
+                            Some(t) => {
+                                self.env.insert(n.clone(), t);
+                            }
+                            None => {
+                                self.env.remove(&n);
+                            }
+                        }
+                        if old_decl {
+                            self.declared.insert(n);
+                        } else {
+                            self.declared.remove(&n);
+                        }
+                    }
+                }
+                self.line("}");
+                Ok(())
+            }
+            IrStmt::Raise { kind, msg } => {
+                match kind {
+                    None => {
+                        let qerr = self
+                            .exc_stack
+                            .last()
+                            .cloned()
+                            .ok_or_else(|| "bare raise is only valid inside an except block".to_string())?;
+                        self.line(&format!("__qraise(&{}.kind, {}.msg.clone());", qerr, qerr));
+                    }
+                    Some(k) => {
+                        let mcode = match msg {
+                            Some(e) => {
+                                let t = self.ir_ty(e)?;
+                                if t != Ty::Str {
+                                    return Err("raise message must be a string".to_string());
+                                }
+                                self.gen_expr_ir(e)?
+                            }
+                            None => "String::new()".to_string(),
+                        };
+                        self.line(&format!("__qraise(\"{}\", {});", escape_str_lit(k), mcode));
+                    }
+                }
+                Ok(())
+            }
+            IrStmt::Assert { cond, msg } => {
+                let c = self.gen_cond_ir(cond)?;
+                let mcode = match msg {
+                    Some(me) => {
+                        let t = self.ir_ty(me)?;
+                        if t != Ty::Str {
+                            return Err("assert message must be a string".to_string());
+                        }
+                        self.gen_expr_ir(me)?
+                    }
+                    None => "String::new()".to_string(),
+                };
+                self.line(&format!(
+                    "if !({}) {{ __qraise(\"AssertionError\", {}); }}",
+                    c, mcode
+                ));
+                Ok(())
+            }
         }
+    }
+
+    pub(crate) fn check_try_body_ir(
+        &self,
+        stmts: &[IrStmt],
+        local_vars: &HashSet<String>,
+    ) -> Result<(), String> {
+        for s in stmts {
+            match s {
+                IrStmt::Assign { name, .. } => {
+                    if !local_vars.contains(name)
+                        && !(self.declared.contains(name) && self.env.contains_key(name))
+                    {
+                        return Err(format!(
+                            "try block assigns '{}' which must be assigned before the try block",
+                            name
+                        ));
+                    }
+                }
+                IrStmt::AugAssign { target, .. } => {
+                    if let IrExprKind::Name(name) = &target.kind {
+                        if !local_vars.contains(name)
+                            && !(self.declared.contains(name) && self.env.contains_key(name))
+                        {
+                            return Err(format!(
+                                "try block assigns '{}' which must be assigned before the try block",
+                                name
+                            ));
+                        }
+                    }
+                }
+                IrStmt::Return(_) | IrStmt::Break | IrStmt::Continue => {
+                    return Err("return/break/continue inside try is not supported yet".to_string())
+                }
+                IrStmt::If { body, orelse, .. } => {
+                    self.check_try_body_ir(body, local_vars)?;
+                    self.check_try_body_ir(orelse, local_vars)?;
+                }
+                IrStmt::While { body, .. } => self.check_try_body_ir(body, local_vars)?,
+                IrStmt::ForRange { var, body, .. } => {
+                    let mut lv = local_vars.clone();
+                    lv.insert(var.clone());
+                    self.check_try_body_ir(body, &lv)?;
+                }
+                IrStmt::ForIn { vars, body, .. } => {
+                    let mut lv = local_vars.clone();
+                    for v in vars {
+                        lv.insert(v.clone());
+                    }
+                    self.check_try_body_ir(body, &lv)?;
+                }
+                IrStmt::Try {
+                    body,
+                    handlers,
+                    orelse,
+                    finally,
+                } => {
+                    self.check_try_body_ir(body, local_vars)?;
+                    for h in handlers {
+                        self.check_try_body_ir(&h.body, local_vars)?;
+                    }
+                    self.check_try_body_ir(orelse, local_vars)?;
+                    self.check_try_body_ir(finally, local_vars)?;
+                }
+                IrStmt::Match { cases, .. } => {
+                    for c in cases {
+                        self.check_try_body_ir(&c.body, local_vars)?;
+                    }
+                }
+                IrStmt::With { as_name, body, .. } => {
+                    let mut lv = local_vars.clone();
+                    lv.insert(as_name.clone());
+                    self.check_try_body_ir(body, &lv)?;
+                }
+                IrStmt::Raise { .. }
+                | IrStmt::Assert { .. }
+                | IrStmt::Pass
+                | IrStmt::Expr(_) => {}
+                IrStmt::Legacy(st) => {
+                    self.check_try_body(std::slice::from_ref(st), local_vars)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn gen_expr_ir(&mut self, e: &IrExpr) -> Result<String, String> {
