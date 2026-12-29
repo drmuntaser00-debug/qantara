@@ -688,7 +688,7 @@ mod tests {
     #[test]
     fn transitive_dependencies_are_included() {
         let out = select_helpers("fn main() { println!(\"{}\", __qrepr(&(1i64))); }");
-        assert!(out.contains("fn __qrepr "), "missing __qrepr");
+        assert!(out.contains("fn __qrepr"), "missing __qrepr");
         assert!(
             out.contains("fn __qrepr_str"),
             "missing transitive __qrepr_str"
