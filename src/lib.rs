@@ -26,6 +26,8 @@ pub struct Options {
     pub cache_dir: Option<PathBuf>,
     /// Print cache hit/miss counts to stderr (used by tests; off by default).
     pub cache_stats: bool,
+    /// Run the IR optimizer (constant folding + dead branch/code removal). On by default.
+    pub optimize: bool,
 }
 
 impl Options {
@@ -46,6 +48,7 @@ impl Options {
             jobs: default_jobs,
             cache_dir,
             cache_stats,
+            optimize: true,
         }
     }
 }
@@ -94,5 +97,5 @@ pub fn convert_file_opts(
     opts: &Options,
 ) -> Result<String, Vec<String>> {
     let stmts = project_v2::convert_project_opts(source, path, opts)?;
-    codegen::generate(&stmts).map_err(|e| vec![e])
+    codegen::generate_with_options(&stmts, opts.optimize).map_err(|e| vec![e])
 }
