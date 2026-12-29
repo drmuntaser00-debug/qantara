@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.18.0. التحويل يمر بثلاث مراحل:
+نسخة v0.20.0. التحويل يمر بثلاث مراحل:
 
 1. تحليل Python إلى شجرة الكود (AST) عبر lexer و parser خاصين بالأداة (بدون تبعيات خارجية)
 2. استنتاج الأنواع وبناء بيئة الرموز (دوال، أصناف، ثوابت الأصناف، وحدات مستوردة، حزم محلية)
@@ -52,7 +52,7 @@
 | التحكم | `if/elif/else`، `while` مع `break/continue`، `for range(...)` بخطوة، `for` على القوائم/النصوص/المجموعات/القواميس/الطوابير |
 | الدوال | `def` مع `return`، والأنواع تُستنتج من مواضع الاستدعاء؛ وسائط افتراضية `def f(a, b=2)`، ووسائط بالاسم `f(1, b=3)`، و`*args` (نوع واحد يُستنتج من مواضع النداء ويمثَّل `Vec<T>`)، و`/` للمعلمات الموضعية فقط، وتعليقات الأنواع `x: int` و`-> str` تُقرأ وتُتجاهل |
 | الدوال المدمجة | `len/str/int/float/bool/abs/sum/min/max/sorted/map/filter/enumerate/zip/any/all/round/isinstance/chr/ord/repr/range/list/set`؛ `enumerate` و`zip` ترجع قوائم tuples وتصلح لـ `for`، و`min/max/sorted` تدعم `key=` (lambda أو دالة أو `len`/`abs`/`ord`)، و`sum(xs, start)`، و`round(x, n)` |
-| f-strings | `{expr}`، `{{ }}`، صيغة `:.Nf` و`:d` و`:s` |
+| f-strings | `{expr}`، `{{ }}`، ومواصفات التنسيق المصغّرة `{:<10}` `{:>10}` `{:^10}` `{:05d}` `{:x}` `{:b}` `{:,.2f}` |
 | نصوص متعددة الأسطر واستمرار | نصوص بثلاث علامات اقتباس `"""..."""` و`'''...'''` بمحتوى متعدد الأسطر، واستمرار السطر بشرطة خلفية، والاستمرار الضمني داخل `()` و`[]` و`{}` مع تعليقات |
 | match/case | `match` مع أنماط حرفية (int/float/str/bool)، `_`، التقاط متغير `case n:` كآخر حالة، أنماط OR `case 1 | 2:`، وحارس `case _ if cond:` |
 | tuples | إنشاء، فهرسة ثابتة، فك تسلسل `a, b = ...`، `for k, v in ...` |
@@ -81,27 +81,27 @@
 
 | Python | Rust المولّد |
 |---|---|
-| `math.sqrt/pow/floor/ceil/fabs/sin/cos/tan/log/exp` و`gcd/lcm/factorial/isnan` و`pi/e/tau` | دوال وثوابت `f64`/`i64` القياسية |
+| `math.sqrt/pow/floor/ceil/fabs/sin/cos/tan/log/log2/log10/exp/trunc/hypot/copysign/comb/perm/prod` و`gcd/lcm/factorial/isnan` و`isinf/isfinite` و`pi/e/tau` | دوال وثوابت `f64`/`i64` القياسية |
 | `random.random/randint/choice/shuffle/seed` | مولّد xorshift ببذرة ثابتة داخل الكود (نتائجه حتمية وتتكرر مع نفس البذرة، لكنها ليست نفس تسلسل Python) |
-| `datetime.date/datetime/timedelta/now/today` + الخصائص و`strftime` والجمع والطرح | `QDate`/`QDateTime`/`QTimeDelta` بحساب تقويمي مدني (UTC) |
+| `datetime.date/datetime/timedelta/now/today` و`date.fromisoformat/date.today` + الخصائص و`total_seconds` و`strftime` (`%A/%B/%j`) والجمع والطرح | `QDate`/`QDateTime`/`QTimeDelta` بحساب تقويمي مدني (UTC) |
 | `collections.Counter` | `HashMap<T, i64>` مع عدّاد افتراضي صفر و`most_common` |
 | `collections.defaultdict(int/str/list/...)` | `HashMap` بقيمة افتراضية عند الفهرسة/`+=` |
 | `collections.deque` | `VecDeque<T>` مع `append/appendleft/pop/popleft/extend/clear/rotate` |
-| `json.dumps/loads/load/dump` | `QJson` مع محلّل ومُسلسِل مدمجين، و`json.dumps(..., indent=N)` لطباعة منسّقة، وقراءة/كتابة على ملفات `QFile` |
+| `json.dumps/loads/load/dump` | `QJson` مع محلّل ومُسلسِل مدمجين، و`json.dumps(..., indent=N)` لطباعة منسّقة و`sort_keys=True`، وفهرسة متسلسلة، وقراءة/كتابة على ملفات `QFile` |
 | `re.findall/search/match/finditer/sub/split` | محرك regex مبسط مدمج: حروف، `.`، `* + ?`، `[...]` و`[^...]`، `\d \w \s`، `^ $`، بدائل `\|`، ومجموعات التقاط مع `group(0/1/2...)` |
 | `hashlib.sha256/md5` + `.hexdigest()` | تنفيذ نقي بـ Rust لـ SHA-256 و MD5 داخل الكود المولّد (على النصوص) |
 | `base64.b64encode/b64decode` | تنفيذ base64 قياسي داخل الكود المولّد (على النصوص) |
 | `argparse.ArgumentParser` + `add_argument` + `parse_args` | قراءة `std::env::args` مع `--name`، `--flag` (`action="store_true"`)، `type=int/float/str/bool`، و`default=` |
-| `sys.argv/exit/stderr` | `std::env::args` و`std::process::exit` وكتابة على stderr (`sys.stderr.write` و`print(file=sys.stderr)`) |
-| `os.getcwd/listdir/makedirs/remove` و`os.environ.get` | دوال على `std::env`/`std::fs` (`makedirs` تدعم `exist_ok=True`) |
-| `os.path.join/exists/isfile/isdir/basename/dirname/splitext/abspath/sep` | دوال مسارات على `std::path` |
+| `sys.argv/exit/stderr/version` | `std::env::args` و`std::process::exit` وكتابة على stderr (`sys.stderr.write` و`print(file=sys.stderr)`) وسلسلة إصدار `3.12.0` |
+| `os.getcwd/listdir/makedirs/remove/mkdir/rmdir/rename/getenv/cpu_count` و`os.environ.get` | دوال على `std::env`/`std::fs` (`makedirs` تدعم `exist_ok=True`) |
+| `os.path.join/split/exists/getsize/getmtime/basename/dirname/isabs/normpath/isfile/isdir/splitext/abspath/sep` | دوال مسارات على `std::path` |
 | `itertools.chain/product/combinations/accumulate/repeat/islice/groupby` | دمج، حاصل ضرب (عنصرين)، توائم/ثلاثيات مرتّبة، مجاميع تراكمية، تكرار، تقطيع، وتجميع متتاليات متساوية (بدون `key=`) |
 | `functools.reduce/partial/lru_cache` | تقليل بدالتين (lambda أو دالة)، ودالة من معاملين مثبّتة الأول، و`@lru_cache` (يعمل كاستدعاء عادي بدون تخزين مؤقت فعلي) |
 | `pathlib.Path` | `QPath`: `read_text/write_text/exists/is_file/is_dir/mkdir(exist_ok=)/unlink/resolve/glob/iterdir`، خصائص `name/suffix/stem/parent`، والدمج بـ `p / "file"` و`str(p)` |
 | `csv.reader/writer/DictReader/DictWriter` | قراءة الملف كله كقائمة صفوف (`list[list[str]]`) أو قواميس (`DictReader`) وكتابة صفوف أو قواميس بعلامات اقتباس قياسية |
 | `time.sleep/time/monotonic/perf_counter` | `std::thread::sleep` و`SystemTime` كـ `f64` ثوانٍ |
 | `statistics.mean/median/stdev` | دوال على قوائم الأرقام تُرجع `f64` |
-| `string.ascii_letters/digits/ascii_lowercase/ascii_uppercase/punctuation/whitespace/hexdigits` | نصوص ثابتة |
+| `string.ascii_letters/digits/ascii_lowercase/ascii_uppercase/punctuation/whitespace/hexdigits/capwords` | نصوص ثابتة + `capwords` |
 | `dataclasses.dataclass` | decorator يتحول لصنف عادي مع `__init__` مولّد |
 
 ## القيود
@@ -118,7 +118,7 @@
 - `itertools.groupby` يجمع المتتاليات المتساوية المتجاورة فقط وبدون `key=`، و`repeat` يحتاج عددًا، و`islice` يأخذ حدودًا بسيطة.
 - `@lru_cache` مقبول كاستدعاء عادي (بدون تخزين مؤقت حقيقي).
 - `Path.glob` يدعم أنماطًا بسيطة (`*.txt`، `prefix*`، أو اسمًا حرفيًا) بدون `**`، والنتائج مرتّبة.
-- `json.dumps` يقبل `indent=` فقط ولا يقبل خيارات أخرى مثل `sort_keys` أو `ensure_ascii`.
+- `json.dumps` يقبل `indent=` و`sort_keys=True` فقط ولا يقبل خيارات أخرى مثل `ensure_ascii`.
 
 ## المشاريع المتعددة والـ CLI
 
@@ -340,6 +340,17 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.20.0
+
+- **مكتبة math أوسع**: `log2/log10/trunc/hypot/copysign/comb/perm/prod/isinf/isfinite` بالإضافة للموجود.
+- **نصوص**: `lstrip/rstrip` بحروف، `rsplit`، `partition/rpartition`، `swapcase`، `casefold`، `expandtabs`، `isupper/islower/istitle/isnumeric/isdecimal`، `removeprefix/removesuffix`، و`string.capwords`، وتنسيق مصغّر `{:<10}` `{:>10}` `{:^10}` `{:05d}` `{:x}` `{:b}` `{:,.2f}`.
+- **دوال مدمجة**: `bin/oct/hex`، `divmod`، `pow(a,b,mod)`، `int(x, base)`، `reversed`، `slice()` للفهرسة، `float("inf"/"nan")`، `zip` بثلاثة، `enumerate(start=)`، و`dict` من قائمة أزواج.
+- **حاويات**: `list.sort(key=...)` بدوال مسمّاة أو lambda، `sorted(..., reverse=True)`.
+- **نظام**: `os.path.split/getsize/getmtime/isabs/normpath`، `os.mkdir/rmdir/rename/getenv/cpu_count`، `sys.version`.
+- **json**: `dumps(sort_keys=True)` وفهرسة متسلسلة للـ JSON المتداخل.
+- **datetime**: `date.fromisoformat`، `date.today`، `timedelta.total_seconds()`، و`strftime` بـ `%A/%B/%j`.
+- 7 fixtures جديدة (69–75) بنفس بصمات Python، واختبارات كاملة، وCI أخضر، وCargo إلى 0.20.0.
 
 ## ما الجديد في v0.19.0
 

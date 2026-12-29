@@ -1,5 +1,18 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.20.0 — 2026-12-30
+
+- **stdlib breadth (part 1)** مع 7 fixtures جديدة تقارن ناتجها مع Python:
+  - math: `log2/log10/trunc/hypot/copysign/comb/perm/prod/isinf/isfinite`
+  - strings: `rsplit/partition/rpartition/swapcase/casefold/expandtabs/isupper/islower/istitle/isnumeric/isdecimal/removeprefix/removesuffix` و`string.capwords`
+  - builtins: `bin/oct/hex/divmod/pow(a,b,mod)/int(x,base)/reversed/slice()/float("inf")/zip(3)/enumerate(start=)/dict(pairs)`
+  - containers: `list.sort(key=...)` بدوال مسمّاة، `sorted(reverse=True)`
+  - os/sys: `os.path.split/getsize/getmtime/isabs/normpath` و`os.mkdir/rmdir/rename/getenv/cpu_count` و`sys.version`
+  - json: `dumps(sort_keys=True)` وفهرسة متسلسلة
+  - datetime: `date.fromisoformat` و`total_seconds()` و`strftime` بـ `%A/%B`
+  - formatting: مواصفات مصغّرة `{:<10} {:>10} {:^10} {:05d} {:x} {:b} {:,.2f}`
+- README وCargo.toml/Cargo.lock إلى 0.20.0.
+
 ## v0.19.0 — 2026-12-30
 
 - **تشخيصات بمواضع كاملة**: الـlexer بقى يرجع (سطر، عمود) 1-based لكل توكن عبر `tokenize_with_spans`، وأخطاء المحلل (parser) بقت بصيغة `line N:C: ...` مع عمود التوكن. الأخطاء الدلالية (أنواع/متغيرات/دوال) بتوصل لنفس السطر والعمود.

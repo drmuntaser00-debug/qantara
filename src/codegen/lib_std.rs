@@ -15,6 +15,7 @@ impl Gen {
             ("math", "e") => Ok("std::f64::consts::E".to_string()),
             ("math", "tau") => Ok("std::f64::consts::TAU".to_string()),
             ("sys", "argv") => Ok("__qargv()".to_string()),
+            ("sys", "version") => Ok("String::from(\"3.12.0\")".to_string()),
             ("os.path", "sep") | ("os.path", "pathsep") => {
                 Ok("String::from(std::path::MAIN_SEPARATOR.to_string())".to_string())
             }
@@ -75,6 +76,46 @@ impl Gen {
                     }
                     "factorial" => Ok(format!("__qfactorial({})", self.gen_expr(&args[0])?)),
                     "isnan" => Ok(format!("(({}) as f64).is_nan()", self.gen_expr(&args[0])?)),
+                    "log2" => Ok(format!("({}).log2()", a0.ok_or("log2 needs an argument")?)),
+                    "log10" => Ok(format!("({}).log10()", a0.ok_or("log10 needs an argument")?)),
+                    "trunc" => Ok(format!("({}).trunc() as i64", a0.ok_or("trunc needs an argument")?)),
+                    "isinf" => Ok(format!("(({}) as f64).is_infinite()", self.gen_expr(&args[0])?)),
+                    "isfinite" => Ok(format!("(({}) as f64).is_finite()", self.gen_expr(&args[0])?)),
+                    "hypot" => {
+                        let a1 = self.gen_expr(&args[1])?;
+                        Ok(format!("({}).hypot({} as f64)", a0.unwrap(), a1))
+                    }
+                    "copysign" => {
+                        let a1 = self.gen_expr(&args[1])?;
+                        Ok(format!("({}).copysign({} as f64)", a0.unwrap(), a1))
+                    }
+                    "comb" => {
+                        let a = self.gen_expr(&args[0])?;
+                        let b = self.gen_expr(&args[1])?;
+                        Ok(format!("__qcomb(({}) as i64, ({}) as i64)", a, b))
+                    }
+                    "perm" => {
+                        let a = self.gen_expr(&args[0])?;
+                        let b = self.gen_expr(&args[1])?;
+                        Ok(format!("__qperm(({}) as i64, ({}) as i64)", a, b))
+                    }
+                    "prod" => {
+                        let t = self.expr_ty(&args[0])?;
+                        let elem = elem_type_of_iter(&t)
+                            .ok_or_else(|| "math.prod() needs a list of numbers".to_string())?;
+                        let v = self.to_vec_expr(&args[0], &t)?;
+                        if elem == Ty::Int {
+                            Ok(format!(
+                                "{{ let __pv: Vec<i64> = {}; let mut __p: i64 = 1; for __x in __pv.iter() {{ __p = __qmul(__p, *__x); }} __p }}",
+                                v
+                            ))
+                        } else {
+                            Ok(format!(
+                                "{{ let __pv: Vec<f64> = {}; let mut __p: f64 = 1.0; for __x in __pv.iter() {{ __p *= *__x; }} __p }}",
+                                v
+                            ))
+                        }
+                    }
                     "sqrt" => Ok(format!("({}).sqrt()", a0.ok_or("sqrt needs an argument")?)),
                     "sin" => Ok(format!("({}).sin()", a0.ok_or("sin needs an argument")?)),
                     "cos" => Ok(format!("({}).cos()", a0.ok_or("cos needs an argument")?)),
@@ -135,6 +176,11 @@ impl Gen {
             "datetime" => match symbol {
                 "now" | "utcnow" => Ok("QDateTime::now()".to_string()),
                 "today" => Ok("QDate::today()".to_string()),
+                "date.today" => Ok("QDate::today()".to_string()),
+                "date.fromisoformat" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qdate_from_iso(&({}))", a))
+                }
                 "date" => {
                     let y = self.gen_expr(&args[0])?;
                     let m = self.gen_expr(&args[1])?;
@@ -212,9 +258,19 @@ impl Gen {
             "json" => match symbol {
                 "dumps" => {
                     let a = self.gen_expr(&args[0])?;
+                    let sort = match kwargs.iter().find(|(k, _)| k == "sort_keys") {
+                        Some((_, v)) => Some(self.gen_expr(v)?),
+                        None => None,
+                    };
                     if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "indent") {
                         let n = self.gen_expr(v)?;
                         return Ok(format!("__qjson_dumps_indent(&({}), ({} as usize))", a, n));
+                    }
+                    if let Some(sc) = sort {
+                        return Ok(format!(
+                            "if {} {{ __qjson_dumps_sorted(&({})) }} else {{ __qjson_dumps(&({})) }}",
+                            sc, a, a
+                        ));
                     }
                     Ok(format!("__qjson_dumps(&({}))", a))
                 }
@@ -229,6 +285,13 @@ impl Gen {
                 "dump" => {
                     let obj = self.gen_expr(&args[0])?;
                     let f = self.gen_expr(&args[1])?;
+                    if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "sort_keys") {
+                        let sc = self.gen_expr(v)?;
+                        return Ok(format!(
+                            "{{ let __jd = if {} {{ __qjson_dumps_sorted(&({})) }} else {{ __qjson_dumps(&({})) }}; ({}).write(__jd.as_str()) }}",
+                            sc, obj, obj, f
+                        ));
+                    }
                     Ok(format!(
                         "{{ let __jd = __qjson_dumps(&({})); ({}).write(__jd.as_str()) }}",
                         obj, f
@@ -328,6 +391,26 @@ impl Gen {
                 "splitext" => {
                     let a = self.gen_expr(&args[0])?;
                     Ok(format!("__qpath_splitext(&({}))", a))
+                }
+                "split" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_split(&({}))", a))
+                }
+                "getsize" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_getsize(&({}))", a))
+                }
+                "getmtime" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_getmtime(&({}))", a))
+                }
+                "isabs" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_isabs(&({}))", a))
+                }
+                "normpath" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_normpath(&({}))", a))
                 }
                 _ => Err(format!("os.path.{}() is not supported", symbol)),
             },
@@ -697,7 +780,51 @@ impl Gen {
                     };
                     Ok(format!("__qenviron_get(&({}), &({}))", k, d))
                 }
+                "mkdir" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let raw = self.gen_expr(&args[0])?;
+                    let c = if t == Ty::Path { format!("({}).__str()", raw) } else { raw };
+                    Ok(format!("__qmkdir(&({}))", c))
+                }
+                "rmdir" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let raw = self.gen_expr(&args[0])?;
+                    let c = if t == Ty::Path { format!("({}).__str()", raw) } else { raw };
+                    Ok(format!("__qrmdir(&({}))", c))
+                }
+                "rename" => {
+                    let t0 = self.expr_ty(&args[0])?;
+                    let t1 = self.expr_ty(&args[1])?;
+                    let r0 = self.gen_expr(&args[0])?;
+                    let r1 = self.gen_expr(&args[1])?;
+                    let c0 = if t0 == Ty::Path { format!("({}).__str()", r0) } else { r0 };
+                    let c1 = if t1 == Ty::Path { format!("({}).__str()", r1) } else { r1 };
+                    Ok(format!("__qrename(&({}), &({}))", c0, c1))
+                }
+                "getenv" => {
+                    let k = self.gen_expr(&args[0])?;
+                    let d = if args.len() >= 2 {
+                        self.gen_expr(&args[1])?
+                    } else {
+                        "String::new()".to_string()
+                    };
+                    Ok(format!("__qenviron_get(&({}), &({}))", k, d))
+                }
+                "cpu_count" => Ok("__qcpu_count()".to_string()),
                 _ => Err(format!("os.{} is not supported", symbol)),
+            },
+            "string" => match symbol {
+                "capwords" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let sep = if args.len() == 2 {
+                        let s = self.gen_expr(&args[1])?;
+                        format!("Some(({}).clone())", s)
+                    } else {
+                        "None".to_string()
+                    };
+                    Ok(format!("__qcapwords(&({}), {})", a, sep))
+                }
+                _ => Err(format!("string.{}() is not supported", symbol)),
             },
             _ => Err(format!("unsupported module '{}'", module)),
         }

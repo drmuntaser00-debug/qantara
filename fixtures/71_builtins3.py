@@ -1,0 +1,12 @@
+print(bin(5), bin(-5), oct(8), hex(255), hex(-255))
+print(divmod(7, 2), divmod(-7, 2), divmod(7.5, 2.0))
+print(pow(2, 10), pow(2, 10, 1000), pow(-2, 3, 5))
+print(round(3.5), round(2.5), round(3.14159, 2))
+print(int("ff", 16), int("-101", 2), int("0", 10), int("777", 8))
+print(float("inf"), float("-inf"))
+print(list(reversed([1, 2, 3])), list(reversed("abc")))
+xs = [10, 20, 30, 40]
+print(xs[slice(1, 3)], xs[slice(2)], xs[slice(0, 4, 2)])
+sl = slice(1, 4, 2)
+print(xs[sl], "abcdef"[slice(1, 5, 2)])
+print(bool(""), bool("x"), bool(0), bool(1))

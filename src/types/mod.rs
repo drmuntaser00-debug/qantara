@@ -68,6 +68,7 @@ pub enum Ty {
     Stderr,
     ArgParser(ArgInfo),
     Args(ArgInfo),
+    Slice,
 }
 
 impl Ty {
@@ -111,6 +112,7 @@ impl Ty {
             Ty::Stderr => "QStderr".to_string(),
             Ty::ArgParser(_) => "QArgParser".to_string(),
             Ty::Args(_) => "QArgs".to_string(),
+            Ty::Slice => "QSlice".to_string(),
         }
     }
 

@@ -129,25 +129,7 @@ pub fn infer_ty(
                         return Err("f-string expression has no value".to_string());
                     }
                     if let Some(sp) = spec {
-                        let ok = sp.is_empty()
-                            || sp == "d"
-                            || sp == "s"
-                            || (sp.starts_with('.')
-                                && sp.ends_with('f')
-                                && sp[1..sp.len() - 1].chars().all(|c| c.is_ascii_digit())
-                                && sp.len() > 2);
-                        if !ok {
-                            return Err(format!(
-                                "unsupported f-string format spec ':{}' (supported: :.Nf, :d, :s)",
-                                sp
-                            ));
-                        }
-                        if sp.ends_with('f') && !t.numeric() {
-                            return Err("f-string ':f' format needs a number".to_string());
-                        }
-                        if sp == "d" && t != Ty::Int {
-                            return Err("f-string ':d' format needs an int".to_string());
-                        }
+                        check_format_spec(sp, &t)?;
                     }
                 }
             }
@@ -525,6 +507,9 @@ pub fn infer_ty(
             let i = infer_ty(idx, env, funcs, classes, modules)?;
             match t {
                 Ty::List(inner) => {
+                    if i == Ty::Slice {
+                        return Ok(Ty::List(inner));
+                    }
                     if i != Ty::Int {
                         return Err("list index must be an integer".to_string());
                     }
@@ -555,6 +540,9 @@ pub fn infer_ty(
                     Ok(Ty::Int)
                 }
                 Ty::Str => {
+                    if i == Ty::Slice {
+                        return Ok(Ty::Str);
+                    }
                     if i != Ty::Int {
                         return Err("string index must be an integer".to_string());
                     }
@@ -834,22 +822,9 @@ pub(crate) fn method_call_ty(
                         }
                         "key" => {
                             has_key = true;
-                            match v {
-                                Expr::Lambda { params, body } => {
-                                    let kt = infer_lambda_body(
-                                        params,
-                                        &**body,
-                                        &[(**inner).clone()],
-                                        env,
-                                        funcs,
-                                        classes,
-                                        modules,
-                                    )?;
-                                    if !matches!(kt, Ty::Int | Ty::Float | Ty::Str) {
-                                        return Err("sort key must return int, float or str".to_string());
-                                    }
-                                }
-                                _ => return Err("sort(key=...) only supports a lambda".to_string()),
+                            let kt = key_fn_ty(v, &(**inner), env, funcs, classes, modules)?;
+                            if !matches!(kt, Ty::Int | Ty::Float | Ty::Str) {
+                                return Err("sort key must return int, float or str".to_string());
                             }
                         }
                         other => return Err(format!("sort() keyword '{}' is not supported", other)),
@@ -951,6 +926,55 @@ pub(crate) fn method_call_ty(
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 0)?;
                 Ok(Ty::Str)
+            }
+            "swapcase" | "casefold" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Str)
+            }
+            "expandtabs" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() > 1 {
+                    return Err("expandtabs() takes at most one argument".to_string());
+                }
+                if args.len() == 1 && arg(0)? != Ty::Int {
+                    return Err("expandtabs() tabsize must be an int".to_string());
+                }
+                Ok(Ty::Str)
+            }
+            "isupper" | "islower" | "istitle" | "isnumeric" | "isdecimal" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Bool)
+            }
+            "removeprefix" | "removesuffix" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err(format!("{}() argument must be a string", name));
+                }
+                Ok(Ty::Str)
+            }
+            "partition" | "rpartition" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err(format!("{}() argument must be a string", name));
+                }
+                Ok(Ty::Tuple(vec![Ty::Str, Ty::Str, Ty::Str]))
+            }
+            "rsplit" => {
+                no_kwargs(name, kwargs)?;
+                if args.len() > 2 {
+                    return Err("rsplit() takes at most two arguments".to_string());
+                }
+                if !args.is_empty() && arg(0)? != Ty::Str {
+                    return Err("rsplit() separator must be a string".to_string());
+                }
+                if args.len() == 2 && arg(1)? != Ty::Int {
+                    return Err("rsplit() maxsplit must be an int".to_string());
+                }
+                Ok(Ty::List(Box::new(Ty::Str)))
             }
             "splitlines" => {
                 no_kwargs(name, kwargs)?;
@@ -1416,6 +1440,14 @@ pub(crate) fn method_call_ty(
             }
             _ => Err(format!("method '{}' is not supported on date", name)),
         },
+        Ty::TimeDelta => match name {
+            "total_seconds" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::Float)
+            }
+            _ => Err(format!("method '{}' is not supported on timedelta", name)),
+        },
         Ty::Path => match name {
             "read_text" => {
                 no_kwargs(name, kwargs)?;
@@ -1616,11 +1648,106 @@ pub(crate) fn call_ty(
         }
         "int" => {
             no_kwargs(name, kwargs)?;
-            need_args(name, args, 1)?;
+            if args.is_empty() || args.len() > 2 {
+                return Err("int() takes 1 or 2 arguments".to_string());
+            }
             let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            if args.len() == 2 {
+                if t != Ty::Str {
+                    return Err("int(x, base) needs a string as the first argument".to_string());
+                }
+                if infer_ty(&args[1], env, funcs, classes, modules)? != Ty::Int {
+                    return Err("int() base must be an int".to_string());
+                }
+                return Ok(Ty::Int);
+            }
             match t {
                 Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Json => Ok(Ty::Int),
                 _ => Err("int() supports int, float, bool, str or json values".to_string()),
+            }
+        }
+        "bin" | "oct" | "hex" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            if t != Ty::Int && t != Ty::Bool {
+                return Err(format!("{}() needs an int", name));
+            }
+            Ok(Ty::Str)
+        }
+        "divmod" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 2)?;
+            let a = infer_ty(&args[0], env, funcs, classes, modules)?;
+            let b = infer_ty(&args[1], env, funcs, classes, modules)?;
+            if !a.numeric() || !b.numeric() {
+                return Err("divmod() needs two numbers".to_string());
+            }
+            if a == Ty::Float || b == Ty::Float {
+                Ok(Ty::Tuple(vec![Ty::Float, Ty::Float]))
+            } else {
+                Ok(Ty::Tuple(vec![Ty::Int, Ty::Int]))
+            }
+        }
+        "pow" => {
+            no_kwargs(name, kwargs)?;
+            if args.len() < 2 || args.len() > 3 {
+                return Err("pow() takes 2 or 3 arguments".to_string());
+            }
+            let a = infer_ty(&args[0], env, funcs, classes, modules)?;
+            let b = infer_ty(&args[1], env, funcs, classes, modules)?;
+            if !a.numeric() || !b.numeric() {
+                return Err("pow() needs numbers".to_string());
+            }
+            if args.len() == 3 {
+                if a != Ty::Int
+                    || b != Ty::Int
+                    || infer_ty(&args[2], env, funcs, classes, modules)? != Ty::Int
+                {
+                    return Err("pow(a, b, mod) needs three integers".to_string());
+                }
+                Ok(Ty::Int)
+            } else if a == Ty::Float || b == Ty::Float {
+                Ok(Ty::Float)
+            } else {
+                Ok(Ty::Int)
+            }
+        }
+        "reversed" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            let elem = elem_type_of_iter(&t)
+                .ok_or_else(|| "reversed() needs an iterable".to_string())?;
+            Ok(Ty::List(Box::new(elem)))
+        }
+        "slice" => {
+            no_kwargs(name, kwargs)?;
+            if args.is_empty() || args.len() > 3 {
+                return Err("slice() takes 1 to 3 arguments".to_string());
+            }
+            for a in args {
+                if infer_ty(a, env, funcs, classes, modules)? != Ty::Int {
+                    return Err("slice() arguments must be ints".to_string());
+                }
+            }
+            Ok(Ty::Slice)
+        }
+        "dict" => {
+            no_kwargs(name, kwargs)?;
+            need_args(name, args, 1)?;
+            let t = infer_ty(&args[0], env, funcs, classes, modules)?;
+            match &t {
+                Ty::List(inner) => match &**inner {
+                    Ty::Tuple(ts) if ts.len() == 2 => {
+                        if ts[0] != Ty::Str && ts[0] != Ty::Int {
+                            return Err("dict() keys must be strings or ints".to_string());
+                        }
+                        Ok(Ty::Dict(Box::new(ts[0].clone()), Box::new(ts[1].clone())))
+                    }
+                    _ => Err("dict() needs a list of (key, value) pairs".to_string()),
+                },
+                _ => Err("dict() needs a list of (key, value) pairs".to_string()),
             }
         }
         "float" => {
@@ -1743,14 +1870,27 @@ pub(crate) fn call_ty(
                     other => return Err(format!("sorted() keyword '{}' is not supported", other)),
                 }
             }
-            if !matches!(elem, Ty::Int | Ty::Float | Ty::Str) {
-                return Err("sorted() is only supported for numbers and strings".to_string());
+            if !matches!(elem, Ty::Int | Ty::Float | Ty::Str | Ty::Tuple(_)) {
+                return Err("sorted() is only supported for numbers, strings and tuples".to_string());
             }
             Ok(Ty::List(Box::new(elem)))
         }
         "enumerate" => {
-            no_kwargs(name, kwargs)?;
-            need_args(name, args, 1)?;
+            if args.is_empty() || args.len() > 2 {
+                return Err("enumerate() takes 1 or 2 arguments".to_string());
+            }
+            if args.len() == 2 && infer_ty(&args[1], env, funcs, classes, modules)? != Ty::Int {
+                return Err("enumerate(start=...) needs an int".to_string());
+            }
+            for (k, v) in kwargs {
+                if k == "start" {
+                    if infer_ty(v, env, funcs, classes, modules)? != Ty::Int {
+                        return Err("enumerate(start=...) needs an int".to_string());
+                    }
+                } else {
+                    return Err(format!("enumerate() keyword '{}' is not supported", k));
+                }
+            }
             let t = infer_ty(&args[0], env, funcs, classes, modules)?;
             let elem = elem_type_of_iter(&t)
                 .ok_or_else(|| "enumerate() needs a list, set, tuple or string".to_string())?;
@@ -1758,16 +1898,15 @@ pub(crate) fn call_ty(
         }
         "zip" => {
             no_kwargs(name, kwargs)?;
-            if args.len() != 2 {
-                return Err("zip() supports exactly two iterables".to_string());
+            if args.len() < 2 || args.len() > 3 {
+                return Err("zip() supports two or three iterables".to_string());
             }
-            let ta = infer_ty(&args[0], env, funcs, classes, modules)?;
-            let tb = infer_ty(&args[1], env, funcs, classes, modules)?;
-            let ea = elem_type_of_iter(&ta)
-                .ok_or_else(|| "zip() needs iterables".to_string())?;
-            let eb = elem_type_of_iter(&tb)
-                .ok_or_else(|| "zip() needs iterables".to_string())?;
-            Ok(Ty::List(Box::new(Ty::Tuple(vec![ea, eb]))))
+            let mut elems: Vec<Ty> = Vec::new();
+            for a in args {
+                let t = infer_ty(a, env, funcs, classes, modules)?;
+                elems.push(elem_type_of_iter(&t).ok_or_else(|| "zip() needs iterables".to_string())?);
+            }
+            Ok(Ty::List(Box::new(Ty::Tuple(elems))))
         }
         "any" | "all" => {
             no_kwargs(name, kwargs)?;
@@ -2007,3 +2146,74 @@ pub(crate) fn call_ty(
     }
 }
 
+
+
+fn check_format_spec(sp: &str, t: &Ty) -> Result<(), String> {
+    if sp.is_empty() {
+        return Ok(());
+    }
+    let chars: Vec<char> = sp.chars().collect();
+    let mut i = 0usize;
+    if chars.len() >= 2 && matches!(chars[1], '<' | '>' | '^') {
+        i = 2;
+    } else if matches!(chars[0], '<' | '>' | '^') {
+        i = 1;
+    }
+    if i < chars.len() && matches!(chars[i], '+' | '-' | ' ') {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '0' {
+        i += 1;
+    }
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == ',' {
+        i += 1;
+        if i == chars.len() {
+            return Err(format!("unsupported format spec ':{}'", sp));
+        }
+    }
+    let mut has_prec = false;
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        let pstart = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == pstart {
+            return Err(format!("unsupported format spec ':{}'", sp));
+        }
+        has_prec = true;
+    }
+    let ty = if i < chars.len() { Some(chars[i]) } else { None };
+    if i < chars.len() {
+        i += 1;
+    }
+    if i != chars.len() {
+        return Err(format!("unsupported format spec ':{}'", sp));
+    }
+    if let Some(c) = ty {
+        match c {
+            'd' | 'x' | 'X' | 'o' | 'b' => {
+                if *t != Ty::Int && *t != Ty::Bool {
+                    return Err(format!("format spec ':{}' needs an int", sp));
+                }
+            }
+            'f' => {
+                if !t.numeric() && *t != Ty::Bool {
+                    return Err(format!("format spec ':{}' needs a number", sp));
+                }
+            }
+            's' => {
+                if *t != Ty::Str {
+                    return Err(format!("format spec ':{}' needs a string", sp));
+                }
+            }
+            _ => return Err(format!("unsupported format spec ':{}'", sp)),
+        }
+    } else if has_prec && !t.numeric() && *t != Ty::Bool {
+        return Err(format!("format spec ':{}' precision needs a number", sp));
+    }
+    Ok(())
+}

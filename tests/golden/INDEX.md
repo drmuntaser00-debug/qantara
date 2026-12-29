@@ -73,3 +73,10 @@ package_demo c0ef1ca76c4c388d 18
 66_kwargs 184dc76dd709e164 39
 67_match_patterns aec4f462e41f8532 23
 68_assert_raise b7a18a46b9cf9f8b 38
+69_math2 d4c4ed902b451c7f 116
+70_strings3 2b74e43c8455b007 452
+71_builtins3 a5ce872e984fd328 183
+72_containers3 100c768daab143bc 267
+73_os_sys2 5504cba52f2dd155 136
+74_json2 af2f9268f1b267e0 155
+75_datetime2 3f2aef097abb120a 92

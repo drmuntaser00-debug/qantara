@@ -849,6 +849,8 @@ impl QDateTime {
                     'H' => out.push_str(&format!("{:02}", self.hour())),
                     'M' => out.push_str(&format!("{:02}", self.minute())),
                     'S' => out.push_str(&format!("{:02}", self.second())),
+                    'A' => out.push_str(__qweekday_name(self.date().weekday())),
+                    'B' => out.push_str(__qmonth_name(self.month())),
                     'j' => {
                         let y = self.year();
                         let start = __qdays_from_civil(y, 1, 1);
@@ -2093,4 +2095,572 @@ impl QArgs {
         self.values.get(k).map(|s| s == "1" || s == "true" || s == "True").unwrap_or(false)
     }
 }
+// ---------------- v0.20 stdlib helpers ----------------
+#[derive(Clone, Copy)]
+struct QSlice { start: Option<i64>, stop: Option<i64>, step: Option<i64> }
+
+fn __qint_base(n: i64, base: u32, prefix: &str) -> String {
+    let neg = n < 0;
+    let mag: u64 = n.unsigned_abs();
+    let digits = match base {
+        2 => format!("{:b}", mag),
+        8 => format!("{:o}", mag),
+        _ => format!("{:x}", mag),
+    };
+    if neg { format!("-{}{}", prefix, digits) } else { format!("{}{}", prefix, digits) }
+}
+
+fn __qint_parse_base(s: &str, base: i64) -> i64 {
+    if base < 2 || base > 36 {
+        __qraise("ValueError", "int() base must be >= 2 and <= 36".to_string());
+    }
+    let t = s.trim();
+    let (neg, body) = if let Some(r) = t.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = t.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, t)
+    };
+    let body = body.replace('_', "");
+    let lower = body.to_ascii_lowercase();
+    let body2 = if base == 16 {
+        lower.strip_prefix("0x").unwrap_or(&lower).to_string()
+    } else if base == 8 {
+        lower.strip_prefix("0o").unwrap_or(&lower).to_string()
+    } else if base == 2 {
+        lower.strip_prefix("0b").unwrap_or(&lower).to_string()
+    } else {
+        lower
+    };
+    match i64::from_str_radix(body2.as_str(), base as u32) {
+        Ok(v) => if neg { -v } else { v },
+        Err(_) => __qraise("ValueError", "invalid literal for int() with base".to_string()),
+    }
+}
+
+fn __qpowmod(a: i64, b: i64, m: i64) -> i64 {
+    if m == 0 {
+        __qraise("ValueError", "pow() 3rd argument cannot be 0".to_string());
+    }
+    if b < 0 {
+        __qraise("ValueError", "pow() with modulus needs a non-negative exponent".to_string());
+    }
+    let mabs = m.unsigned_abs() as i128;
+    let mut result: i128 = 1 % mabs;
+    let mut base: i128 = (((a as i128 % mabs) + mabs) % mabs) as i128;
+    let mut e = b as u64;
+    while e > 0 {
+        if e & 1 == 1 {
+            result = (result * base) % mabs;
+        }
+        base = (base * base) % mabs;
+        e >>= 1;
+    }
+    let r = result as i64;
+    if m < 0 && r != 0 { r + m } else { r }
+}
+
+fn __qcomb(n: i64, k: i64) -> i64 {
+    if n < 0 || k < 0 {
+        __qraise("ValueError", "comb() arguments must be non-negative".to_string());
+    }
+    if k > n {
+        return 0;
+    }
+    let kk = std::cmp::min(k, n - k) as u128;
+    let mut res: u128 = 1;
+    let mut i: u128 = 1;
+    while i <= kk {
+        res = res * (n as u128 - kk + i) / i;
+        i += 1;
+    }
+    if res > i64::MAX as u128 {
+        __qraise("OverflowError", "comb() result too large".to_string());
+    }
+    res as i64
+}
+
+fn __qperm(n: i64, k: i64) -> i64 {
+    if n < 0 || k < 0 {
+        __qraise("ValueError", "perm() arguments must be non-negative".to_string());
+    }
+    if k > n {
+        return 0;
+    }
+    let mut res: u128 = 1;
+    let mut i: u128 = 0;
+    while i < k as u128 {
+        res = res
+            .checked_mul(n as u128 - i)
+            .unwrap_or_else(|| __qraise("OverflowError", "perm() result too large".to_string()));
+        i += 1;
+    }
+    if res > i64::MAX as u128 {
+        __qraise("OverflowError", "perm() result too large".to_string());
+    }
+    res as i64
+}
+
+fn __qrsplit(s: &str, sep: Option<String>, maxsplit: i64) -> Vec<String> {
+    match sep {
+        None => {
+            let parts: Vec<&str> = s.split_whitespace().collect();
+            if maxsplit < 0 || maxsplit as usize >= parts.len().saturating_sub(1) {
+                parts.iter().map(|x| x.to_string()).collect()
+            } else {
+                let k = parts.len() - maxsplit as usize;
+                let mut out: Vec<String> = vec![parts[..k].join(" ")];
+                out.extend(parts[k..].iter().map(|x| x.to_string()));
+                out
+            }
+        }
+        Some(sp) => {
+            let parts: Vec<&str> = if sp.is_empty() { vec![s] } else { s.split(sp.as_str()).collect() };
+            if maxsplit < 0 || maxsplit as usize >= parts.len().saturating_sub(1) {
+                parts.iter().map(|x| x.to_string()).collect()
+            } else {
+                let k = parts.len() - maxsplit as usize;
+                let mut out: Vec<String> = vec![parts[..k].join(sp.as_str())];
+                out.extend(parts[k..].iter().map(|x| x.to_string()));
+                out
+            }
+        }
+    }
+}
+
+fn __qpartition(s: &str, sep: &str, from_right: bool) -> (String, String, String) {
+    let pos = if from_right { s.rfind(sep) } else { s.find(sep) };
+    match pos {
+        Some(i) => (s[..i].to_string(), sep.to_string(), s[i + sep.len()..].to_string()),
+        None => {
+            if from_right {
+                (String::new(), String::new(), s.to_string())
+            } else {
+                (s.to_string(), String::new(), String::new())
+            }
+        }
+    }
+}
+
+fn __qswapcase(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_uppercase() {
+            for l in c.to_lowercase() { out.push(l); }
+        } else if c.is_lowercase() {
+            for u in c.to_uppercase() { out.push(u); }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn __qexpandtabs(s: &str, tabsize: i64) -> String {
+    let ts = if tabsize <= 0 { 1 } else { tabsize as usize };
+    let mut out = String::new();
+    let mut col = 0usize;
+    for c in s.chars() {
+        if c == '\t' {
+            let n = ts - (col % ts);
+            for _ in 0..n { out.push(' '); }
+            col += n;
+        } else {
+            out.push(c);
+            if c == '\n' || c == '\r' { col = 0; } else { col += 1; }
+        }
+    }
+    out
+}
+
+fn __qisupper(s: &str) -> bool {
+    let mut has = false;
+    for c in s.chars() {
+        if c.is_lowercase() { return false; }
+        if c.is_uppercase() { has = true; }
+    }
+    has
+}
+
+fn __qislower(s: &str) -> bool {
+    let mut has = false;
+    for c in s.chars() {
+        if c.is_uppercase() { return false; }
+        if c.is_lowercase() { has = true; }
+    }
+    has
+}
+
+fn __qistitle(s: &str) -> bool {
+    let mut saw = false;
+    let mut prev_cased = false;
+    for c in s.chars() {
+        if c.is_uppercase() {
+            if prev_cased { return false; }
+            saw = true;
+            prev_cased = true;
+        } else if c.is_lowercase() {
+            if !prev_cased { return false; }
+            saw = true;
+            prev_cased = true;
+        } else {
+            prev_cased = false;
+        }
+    }
+    saw
+}
+
+fn __qremoveprefix(s: &str, p: &str) -> String { s.strip_prefix(p).unwrap_or(s).to_string() }
+fn __qremovesuffix(s: &str, p: &str) -> String { s.strip_suffix(p).unwrap_or(s).to_string() }
+
+fn __qcapwords(s: &str, sep: Option<String>) -> String {
+    match sep {
+        None => s
+            .split_whitespace()
+            .map(|w| __qcapitalize(w))
+            .collect::<Vec<String>>()
+            .join(" "),
+        Some(sp) => s
+            .split(sp.as_str())
+            .map(|w| __qcapitalize(w))
+            .collect::<Vec<String>>()
+            .join(sp.as_str()),
+    }
+}
+
+struct QFmtSpec {
+    fill: char,
+    align: Option<char>,
+    sign: char,
+    zero: bool,
+    width: Option<usize>,
+    comma: bool,
+    prec: Option<usize>,
+    ty: Option<char>,
+}
+
+fn __qfmt_parse(spec: &str) -> QFmtSpec {
+    let cs: Vec<char> = spec.chars().collect();
+    let mut i = 0usize;
+    let mut fill = ' ';
+    let mut align: Option<char> = None;
+    if cs.len() >= 2 && matches!(cs[1], '<' | '>' | '^') {
+        fill = cs[0];
+        align = Some(cs[1]);
+        i = 2;
+    } else if !cs.is_empty() && matches!(cs[0], '<' | '>' | '^') {
+        align = Some(cs[0]);
+        i = 1;
+    }
+    let mut sign = '-';
+    if i < cs.len() && matches!(cs[i], '+' | '-' | ' ') {
+        sign = cs[i];
+        i += 1;
+    }
+    let mut zero = false;
+    if i < cs.len() && cs[i] == '0' {
+        zero = true;
+        i += 1;
+    }
+    let wstart = i;
+    while i < cs.len() && cs[i].is_ascii_digit() {
+        i += 1;
+    }
+    let width = if i > wstart {
+        cs[wstart..i].iter().collect::<String>().parse::<usize>().ok()
+    } else {
+        None
+    };
+    let mut comma = false;
+    if i < cs.len() && cs[i] == ',' {
+        comma = true;
+        i += 1;
+    }
+    let mut prec = None;
+    if i < cs.len() && cs[i] == '.' {
+        i += 1;
+        let ps = i;
+        while i < cs.len() && cs[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i > ps {
+            prec = cs[ps..i].iter().collect::<String>().parse::<usize>().ok();
+        }
+    }
+    let ty = if i < cs.len() { Some(cs[i]) } else { None };
+    QFmtSpec { fill, align, sign, zero, width, comma, prec, ty }
+}
+
+fn __qgroup_digits(digits: &str) -> String {
+    let n = digits.len();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (n - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn __qfmt_pad(body: &str, sign_prefix: &str, spec: &QFmtSpec, numeric: bool) -> String {
+    let total_len = sign_prefix.chars().count() + body.chars().count();
+    let width = spec.width.unwrap_or(0);
+    if total_len >= width {
+        return format!("{}{}", sign_prefix, body);
+    }
+    let pad = width - total_len;
+    let align = spec.align.unwrap_or(if numeric { '>' } else { '<' });
+    if spec.zero && numeric && spec.align.is_none() {
+        return format!("{}{}{}", sign_prefix, "0".repeat(pad), body);
+    }
+    match align {
+        '<' => format!("{}{}{}", sign_prefix, body, spec.fill.to_string().repeat(pad)),
+        '^' => {
+            let left = pad / 2;
+            let right = pad - left;
+            format!(
+                "{}{}{}{}",
+                spec.fill.to_string().repeat(left),
+                sign_prefix,
+                body,
+                spec.fill.to_string().repeat(right)
+            )
+        }
+        _ => format!("{}{}{}", spec.fill.to_string().repeat(pad), sign_prefix, body),
+    }
+}
+
+fn __qfmt_i(n: i64, spec: &str) -> String {
+    let sp = __qfmt_parse(spec);
+    let neg = n < 0;
+    let mag: u64 = n.unsigned_abs();
+    let digits = match sp.ty {
+        Some('b') => format!("{:b}", mag),
+        Some('o') => format!("{:o}", mag),
+        Some('x') => format!("{:x}", mag),
+        Some('X') => format!("{:X}", mag),
+        _ => format!("{}", mag),
+    };
+    let body = if sp.comma && (sp.ty.is_none() || sp.ty == Some('d')) {
+        __qgroup_digits(&digits)
+    } else {
+        digits
+    };
+    let sign_prefix = if neg {
+        "-".to_string()
+    } else if sp.sign == '+' {
+        "+".to_string()
+    } else if sp.sign == ' ' {
+        " ".to_string()
+    } else {
+        String::new()
+    };
+    __qfmt_pad(&body, &sign_prefix, &sp, true)
+}
+
+fn __qfmt_f(x: f64, spec: &str) -> String {
+    let sp = __qfmt_parse(spec);
+    let fixed = if sp.ty.is_none() && sp.prec.is_none() {
+        __qf(x)
+    } else {
+        let prec = sp.prec.unwrap_or(if sp.ty == Some('f') { 6 } else { 6 });
+        format!("{:.*}", prec, x)
+    };
+    let (neg, rest) = if let Some(r) = fixed.strip_prefix('-') {
+        (true, r)
+    } else {
+        (false, fixed.as_str())
+    };
+    let (int_part, frac_part) = match rest.find('.') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let int_group = if sp.comma { __qgroup_digits(int_part) } else { int_part.to_string() };
+    let body = format!("{}{}", int_group, frac_part);
+    let sign_prefix = if neg {
+        "-".to_string()
+    } else if sp.sign == '+' {
+        "+".to_string()
+    } else if sp.sign == ' ' {
+        " ".to_string()
+    } else {
+        String::new()
+    };
+    __qfmt_pad(&body, &sign_prefix, &sp, true)
+}
+
+fn __qfmt_s(s: &str, spec: &str) -> String {
+    let sp = __qfmt_parse(spec);
+    let body: String = match sp.prec {
+        Some(p) => s.chars().take(p).collect(),
+        None => s.to_string(),
+    };
+    __qfmt_pad(&body, "", &sp, false)
+}
+
+fn __qjson_sort(v: &QJson) -> QJson {
+    match v {
+        QJson::Dict(pairs) => {
+            let mut ps: Vec<(String, QJson)> = pairs
+                .iter()
+                .map(|(k, x)| (k.clone(), __qjson_sort(x)))
+                .collect();
+            ps.sort_by(|a, b| a.0.cmp(&b.0));
+            QJson::Dict(ps)
+        }
+        QJson::List(items) => QJson::List(items.iter().map(__qjson_sort).collect()),
+        other => other.clone(),
+    }
+}
+
+fn __qjson_dumps_sorted<T: QToJson>(v: &T) -> String {
+    __qjson_ser(&__qjson_sort(&v.qtojson()))
+}
+
+fn __qpath_split(p: &str) -> (String, String) {
+    let path = std::path::Path::new(p);
+    let head = match path.parent() {
+        Some(x) if !x.as_os_str().is_empty() => x.to_string_lossy().to_string(),
+        _ => {
+            if p.starts_with('/') {
+                "/".to_string()
+            } else {
+                String::new()
+            }
+        }
+    };
+    let tail = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    (head, tail)
+}
+
+fn __qpath_getsize(p: &str) -> i64 {
+    match std::fs::metadata(p) {
+        Ok(m) => m.len() as i64,
+        Err(_) => __qraise("FileNotFoundError", format!("{}", p)),
+    }
+}
+
+fn __qpath_getmtime(p: &str) -> i64 {
+    match std::fs::metadata(p) {
+        Ok(m) => match m.modified() {
+            Ok(t) => t
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0),
+            Err(_) => 0,
+        },
+        Err(_) => __qraise("FileNotFoundError", format!("{}", p)),
+    }
+}
+
+fn __qpath_isabs(p: &str) -> bool {
+    std::path::Path::new(p).is_absolute()
+}
+
+fn __qpath_normpath(p: &str) -> String {
+    let abs = p.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(last) = parts.last() {
+                if *last != ".." {
+                    parts.pop();
+                    continue;
+                }
+            }
+            if abs {
+                continue;
+            }
+            parts.push("..");
+        } else {
+            parts.push(seg);
+        }
+    }
+    let joined = parts.join("/");
+    if abs {
+        format!("/{}", joined)
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
+fn __qmkdir(p: &str) {
+    std::fs::create_dir(p).unwrap_or_else(|e| __qraise("OSError", format!("{}", e)));
+}
+
+fn __qrmdir(p: &str) {
+    std::fs::remove_dir(p).unwrap_or_else(|e| __qraise("OSError", format!("{}", e)));
+}
+
+fn __qrename(a: &str, b: &str) {
+    std::fs::rename(a, b).unwrap_or_else(|e| __qraise("OSError", format!("{}", e)));
+}
+
+fn __qcpu_count() -> i64 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as i64)
+        .unwrap_or(1)
+}
+
+fn __qdate_from_iso(s: &str) -> QDate {
+    let parts: Vec<&str> = s.trim().split('-').collect();
+    if parts.len() != 3 {
+        __qraise("ValueError", "invalid isoformat string".to_string());
+    }
+    let y = parts[0]
+        .parse::<i64>()
+        .unwrap_or_else(|_| __qraise("ValueError", "invalid isoformat string".to_string()));
+    let m = parts[1]
+        .parse::<i64>()
+        .unwrap_or_else(|_| __qraise("ValueError", "invalid isoformat string".to_string()));
+    let d = parts[2]
+        .parse::<i64>()
+        .unwrap_or_else(|_| __qraise("ValueError", "invalid isoformat string".to_string()));
+    QDate::from_ymd(y, m, d)
+}
+
+fn __qtd_total_seconds(td: QTimeDelta) -> f64 {
+    td.total_seconds() as f64
+}
+
+fn __qmonth_name(m: i64) -> &'static str {
+    match m {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    }
+}
+
+fn __qweekday_name(w: i64) -> &'static str {
+    match w {
+        0 => "Monday",
+        1 => "Tuesday",
+        2 => "Wednesday",
+        3 => "Thursday",
+        4 => "Friday",
+        5 => "Saturday",
+        _ => "Sunday",
+    }
+}
+
 "##;

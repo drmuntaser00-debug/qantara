@@ -146,6 +146,7 @@ pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
     match (module, symbol) {
         ("math", "pi") | ("math", "e") | ("math", "tau") => Ok(Ty::Float),
         ("sys", "argv") => Ok(Ty::List(Box::new(Ty::Str))),
+        ("sys", "version") => Ok(Ty::Str),
         ("sys", "stderr") => Ok(Ty::Stderr),
         ("os", "environ") => Ok(Ty::Environ),
         ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
@@ -195,6 +196,54 @@ pub fn module_call_ty(
                         return Err(format!("math.{}() needs a number", symbol));
                     }
                     Ok(Ty::Float)
+                }
+                "log2" | "log10" => {
+                    need_args(symbol, args, 1)?;
+                    if !arg(0)?.numeric() {
+                        return Err(format!("math.{}() needs a number", symbol));
+                    }
+                    Ok(Ty::Float)
+                }
+                "trunc" => {
+                    need_args(symbol, args, 1)?;
+                    if !arg(0)?.numeric() {
+                        return Err("math.trunc() needs a number".to_string());
+                    }
+                    Ok(Ty::Int)
+                }
+                "isinf" | "isfinite" => {
+                    need_args(symbol, args, 1)?;
+                    if !arg(0)?.numeric() {
+                        return Err(format!("math.{}() needs a number", symbol));
+                    }
+                    Ok(Ty::Bool)
+                }
+                "hypot" | "copysign" => {
+                    need_args(symbol, args, 2)?;
+                    if !arg(0)?.numeric() || !arg(1)?.numeric() {
+                        return Err(format!("math.{}() needs two numbers", symbol));
+                    }
+                    Ok(Ty::Float)
+                }
+                "comb" | "perm" => {
+                    need_args(symbol, args, 2)?;
+                    if arg(0)? != Ty::Int || arg(1)? != Ty::Int {
+                        return Err(format!("math.{}() needs two integers", symbol));
+                    }
+                    Ok(Ty::Int)
+                }
+                "prod" => {
+                    need_args(symbol, args, 1)?;
+                    let t = arg(0)?;
+                    let elem = match &t {
+                        Ty::List(inner) | Ty::Set(inner) | Ty::Deque(inner) => (**inner).clone(),
+                        Ty::Tuple(ts) if !ts.is_empty() => ts[0].clone(),
+                        _ => return Err("math.prod() needs a list of numbers".to_string()),
+                    };
+                    if !elem.numeric() {
+                        return Err("math.prod() needs a list of numbers".to_string());
+                    }
+                    Ok(elem)
                 }
                 "log" => {
                     if args.is_empty() || args.len() > 2 {
@@ -301,6 +350,17 @@ pub fn module_call_ty(
             }
             "today" => {
                 need_args(symbol, args, 0)?;
+                Ok(Ty::Date)
+            }
+            "date.today" => {
+                need_args("date.today", args, 0)?;
+                Ok(Ty::Date)
+            }
+            "date.fromisoformat" => {
+                need_args("date.fromisoformat", args, 1)?;
+                if arg(0)? != Ty::Str {
+                    return Err("date.fromisoformat() needs a string".to_string());
+                }
                 Ok(Ty::Date)
             }
             "date" => {
@@ -423,6 +483,10 @@ pub fn module_call_ty(
                             if infer_ty(v, env, funcs, classes, modules)? != Ty::Int {
                                 return Err("json.dumps(indent=...) needs an int".to_string());
                             }
+                        } else if k == "sort_keys" {
+                            if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool {
+                                return Err("json.dumps(sort_keys=...) needs a bool".to_string());
+                            }
                         } else {
                             return Err(format!("json.dumps() keyword '{}' is not supported", k));
                         }
@@ -458,7 +522,15 @@ pub fn module_call_ty(
                     Ok(Ty::Json)
                 }
                 "dump" => {
-                    no_kwargs("json.dump", kwargs)?;
+                    for (k, v) in kwargs {
+                        if k == "sort_keys" {
+                            if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool {
+                                return Err("json.dump(sort_keys=...) needs a bool".to_string());
+                            }
+                        } else {
+                            return Err(format!("json.dump() keyword '{}' is not supported", k));
+                        }
+                    }
                     need_args("json.dump", args, 2)?;
                     let t = arg(0)?;
                     let ok = matches!(
@@ -600,6 +672,41 @@ pub fn module_call_ty(
                         return Err("os.path.splitext() needs a string path".to_string());
                     }
                     Ok(Ty::Tuple(vec![Ty::Str, Ty::Str]))
+                }
+                "split" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("os.path.split() needs a string path".to_string());
+                    }
+                    Ok(Ty::Tuple(vec![Ty::Str, Ty::Str]))
+                }
+                "getsize" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("os.path.getsize() needs a string path".to_string());
+                    }
+                    Ok(Ty::Int)
+                }
+                "getmtime" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("os.path.getmtime() needs a string path".to_string());
+                    }
+                    Ok(Ty::Int)
+                }
+                "isabs" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("os.path.isabs() needs a string path".to_string());
+                    }
+                    Ok(Ty::Bool)
+                }
+                "normpath" => {
+                    need_args(symbol, args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("os.path.normpath() needs a string path".to_string());
+                    }
+                    Ok(Ty::Str)
                 }
                 _ => Err(format!("os.path.{}() is not supported yet", symbol)),
             }
@@ -887,6 +994,26 @@ pub fn module_call_ty(
                 _ => Err(format!("statistics.{}() is not supported yet", symbol)),
             }
         }
+        "string" => {
+            for (k, _) in kwargs {
+                return Err(format!("string.{}() keyword '{}' is not supported", symbol, k));
+            }
+            match symbol {
+                "capwords" => {
+                    if args.is_empty() || args.len() > 2 {
+                        return Err("string.capwords() takes 1 or 2 arguments".to_string());
+                    }
+                    if arg(0)? != Ty::Str {
+                        return Err("string.capwords() needs a string".to_string());
+                    }
+                    if args.len() == 2 && arg(1)? != Ty::Str {
+                        return Err("string.capwords() separator must be a string".to_string());
+                    }
+                    Ok(Ty::Str)
+                }
+                _ => Err(format!("string.{}() is not supported yet", symbol)),
+            }
+        }
         "argparse" => {
             no_kwargs(&format!("argparse.{}", symbol), kwargs)?;
             match symbol {
@@ -984,6 +1111,48 @@ pub fn module_call_ty(
                     return Err("os.environ.get() default must be a string".to_string());
                 }
                 Ok(Ty::Str)
+            }
+            "mkdir" => {
+                need_args("os.mkdir", args, 1)?;
+                let pt = arg(0)?;
+                if pt != Ty::Str && pt != Ty::Path {
+                    return Err("os.mkdir() needs a path string".to_string());
+                }
+                Ok(Ty::Unit)
+            }
+            "rmdir" => {
+                need_args("os.rmdir", args, 1)?;
+                let pt = arg(0)?;
+                if pt != Ty::Str && pt != Ty::Path {
+                    return Err("os.rmdir() needs a path string".to_string());
+                }
+                Ok(Ty::Unit)
+            }
+            "rename" => {
+                need_args("os.rename", args, 2)?;
+                for i in 0..2 {
+                    let pt = arg(i)?;
+                    if pt != Ty::Str && pt != Ty::Path {
+                        return Err("os.rename() needs path strings".to_string());
+                    }
+                }
+                Ok(Ty::Unit)
+            }
+            "getenv" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err("os.getenv() takes 1 or 2 arguments".to_string());
+                }
+                if arg(0)? != Ty::Str {
+                    return Err("os.getenv() needs a string key".to_string());
+                }
+                if args.len() == 2 && arg(1)? != Ty::Str {
+                    return Err("os.getenv() default must be a string".to_string());
+                }
+                Ok(Ty::Str)
+            }
+            "cpu_count" => {
+                need_args("os.cpu_count", args, 0)?;
+                Ok(Ty::Int)
             }
             _ => Err(format!("os.{}() is not supported yet", symbol)),
         },

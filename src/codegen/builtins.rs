@@ -81,6 +81,11 @@ impl Gen {
                 }
             }
             "int" => {
+                if args.len() == 2 {
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    return Ok(format!("__qint_parse_base(&({}), ({} as i64))", a, b));
+                }
                 let t = self.expr_ty(&args[0])?;
                 let a = self.gen_expr(&args[0])?;
                 match t {
@@ -93,6 +98,89 @@ impl Gen {
                     Ty::Json => Ok(format!("({}).__as_i64()", a)),
                     _ => Ok(a),
                 }
+            }
+            "bin" | "oct" | "hex" => {
+                let a = self.gen_expr(&args[0])?;
+                let (base, prefix) = match name {
+                    "bin" => (2, "0b"),
+                    "oct" => (8, "0o"),
+                    _ => (16, "0x"),
+                };
+                Ok(format!("__qint_base(({}) as i64, {}, \"{}\")", a, base, prefix))
+            }
+            "divmod" => {
+                let t = self.expr_ty(&args[0])?;
+                let a = self.gen_expr(&args[0])?;
+                let b = self.gen_expr(&args[1])?;
+                if t == Ty::Float || self.expr_ty(&args[1])? == Ty::Float {
+                    Ok(format!(
+                        "{{ let __da: f64 = ({} as f64); let __db: f64 = ({} as f64); if __db == 0.0 {{ __qraise(\"ZeroDivisionError\", \"float divmod()\".to_string()); }} let __dq = (__da / __db).floor(); (__dq, __qmodf(__da, __db)) }}",
+                        a, b
+                    ))
+                } else {
+                    Ok(format!(
+                        "{{ let __da: i64 = ({} as i64); let __db: i64 = ({} as i64); (__qfloordiv(__da, __db), __qmod(__da, __db)) }}",
+                        a, b
+                    ))
+                }
+            }
+            "pow" => {
+                let t0 = self.expr_ty(&args[0])?;
+                let t1 = self.expr_ty(&args[1])?;
+                let a = self.gen_expr(&args[0])?;
+                let b = self.gen_expr(&args[1])?;
+                if args.len() == 3 {
+                    let m = self.gen_expr(&args[2])?;
+                    Ok(format!(
+                        "__qpowmod(({}) as i64, ({}) as i64, ({}) as i64)",
+                        a, b, m
+                    ))
+                } else if t0 == Ty::Float || t1 == Ty::Float {
+                    Ok(format!("(({} as f64).powf({} as f64))", a, b))
+                } else {
+                    Ok(format!("__qpow(({}) as i64, ({}) as i64)", a, b))
+                }
+            }
+            "reversed" => {
+                let t = self.expr_ty(&args[0])?;
+                let elem = elem_type_of_iter(&t)
+                    .ok_or_else(|| "reversed() needs an iterable".to_string())?;
+                let v = self.to_vec_expr(&args[0], &t)?;
+                Ok(format!(
+                    "{{ let mut __rv: Vec<{}> = {}; __rv.reverse(); __rv }}",
+                    elem.rust(), v
+                ))
+            }
+            "slice" => {
+                let mut parts = Vec::new();
+                for a in args {
+                    let c = self.gen_expr(a)?;
+                    parts.push(format!("Some(({}))", c));
+                }
+                let (start, stop, step) = match parts.len() {
+                    1 => ("None".to_string(), parts[0].clone(), "None".to_string()),
+                    2 => (parts[0].clone(), parts[1].clone(), "None".to_string()),
+                    _ => (parts[0].clone(), parts[1].clone(), parts[2].clone()),
+                };
+                Ok(format!(
+                    "QSlice {{ start: {}, stop: {}, step: {} }}",
+                    start, stop, step
+                ))
+            }
+            "dict" => {
+                let t = self.expr_ty(&args[0])?;
+                let v = self.to_vec_expr(&args[0], &t)?;
+                if let Ty::List(inner) = &t {
+                    if let Ty::Tuple(ts) = &**inner {
+                        let kt = &ts[0];
+                        let vt = &ts[1];
+                        return Ok(format!(
+                            "{{ let mut __dm: HashMap<{}, {}> = HashMap::new(); for __kv in {} {{ __dm.insert((__kv.0).clone(), (__kv.1).clone()); }} __dm }}",
+                            kt.rust(), vt.rust(), v
+                        ));
+                    }
+                }
+                Err("dict() needs a list of (key, value) pairs".to_string())
             }
             "float" => {
                 let t = self.expr_ty(&args[0])?;
@@ -167,31 +255,51 @@ impl Gen {
                 let elem = elem_type_of_iter(&t)
                     .ok_or_else(|| "enumerate() needs an iterable".to_string())?;
                 let v = self.to_vec_expr(&args[0], &t)?;
+                let start = if args.len() == 2 {
+                    self.gen_expr(&args[1])?
+                } else {
+                    match kwargs.iter().find(|(k, _)| k == "start") {
+                        Some((_, e)) => self.gen_expr(e)?,
+                        None => "0i64".to_string(),
+                    }
+                };
                 Ok(format!(
-                    "{{ let __ev: Vec<{e}> = {v}; __ev.into_iter().enumerate().map(|(__i, __x)| (__i as i64, __x)).collect::<Vec<(i64, {e})>>() }}",
+                    "{{ let __ev: Vec<{e}> = {v}; let __es: i64 = {st}; __ev.into_iter().enumerate().map(|(__i, __x)| (__es + __i as i64, __x)).collect::<Vec<(i64, {e})>>() }}",
                     e = elem.rust(),
-                    v = v
+                    v = v,
+                    st = start
                 ))
             }
             "zip" => {
-                if args.len() != 2 {
-                    return Err("zip() supports exactly two iterables".to_string());
+                if args.len() < 2 || args.len() > 3 {
+                    return Err("zip() supports two or three iterables".to_string());
                 }
-                let ta = self.expr_ty(&args[0])?;
-                let tb = self.expr_ty(&args[1])?;
-                let ea = elem_type_of_iter(&ta)
-                    .ok_or_else(|| "zip() needs iterables".to_string())?;
-                let eb = elem_type_of_iter(&tb)
-                    .ok_or_else(|| "zip() needs iterables".to_string())?;
-                let va = self.to_vec_expr(&args[0], &ta)?;
-                let vb = self.to_vec_expr(&args[1], &tb)?;
-                Ok(format!(
-                    "{{ let __za: Vec<{ea}> = {va}; let __zb: Vec<{eb}> = {vb}; let __zn = std::cmp::min(__za.len(), __zb.len()); let mut __zc: Vec<({ea}, {eb})> = Vec::new(); for __i in 0..__zn {{ __zc.push((__za[__i].clone(), __zb[__i].clone())); }} __zc }}",
-                    ea = ea.rust(),
-                    eb = eb.rust(),
-                    va = va,
-                    vb = vb
-                ))
+                let mut elems: Vec<Ty> = Vec::new();
+                let mut vecs: Vec<String> = Vec::new();
+                for a in args {
+                    let t = self.expr_ty(a)?;
+                    elems.push(elem_type_of_iter(&t).ok_or_else(|| "zip() needs iterables".to_string())?);
+                    vecs.push(self.to_vec_expr(a, &t)?);
+                }
+                if elems.len() == 2 {
+                    Ok(format!(
+                        "{{ let __za: Vec<{ea}> = {va}; let __zb: Vec<{eb}> = {vb}; let __zn = std::cmp::min(__za.len(), __zb.len()); let mut __zc: Vec<({ea}, {eb})> = Vec::new(); for __i in 0..__zn {{ __zc.push((__za[__i].clone(), __zb[__i].clone())); }} __zc }}",
+                        ea = elems[0].rust(),
+                        eb = elems[1].rust(),
+                        va = vecs[0],
+                        vb = vecs[1]
+                    ))
+                } else {
+                    Ok(format!(
+                        "{{ let __za: Vec<{ea}> = {va}; let __zb: Vec<{eb}> = {vb}; let __zc2: Vec<{ec}> = {vc}; let __zn = std::cmp::min(__za.len(), std::cmp::min(__zb.len(), __zc2.len())); let mut __zc: Vec<({ea}, {eb}, {ec})> = Vec::new(); for __i in 0..__zn {{ __zc.push((__za[__i].clone(), __zb[__i].clone(), __zc2[__i].clone())); }} __zc }}",
+                        ea = elems[0].rust(),
+                        eb = elems[1].rust(),
+                        ec = elems[2].rust(),
+                        va = vecs[0],
+                        vb = vecs[1],
+                        vc = vecs[2]
+                    ))
+                }
             }
             "any" | "all" => {
                 let t = self.expr_ty(&args[0])?;
