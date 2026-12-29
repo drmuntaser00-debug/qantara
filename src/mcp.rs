@@ -1,0 +1,662 @@
+//! Minimal MCP (Model Context Protocol) server over stdio for Qantara.
+//!
+//! Speaks newline-delimited JSON-RPC 2.0 on stdin/stdout (one JSON message per
+//! line, flushed after every reply). No external crates. Nothing is ever written
+//! to stdout except JSON-RPC messages; diagnostics go to stderr only.
+
+use std::io::{self, BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::{check, convert_file};
+pub use crate::json::{parse_json, to_json_string, Json};
+
+pub const SERVER_NAME: &str = "qantara-mcp";
+pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+const PROTOCOL_INSTRUCTIONS: &str = "Qantara translates a declared subset of Python to standalone Rust (std only). Use `convert` to translate Python to Rust, `check` to validate Python syntax, `verify` to compile the generated Rust with rustc and compare its output with python3 (or with expected_stdout), and `version` for the qantara version. Input can be a file path (`path`) or Python source text (`source`).";
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 / MCP
+// ---------------------------------------------------------------------------
+
+/// Run the MCP server on stdin/stdout until stdin closes. Returns a process exit code.
+pub fn run_stdio() -> i32 {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let reader = stdin.lock();
+    for line in reader.lines() {
+        let line = match line {
+            Ok(l) => l,
+            Err(_) => break,
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(reply) = handle_message(trimmed) {
+            if writeln!(out, "{}", reply).is_err() {
+                break;
+            }
+            if out.flush().is_err() {
+                break;
+            }
+        }
+    }
+    0
+}
+
+fn error_response(id: Json, code: i64, message: &str) -> String {
+    let obj = Json::Obj(vec![
+        ("jsonrpc".to_string(), Json::Str("2.0".to_string())),
+        ("id".to_string(), id),
+        (
+            "error".to_string(),
+            Json::Obj(vec![
+                ("code".to_string(), Json::Num(code as f64)),
+                ("message".to_string(), Json::Str(message.to_string())),
+            ]),
+        ),
+    ]);
+    to_json_string(&obj)
+}
+
+fn result_response(id: Json, result: Json) -> String {
+    let obj = Json::Obj(vec![
+        ("jsonrpc".to_string(), Json::Str("2.0".to_string())),
+        ("id".to_string(), id),
+        ("result".to_string(), result),
+    ]);
+    to_json_string(&obj)
+}
+
+/// Handle one JSON-RPC message line. Returns the reply line, or None for notifications.
+pub fn handle_message(text: &str) -> Option<String> {
+    let msg = match parse_json(text) {
+        Ok(v) => v,
+        Err(e) => return Some(error_response(Json::Null, -32700, &format!("parse error: {}", e))),
+    };
+    let id = msg.get("id").cloned();
+    let method = match msg.get("method").and_then(|m| m.as_str()) {
+        Some(m) => m.to_string(),
+        None => {
+            return match id {
+                Some(id) => Some(error_response(id, -32600, "invalid request: missing method")),
+                None => None,
+            };
+        }
+    };
+    if method.starts_with("notifications/") {
+        return None;
+    }
+    let params = msg.get("params").cloned().unwrap_or(Json::Null);
+    match method.as_str() {
+        "initialize" => {
+            let id = id?;
+            let proto = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION)
+                .to_string();
+            let result = Json::Obj(vec![
+                ("protocolVersion".to_string(), Json::Str(proto)),
+                (
+                    "capabilities".to_string(),
+                    Json::Obj(vec![(
+                        "tools".to_string(),
+                        Json::Obj(vec![("listChanged".to_string(), Json::Bool(false))]),
+                    )]),
+                ),
+                (
+                    "serverInfo".to_string(),
+                    Json::Obj(vec![
+                        ("name".to_string(), Json::Str(SERVER_NAME.to_string())),
+                        ("version".to_string(), Json::Str(SERVER_VERSION.to_string())),
+                    ]),
+                ),
+                (
+                    "instructions".to_string(),
+                    Json::Str(PROTOCOL_INSTRUCTIONS.to_string()),
+                ),
+            ]);
+            Some(result_response(id, result))
+        }
+        "ping" => {
+            let id = id?;
+            Some(result_response(id, Json::Obj(vec![])))
+        }
+        "tools/list" => {
+            let id = id?;
+            let result = Json::Obj(vec![("tools".to_string(), Json::Arr(tool_definitions()))]);
+            Some(result_response(id, result))
+        }
+        "tools/call" => {
+            let id = id?;
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or(Json::Obj(vec![]));
+            let (text, is_error) = call_tool(name, &args);
+            let result = Json::Obj(vec![
+                (
+                    "content".to_string(),
+                    Json::Arr(vec![Json::Obj(vec![
+                        ("type".to_string(), Json::Str("text".to_string())),
+                        ("text".to_string(), Json::Str(text)),
+                    ])]),
+                ),
+                ("isError".to_string(), Json::Bool(is_error)),
+            ]);
+            Some(result_response(id, result))
+        }
+        _ => match id {
+            Some(id) => Some(error_response(id, -32601, &format!("method not found: {}", method))),
+            None => None,
+        },
+    }
+}
+
+fn prop(name: &str, ty: &str, desc: &str) -> (String, Json) {
+    (
+        name.to_string(),
+        Json::Obj(vec![
+            ("type".to_string(), Json::Str(ty.to_string())),
+            ("description".to_string(), Json::Str(desc.to_string())),
+        ]),
+    )
+}
+
+fn source_schema(extra: Vec<(String, Json)>) -> Json {
+    let mut props = vec![
+        prop(
+            "path",
+            "string",
+            "Path to a Python file. Local imports next to the file are merged into one Rust file, like the CLI.",
+        ),
+        prop(
+            "source",
+            "string",
+            "Python source code as text (used when path is not given).",
+        ),
+        prop(
+            "filename",
+            "string",
+            "Optional filename for source text (default main.py); used to resolve relative imports.",
+        ),
+    ];
+    props.extend(extra);
+    Json::Obj(vec![
+        ("type".to_string(), Json::Str("object".to_string())),
+        ("properties".to_string(), Json::Obj(props)),
+    ])
+}
+
+fn tool_definitions() -> Vec<Json> {
+    vec![
+        Json::Obj(vec![
+            ("name".to_string(), Json::Str("convert".to_string())),
+            (
+                "description".to_string(),
+                Json::Str(
+                    "Translate Python source (the supported subset) to standalone Rust (std only). Returns the generated Rust code as text.".to_string(),
+                ),
+            ),
+            ("inputSchema".to_string(), source_schema(vec![])),
+        ]),
+        Json::Obj(vec![
+            ("name".to_string(), Json::Str("check".to_string())),
+            (
+                "description".to_string(),
+                Json::Str(
+                    "Validate Python syntax (lexer + parser) without generating Rust. Returns ok or an error with the line number.".to_string(),
+                ),
+            ),
+            ("inputSchema".to_string(), source_schema(vec![])),
+        ]),
+        Json::Obj(vec![
+            ("name".to_string(), Json::Str("verify".to_string())),
+            (
+                "description".to_string(),
+                Json::Str(
+                    "Convert to Rust, compile the generated Rust with rustc, run it, and compare its stdout with python3 (and with expected_stdout when given). Returns a compact JSON summary (compiled, output_match, diffs).".to_string(),
+                ),
+            ),
+            (
+                "inputSchema".to_string(),
+                source_schema(vec![prop(
+                    "expected_stdout",
+                    "string",
+                    "Expected program output to compare the Rust program's stdout against.",
+                )]),
+            ),
+        ]),
+        Json::Obj(vec![
+            ("name".to_string(), Json::Str("version".to_string())),
+            (
+                "description".to_string(),
+                Json::Str("Return the qantara version.".to_string()),
+            ),
+            (
+                "inputSchema".to_string(),
+                Json::Obj(vec![
+                    ("type".to_string(), Json::Str("object".to_string())),
+                    ("properties".to_string(), Json::Obj(vec![])),
+                ]),
+            ),
+        ]),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------
+
+fn call_tool(name: &str, args: &Json) -> (String, bool) {
+    match name {
+        "convert" => {
+            let (src, path_opt, filename) = match resolve_source(args) {
+                Ok(v) => v,
+                Err(e) => return (e, true),
+            };
+            let result = match &path_opt {
+                Some(p) => convert_file(&src, Path::new(p)),
+                None => convert_file(&src, Path::new(&filename)),
+            };
+            match result {
+                Ok(code) => (code, false),
+                Err(e) => (format!("error: {}", e), true),
+            }
+        }
+        "check" => {
+            let (src, _path_opt, _filename) = match resolve_source(args) {
+                Ok(v) => v,
+                Err(e) => return (e, true),
+            };
+            match check(&src) {
+                Ok(()) => ("ok".to_string(), false),
+                Err(e) => (format!("error: {}", e), true),
+            }
+        }
+        "verify" => verify_tool(args),
+        "version" => (format!("qantara {}", SERVER_VERSION), false),
+        other => (format!("unknown tool: {}", other), true),
+    }
+}
+
+fn resolve_source(args: &Json) -> Result<(String, Option<String>, String), String> {
+    if let Some(p) = args.get("path").and_then(|v| v.as_str()) {
+        if !p.is_empty() {
+            let src = std::fs::read_to_string(p)
+                .map_err(|e| format!("error: cannot read {}: {}", p, e))?;
+            return Ok((src, Some(p.to_string()), p.to_string()));
+        }
+    }
+    if let Some(s) = args.get("source").and_then(|v| v.as_str()) {
+        let fname = args
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("main.py")
+            .to_string();
+        return Ok((s.to_string(), None, fname));
+    }
+    Err("error: provide either \"path\" or \"source\"".to_string())
+}
+
+fn verify_tool(args: &Json) -> (String, bool) {
+    let (src, path_opt, filename) = match resolve_source(args) {
+        Ok(v) => v,
+        Err(e) => return (e, true),
+    };
+    let expected = args
+        .get("expected_stdout")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let rust_code = match &path_opt {
+        Some(p) => convert_file(&src, Path::new(p)),
+        None => convert_file(&src, Path::new(&filename)),
+    };
+    let rust_code = match rust_code {
+        Ok(c) => c,
+        Err(e) => return (format!("conversion failed: {}", e), true),
+    };
+
+    let rustc_version = match Command::new("rustc").arg("--version").output() {
+        Ok(o) if o.status.success() => {
+            Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
+        }
+        _ => None,
+    };
+    let has_python = match Command::new("python3").arg("--version").output() {
+        Ok(o) if o.status.success() => true,
+        _ => false,
+    };
+
+    let dir = std::env::temp_dir().join(format!(
+        "qantara_verify_{}_{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return (
+            format!("cannot create temp dir {}: {}", dir.display(), e),
+            true,
+        );
+    }
+
+    if rustc_version.is_none() {
+        let _ = std::fs::remove_dir_all(&dir);
+        let summary = Json::Obj(vec![
+            ("compiled".to_string(), Json::Bool(false)),
+            (
+                "error".to_string(),
+                Json::Str(
+                    "rustc not found in PATH; cannot compile the generated Rust (install Rust: https://rustup.rs)".to_string(),
+                ),
+            ),
+            ("python3".to_string(), Json::Bool(has_python)),
+        ]);
+        return (to_json_string(&summary), true);
+    }
+
+    if let Err(e) = std::fs::write(dir.join("main.rs"), &rust_code) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return (format!("cannot write generated Rust: {}", e), true);
+    }
+
+    let bin_name = if cfg!(windows) {
+        "qantara_verify_bin.exe"
+    } else {
+        "qantara_verify_bin"
+    };
+
+    let mut compile = Command::new("rustc");
+    compile
+        .arg("--edition")
+        .arg("2021")
+        .arg("-C")
+        .arg("opt-level=0")
+        .arg("main.rs")
+        .arg("-o")
+        .arg(bin_name)
+        .current_dir(&dir);
+    let (compile_code, _compile_timed_out, _compile_out, compile_err) =
+        match run_capture(&mut compile, 120, &dir, "compile") {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return (format!("cannot run rustc: {}", e), true);
+            }
+        };
+    let bin_path = dir.join(bin_name);
+    let compiled = compile_code == Some(0) && bin_path.is_file();
+
+    let mut summary: Vec<(String, Json)> = Vec::new();
+    summary.push((
+        "rustc".to_string(),
+        Json::Str(rustc_version.unwrap_or_default()),
+    ));
+    summary.push(("python3".to_string(), Json::Bool(has_python)));
+    summary.push(("compiled".to_string(), Json::Bool(compiled)));
+
+    if !compiled {
+        summary.push((
+            "compile_error".to_string(),
+            Json::Str(truncate_chars(compile_err.trim(), 2000)),
+        ));
+        summary.push(("output_match".to_string(), Json::Null));
+        summary.push(("diffs".to_string(), Json::Arr(vec![])));
+        let _ = std::fs::remove_dir_all(&dir);
+        return (to_json_string(&Json::Obj(summary)), false);
+    }
+
+    let mut run = Command::new(&bin_path);
+    run.current_dir(&dir);
+    let (run_code, run_timed_out, rust_stdout, rust_stderr) =
+        match run_capture(&mut run, 30, &dir, "rust_run") {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return (format!("cannot run compiled binary: {}", e), true);
+            }
+        };
+
+    let mut py_stdout_opt: Option<String> = None;
+    let mut py_code_opt: Option<i32> = None;
+    let mut py_stderr = String::new();
+    if has_python {
+        let py_file: PathBuf = if let Some(p) = &path_opt {
+            std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p))
+        } else {
+            let p = dir.join("prog.py");
+            if let Err(e) = std::fs::write(&p, &src) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return (format!("cannot write source for python3: {}", e), true);
+            }
+            p
+        };
+        let mut py = Command::new("python3");
+        py.arg(&py_file);
+        if path_opt.is_none() {
+            py.current_dir(&dir);
+        }
+        match run_capture(&mut py, 30, &dir, "python_run") {
+            Ok((code, _timed_out, out, err)) => {
+                py_stdout_opt = Some(out);
+                py_code_opt = code;
+                py_stderr = err;
+            }
+            Err(_) => {
+                py_stdout_opt = None;
+            }
+        }
+    }
+
+    let rust_norm = normalize_output(&rust_stdout);
+    let mut output_match: Option<bool> = None;
+    let mut diffs: Vec<Json> = Vec::new();
+    let mut py_vs_rust: Option<bool> = None;
+
+    if let Some(exp) = &expected {
+        let exp_norm = normalize_output(exp);
+        output_match = Some(rust_norm == exp_norm);
+        diffs = diff_lines(&rust_norm, &exp_norm, "rust", "expected", 10);
+        if let Some(py_out) = &py_stdout_opt {
+            py_vs_rust = Some(normalize_output(py_out) == rust_norm);
+        }
+    } else if let Some(py_out) = &py_stdout_opt {
+        let py_norm = normalize_output(py_out);
+        output_match = Some(rust_norm == py_norm);
+        diffs = diff_lines(&rust_norm, &py_norm, "rust", "python", 10);
+    }
+
+    summary.push((
+        "rust_exit_code".to_string(),
+        match run_code {
+            Some(c) => Json::Num(c as f64),
+            None => Json::Null,
+        },
+    ));
+    summary.push(("rust_timed_out".to_string(), Json::Bool(run_timed_out)));
+    summary.push((
+        "rust_stdout".to_string(),
+        Json::Str(truncate_chars(&rust_stdout, 4000)),
+    ));
+    if !rust_stderr.trim().is_empty() {
+        summary.push((
+            "rust_stderr".to_string(),
+            Json::Str(truncate_chars(rust_stderr.trim(), 1000)),
+        ));
+    }
+    if let Some(exp) = &expected {
+        summary.push((
+            "expected_stdout".to_string(),
+            Json::Str(truncate_chars(exp, 4000)),
+        ));
+    }
+    if let Some(py_out) = &py_stdout_opt {
+        summary.push((
+            "python_stdout".to_string(),
+            Json::Str(truncate_chars(py_out, 4000)),
+        ));
+        summary.push((
+            "python_exit_code".to_string(),
+            match py_code_opt {
+                Some(c) => Json::Num(c as f64),
+                None => Json::Null,
+            },
+        ));
+        if !py_stderr.trim().is_empty() {
+            summary.push((
+                "python_stderr".to_string(),
+                Json::Str(truncate_chars(py_stderr.trim(), 1000)),
+            ));
+        }
+    }
+    summary.push((
+        "output_match".to_string(),
+        match output_match {
+            Some(b) => Json::Bool(b),
+            None => Json::Null,
+        },
+    ));
+    if let Some(b) = py_vs_rust {
+        summary.push(("python_matches_rust".to_string(), Json::Bool(b)));
+    }
+    summary.push(("diffs".to_string(), Json::Arr(diffs)));
+
+    let _ = std::fs::remove_dir_all(&dir);
+    (to_json_string(&Json::Obj(summary)), false)
+}
+
+fn unique_suffix() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max).collect();
+        out.push_str("...(truncated)");
+        out
+    }
+}
+
+fn normalize_output(s: &str) -> String {
+    let normalized = s.replace("\r\n", "\n");
+    normalized.trim_end().to_string()
+}
+
+fn diff_lines(a: &str, b: &str, a_name: &str, b_name: &str, max: usize) -> Vec<Json> {
+    let al: Vec<&str> = a.split('\n').collect();
+    let bl: Vec<&str> = b.split('\n').collect();
+    let mut diffs = Vec::new();
+    let n = al.len().max(bl.len());
+    for i in 0..n {
+        let x = al.get(i).copied().unwrap_or("<missing>");
+        let y = bl.get(i).copied().unwrap_or("<missing>");
+        if x != y {
+            diffs.push(Json::Str(format!(
+                "line {}: {} `{}` != {} `{}`",
+                i + 1,
+                a_name,
+                x,
+                b_name,
+                y
+            )));
+            if diffs.len() >= max {
+                break;
+            }
+        }
+    }
+    diffs
+}
+
+/// Run a command with its stdout/stderr redirected to files inside `dir`,
+/// killing it if it exceeds `timeout_secs`. Returns (exit code, timed_out, stdout, stderr).
+fn run_capture(
+    cmd: &mut Command,
+    timeout_secs: u64,
+    dir: &Path,
+    tag: &str,
+) -> Result<(Option<i32>, bool, String, String), String> {
+    let out_path = dir.join(format!("{}.out", tag));
+    let err_path = dir.join(format!("{}.err", tag));
+    let out_file = std::fs::File::create(&out_path)
+        .map_err(|e| format!("create {}: {}", out_path.display(), e))?;
+    let err_file = std::fs::File::create(&err_path)
+        .map_err(|e| format!("create {}: {}", err_path.display(), e))?;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_file))
+        .stderr(Stdio::from(err_file));
+    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {}", e))?;
+    let start = Instant::now();
+    let mut code: Option<i32> = None;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                code = status.code();
+                break;
+            }
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_secs(timeout_secs) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    timed_out = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("wait failed: {}", e)),
+        }
+    }
+    let stdout = String::from_utf8_lossy(&std::fs::read(&out_path).unwrap_or_default()).to_string();
+    let stderr = String::from_utf8_lossy(&std::fs::read(&err_path).unwrap_or_default()).to_string();
+    Ok((code, timed_out, stdout, stderr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_reply_shape() {
+        let req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#;
+        let reply = handle_message(req).expect("reply");
+        let v = parse_json(&reply).expect("json");
+        let result = v.get("result").expect("result");
+        assert_eq!(
+            result.get("serverInfo").and_then(|s| s.get("name")).and_then(|x| x.as_str()),
+            Some("qantara-mcp")
+        );
+        assert_eq!(
+            result.get("protocolVersion").and_then(|x| x.as_str()),
+            Some("2025-03-26")
+        );
+    }
+
+    #[test]
+    fn notifications_get_no_reply() {
+        assert!(handle_message(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    }
+
+    #[test]
+    fn unknown_method_returns_error() {
+        let reply = handle_message(r#"{"jsonrpc":"2.0","id":7,"method":"nope"}"#).expect("reply");
+        let v = parse_json(&reply).expect("json");
+        assert_eq!(
+            v.get("error").and_then(|e| e.get("code")).cloned(),
+            Some(Json::Num(-32601.0))
+        );
+    }
+}
