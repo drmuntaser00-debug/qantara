@@ -1,0 +1,67 @@
+# Golden stdout fingerprints (FNV-1a 64-bit)
+
+# Generated from python3 3.x output of each fixture (cwd = empty temp dir).
+# Format: fixture-name  fnv64  bytes
+
+01_arith f6fbb939422c741f 9
+02_if deab609bd0a26309 4
+03_loop 4568d118181cbfaa 3
+04_func df2c1ef8bf344edb 6
+05_list 0af2f41fff24ea7b 7
+06_string bf08ffd238b935c6 23
+07_while 1faf05f10317524c 4
+08_float a5d985c4af823dcb 17
+09_bool 7ca2016a00f2930d 10
+10_boolops d4bf836638e84400 33
+11_notin bbab0173d251d18f 45
+12_floordiv_pow 03c53cc3f882afb2 32
+13_range_step 265ed287920b8905 38
+14_string_methods b575b88093635b3a 63
+15_list_methods c35e541d213bfdb6 61
+16_dict d0284c14428effed 30
+17_functions_strings 6770dd786c689a4b 15
+18_fstrings 27666e84e11d8a41 111
+19_tuples db1a457234a40c9b 35
+20_sets 9294fbaf95f7de6c 83
+21_slicing 3baef41df62a5d43 106
+22_dict_methods 71b8241c9c9fbf81 58
+23_comprehensions a58c687f028c6adf 81
+24_lambda 2f24a1a79e218d56 138
+25_classes c252d0d052ca0e98 40
+26_classes_inherit 883e1c5f7d3f5dc0 31
+27_try 189b6c6e2b3294e8 9
+28_files c37616a8f8b732fb 85
+29_math 4ab4644eb507a09a 88
+30_collections f464a7fbb01ca175 97
+31_json cd6500e02c0011df 288
+32_regex 350e199290dd9a7d 137
+33_sys_os 218d9edd9e5eeb38 42
+34_datetime 55bae188652217af 166
+35_itertools 41401156d3d81f4a 128
+36_random_types 25286914b85f2268 25
+37_string_methods2 e6d32764e4e23475 164
+38_for_unpack b609c19a57cfd32b 8
+39_pathlib 5d00bdab3177115c 73
+40_csv 1711edf3b10ca583 47
+41_functools cf3ab4ad5f75f919 18
+42_time_stats b07f7f8cff45410a 52
+43_itertools2 5b4b5b35c3f362c6 132
+44_os b049b65046fc8d94 39
+45_raise 7eaae5027b3b676e 61
+46_classes2 24402bb633ff4ceb 87
+47_staticmethod ac89adb12fd4e224 10
+48_stdlib_v4 6b0212e8853f0ca0 207
+49_exceptions2 ac7be9ec0780d413 56
+50_classes3 a8ec78e2742c707a 75
+51_generators fc69f0d8e995043a 31
+52_dataclass 7e6072ac5336c6c0 9
+53_argparse 84ca80b003b45ab6 25
+54_builtins_v5 5489766404f5cf5c 376
+55_strings_v5 ca0dd0f352d9e24d 267
+56_containers_v5 f84252dd469e6bf5 205
+57_custom_exceptions_v5 05b598727e839dc8 118
+58_stdlib_v5 3a600341b0a9bf5d 419
+59_logic_values 4f8da85d5efa8347 105
+60_bool_arith 4a2d4ad0e5257782 48
+multifile a1e7a632138c9210 12
+package_demo c0ef1ca76c4c388d 18
