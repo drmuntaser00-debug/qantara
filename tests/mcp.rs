@@ -1,5 +1,7 @@
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 use qantara::mcp::{parse_json, Json};
 
@@ -181,4 +183,262 @@ fn binary_help_and_version_flags() {
     assert!(version.status.success());
     let vtext = String::from_utf8_lossy(&version.stdout);
     assert!(vtext.contains(env!("CARGO_PKG_VERSION")), "got: {}", vtext);
+}
+
+
+// ---------------------------------------------------------------------------
+// Streamable HTTP transport tests
+// ---------------------------------------------------------------------------
+
+struct ServerGuard(Child);
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    l.local_addr().unwrap().port()
+}
+
+fn wait_port(port: u16) {
+    for _ in 0..100 {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("HTTP server did not start on port {}", port);
+}
+
+fn spawn_http(port: u16, env: &[(&str, &str)]) -> ServerGuard {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_qantara-mcp"));
+    cmd.arg("--http").arg(format!("127.0.0.1:{}", port));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn qantara-mcp --http");
+    wait_port(port);
+    ServerGuard(child)
+}
+
+fn http_roundtrip(port: u16, request: &str) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("0")
+        .parse()
+        .unwrap_or(0);
+    let headers = head.to_ascii_lowercase();
+    (status, headers, body.to_string())
+}
+
+fn http_post(port: u16, path: &str, body: &str, extra_headers: &[&str]) -> (u16, String, String) {
+    let mut headers = String::new();
+    for h in extra_headers {
+        headers.push_str(h);
+        headers.push_str("\r\n");
+    }
+    let req = format!(
+        "POST {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\n{}\r\n{}",
+        path,
+        port,
+        body.len(),
+        headers,
+        body
+    );
+    http_roundtrip(port, &req)
+}
+
+#[test]
+fn http_transport_initialize_list_convert_and_health() {
+    let port = free_port();
+    let _guard = spawn_http(port, &[]);
+
+    // GET /health
+    let health_req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\n\r\n",
+        port
+    );
+    let (status, _, body) = http_roundtrip(port, &health_req);
+    assert_eq!(status, 200, "health status");
+    assert_eq!(body.trim(): "ok");
+
+    // GET /mcp -> 405
+    let get_mcp = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\n\r\n",
+        port
+    );
+    let (status, headers, _) = http_roundtrip(port, &get_mcp);
+    assert_eq!(status, 405, "GET /mcp should be 405");
+    assert!(headers.contains("allow:"), "405 should carry Allow: {}", headers);
+
+    // OPTIONS preflight
+    let options = format!(
+        "OPTIONS /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost:3000\r\nContent-Length: 0\r\n\r\n",
+        port
+    );
+    let (status, _, _) = http_roundtrip(port, &options);
+    assert!(status == 204 || status == 200, "OPTIONS status: {}", status);
+
+    // initialize
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"http-test","version":"0.1"}}}"#;
+    let (status, headers, body) = http_post(port, "/mcp", init, &[]);
+    assert_eq!(status, 200, "initialize status, body: {}", body);
+    assert!(
+        headers.contains("content-type: application/json"),
+        "content type: {}",
+        headers
+    );
+    let v = parse_json(&body).expect("initialize JSON");
+    let result = v.get("result").expect("result");
+    assert_eq!(
+        result
+            .get("serverInfo")
+            .and_then(|s| s.get("name"))
+            .and_then(|x| x.as_str()),
+        Some("qantara-mcp")
+    );
+
+    // notification -> 202 with empty body
+    let (status, _, _) = http_post(
+        port,
+        "/mcp",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        &[],
+    );
+    assert_eq!(status, 202, "notification should be accepted");
+
+    // tools/list
+    let (status, _, body) = http_post(
+        port,
+        "/mcp",
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
+        &[],
+    );
+    assert_eq!(status, 200);
+    let list = parse_json(&body).expect("list JSON");
+    let tools = match list.get("result").and_then(|r| r.get("tools")) {
+        Some(Json::Arr(items)) => items.clone(),
+        other => panic!("expected tools array, got {:?}", other),
+    };
+    let names: Vec<String> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        .collect();
+    for expected in ["convert", "check", "verify", "version"] {
+        assert!(names.iter().any(|n| n == expected), "missing {}", expected);
+    }
+
+    // convert
+    let convert = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"convert","arguments":{"source":"x = 1\nprint(x + 2)\n"}}}"#;
+    let (status, _, body) = http_post(port, "/mcp", convert, &[]);
+    assert_eq!(status, 200);
+    let reply = parse_json(&body).expect("convert JSON");
+    let (text, is_error) = content_text_inline(&reply);
+    assert!(!is_error, "convert error: {}", text);
+    assert!(text.contains("fn main()"), "got: {}", text);
+
+    // batch request (array) -> array of replies in one response
+    let batch = r#"[{"jsonrpc":"2.0","id":4,"method":"ping"},{"jsonrpc":"2.0","id":5,"method":"ping"}]"#;
+    let (status, _, body) = http_post(port, "/mcp", batch, &[]);
+    assert_eq!(status, 200);
+    let parsed = parse_json(&body).expect("batch JSON");
+    match parsed {
+        Json::Arr(items) => assert_eq!(items.len(), 2, "batch replies"),
+        other => panic!("expected array, got {:?}", other),
+    }
+
+    // Bad origin -> 403
+    let (status, _, _) = http_post(
+        port,
+        "/mcp",
+        r#"{"jsonrpc":"2.0","id":6,"method":"ping"}"#,
+        &["Origin: http://evil.example"],
+    );
+    assert_eq!(status, 403, "bad origin should be forbidden");
+
+    // Localhost origin is allowed
+    let (status, _, _) = http_post(
+        port,
+        "/mcp",
+        r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+        &["Origin: http://localhost:3000"],
+    );
+    assert_eq!(status, 200, "localhost origin should be allowed");
+}
+
+fn content_text_inline(v: &Json) -> (String, bool) {
+    let result = match v.get("result") {
+        Some(r) => r,
+        None => return (String::new(), true),
+    };
+    let is_error = result
+        .get("isError")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    let text = match result.get("content") {
+        Some(Json::Arr(items)) => match items.first() {
+            Some(item) => item
+                .get("text")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            None => String::new(),
+        },
+        _ => String::new(),
+    };
+    (text, is_error)
+}
+
+#[test]
+fn http_transport_token_auth() {
+    let port = free_port();
+    let _guard = spawn_http(port, &[("QANTARA_MCP_TOKEN", "s3cret-token")]);
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+
+    let (status, _, _) = http_post(port, "/mcp", ping, &[]);
+    assert_eq!(status, 401, "missing token should be 401");
+
+    let (status, _, _) = http_post(port, "/mcp", ping, &["Authorization: Bearer wrong"]);
+    assert_eq!(status, 401, "wrong token should be 401");
+
+    let (status, _, body) = http_post(
+        port,
+        "/mcp",
+        ping,
+        &["Authorization: Bearer s3cret-token"],
+    );
+    assert_eq!(status, 200, "valid bearer token, body: {}", body);
+
+    let (status, _, body) = http_post(port, "/mcp?token=s3cret-token", ping, &[]);
+    assert_eq!(status, 200, "valid query token, body: {}", body);
+
+    // /health stays open
+    let health_req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\n\r\n",
+        port
+    );
+    let (status, _, _) = http_roundtrip(port, &health_req);
+    assert_eq!(status, 200);
 }
