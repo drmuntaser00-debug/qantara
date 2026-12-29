@@ -21,8 +21,19 @@ fn print_help() {
     println!("                   (everything is merged into one Rust file; a directory is not supported)");
     println!("    --check        only validate syntax, print nothing else on success");
     println!("    --emit-dir <dir>  write a Cargo project (Cargo.toml + src/main.rs)");
+    println!("    --json-diagnostics  print each error as one JSON object (alias: --error-format json)");
+    println!("    --error-format <text|json>  choose plain diagnostics or JSON diagnostics");
     println!("    -h, --help     show this help");
     println!("    -V, --version  show the version");
+}
+
+fn report_error(raw: &str, src: &str, file: &str, json_diag: bool) {
+    let d = qantara::diag::from_error(raw, src, file);
+    if json_diag {
+        eprintln!("{}", qantara::diag::to_json(&d));
+    } else {
+        eprint!("{}", qantara::diag::render(&d));
+    }
 }
 
 fn main() {
@@ -31,6 +42,7 @@ fn main() {
     let mut out_path: Option<String> = None;
     let mut check_only = false;
     let mut emit_dir: Option<String> = None;
+    let mut json_diag = false;
     let mut i = 1usize;
     while i < args.len() {
         let a = &args[i];
@@ -42,6 +54,33 @@ fn main() {
             return;
         } else if a == "--check" {
             check_only = true;
+            i += 1;
+        } else if a == "--json-diagnostics" {
+            json_diag = true;
+            i += 1;
+        } else if a == "--error-format" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --error-format needs 'text' or 'json'");
+                process::exit(2);
+            }
+            match args[i + 1].as_str() {
+                "json" => json_diag = true,
+                "text" | "human" => json_diag = false,
+                other => {
+                    eprintln!("error: unknown error format '{}' (use text or json)", other);
+                    process::exit(2);
+                }
+            }
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--error-format=") {
+            match v {
+                "json" => json_diag = true,
+                "text" | "human" => json_diag = false,
+                other => {
+                    eprintln!("error: unknown error format '{}' (use text or json)", other);
+                    process::exit(2);
+                }
+            }
             i += 1;
         } else if a == "-o" {
             if i + 1 >= args.len() {
@@ -88,13 +127,18 @@ fn main() {
             }
         }
     };
+    let file_label = if path == "-" {
+        "<stdin>".to_string()
+    } else {
+        path.clone()
+    };
     if check_only {
         match qantara::check(&src) {
             Ok(()) => {
                 println!("ok");
             }
             Err(e) => {
-                eprintln!("error: {}", e);
+                report_error(&e, &src, &file_label, json_diag);
                 process::exit(1);
             }
         }
@@ -142,7 +186,7 @@ fn main() {
             }
         }
         Err(e) => {
-            eprintln!("error: {}", e);
+            report_error(&e, &src, &file_label, json_diag);
             process::exit(1);
         }
     }
