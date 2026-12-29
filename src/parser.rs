@@ -133,6 +133,9 @@ impl Parser {
             Token::SlashAssign => Some(BinOp::Div),
             Token::FloorDivAssign => Some(BinOp::FloorDiv),
             Token::PowAssign => Some(BinOp::Pow),
+            Token::PipeAssign => Some(BinOp::BitOr),
+            Token::AmpAssign => Some(BinOp::BitAnd),
+            Token::CaretAssign => Some(BinOp::BitXor),
             _ => None,
         }
     }
@@ -530,6 +533,9 @@ impl Parser {
                         | Token::SlashAssign
                         | Token::FloorDivAssign
                         | Token::PowAssign
+                        | Token::PipeAssign
+                        | Token::AmpAssign
+                        | Token::CaretAssign
                 );
                 if self.peek_at(1) == &Token::Comma {
                     let mut targets = vec![self.expect_name()?];
@@ -666,7 +672,7 @@ impl Parser {
     }
 
     fn parse_cmp(&mut self) -> Result<Expr, String> {
-        let l = self.parse_add()?;
+        let l = self.parse_bitor()?;
         let op = match self.peek_cmp_op() {
             Some(op) => op,
             None => return Ok(l),
@@ -684,7 +690,7 @@ impl Parser {
                 self.next();
             }
         }
-        let r = self.parse_add()?;
+        let r = self.parse_bitor()?;
         if self.peek_cmp_op().is_some() {
             return Err(
                 "chained comparisons are not supported; split them into separate comparisons with 'and'"
@@ -696,6 +702,36 @@ impl Parser {
             l: Box::new(l),
             r: Box::new(r),
         })
+    }
+
+    fn parse_bitor(&mut self) -> Result<Expr, String> {
+        let mut l = self.parse_bitxor()?;
+        while self.at(&Token::Pipe) {
+            self.next();
+            let r = self.parse_bitxor()?;
+            l = Expr::Bin { op: BinOp::BitOr, l: Box::new(l), r: Box::new(r) };
+        }
+        Ok(l)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, String> {
+        let mut l = self.parse_bitand()?;
+        while self.at(&Token::Caret) {
+            self.next();
+            let r = self.parse_bitand()?;
+            l = Expr::Bin { op: BinOp::BitXor, l: Box::new(l), r: Box::new(r) };
+        }
+        Ok(l)
+    }
+
+    fn parse_bitand(&mut self) -> Result<Expr, String> {
+        let mut l = self.parse_add()?;
+        while self.at(&Token::Ampersand) {
+            self.next();
+            let r = self.parse_add()?;
+            l = Expr::Bin { op: BinOp::BitAnd, l: Box::new(l), r: Box::new(r) };
+        }
+        Ok(l)
     }
 
     fn parse_add(&mut self) -> Result<Expr, String> {

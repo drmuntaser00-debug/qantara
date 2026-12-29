@@ -7,6 +7,9 @@ pub enum BinOp {
     FloorDiv,
     Mod,
     Pow,
+    BitOr,
+    BitAnd,
+    BitXor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

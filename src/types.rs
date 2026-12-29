@@ -462,6 +462,28 @@ fn find_super_method(
     }
 }
 
+pub fn is_builtin_exception(name: &str) -> bool {
+    matches!(
+        name,
+        "Exception"
+            | "ValueError"
+            | "KeyError"
+            | "IndexError"
+            | "TypeError"
+            | "ZeroDivisionError"
+            | "RuntimeError"
+            | "OverflowError"
+            | "NotImplementedError"
+            | "AttributeError"
+            | "FileNotFoundError"
+            | "OSError"
+            | "StopIteration"
+            | "ArithmeticError"
+            | "LookupError"
+            | "NameError"
+    )
+}
+
 pub fn elem_type_of_iter(t: &Ty) -> Option<Ty> {
     match t {
         Ty::List(inner) => Some((**inner).clone()),
@@ -684,6 +706,10 @@ pub fn infer_ty(
                     }
                 }
                 BinOp::Sub => {
+                    if let (Ty::Set(x), Ty::Set(y)) = (&a, &b) {
+                        if x == y { return Ok(a); }
+                        return Err("set difference needs two sets of the same type".to_string());
+                    }
                     if a == Ty::Date && b == Ty::Date {
                         Ok(Ty::TimeDelta)
                     } else if a == Ty::DateTime && b == Ty::DateTime {
@@ -723,9 +749,20 @@ pub fn infer_ty(
                         Err(format!("unsupported operation between {:?} and {:?}", a, b))
                     }
                 }
+                BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor => {
+                    match (&a, &b) {
+                        (Ty::Set(x), Ty::Set(y)) if x == y => Ok(a),
+                        _ => Err("bitwise operators are only supported on sets of the same type".to_string()),
+                    }
+                }
                 BinOp::Mod => {
                     if a == Ty::Int && b == Ty::Int {
                         Ok(Ty::Int)
+                    } else if a == Ty::Str {
+                        if b == Ty::Unit {
+                            return Err("% formatting needs a value on the right".to_string());
+                        }
+                        Ok(Ty::Str)
                     } else if a.numeric() && b.numeric() {
                         Ok(Ty::Float)
                     } else {
@@ -2158,6 +2195,45 @@ fn method_call_ty(
                 need_args(name, args, 0)?;
                 Ok(Ty::Str)
             }
+            "splitlines" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                Ok(Ty::List(Box::new(Ty::Str)))
+            }
+            "zfill" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if arg(0)? != Ty::Int {
+                    return Err("zfill() width must be an int".to_string());
+                }
+                Ok(Ty::Str)
+            }
+            "center" | "ljust" | "rjust" => {
+                no_kwargs(name, kwargs)?;
+                if args.is_empty() || args.len() > 2 {
+                    return Err(format!("{}() takes 1 or 2 arguments", name));
+                }
+                if arg(0)? != Ty::Int {
+                    return Err(format!("{}() width must be an int", name));
+                }
+                if args.len() == 2 && arg(1)? != Ty::Str {
+                    return Err(format!("{}() fill must be a string", name));
+                }
+                Ok(Ty::Str)
+            }
+            "format" => {
+                for a in args {
+                    if infer_ty(a, env, funcs, classes, modules)? == Ty::Unit {
+                        return Err("format() argument has no value".to_string());
+                    }
+                }
+                for (_, v) in kwargs {
+                    if infer_ty(v, env, funcs, classes, modules)? == Ty::Unit {
+                        return Err("format() argument has no value".to_string());
+                    }
+                }
+                Ok(Ty::Str)
+            }
             _ => Err(format!("method '{}' is not supported on strings", name)),
         },
         Ty::Dict(k, v) => match name {
@@ -2199,9 +2275,27 @@ fn method_call_ty(
             }
             "pop" => {
                 no_kwargs(name, kwargs)?;
-                need_args(name, args, 1)?;
+                if args.is_empty() || args.len() > 2 {
+                    return Err("pop() takes 1 or 2 arguments".to_string());
+                }
                 if arg(0)? != **k {
                     return Err("pop() key type mismatch".to_string());
+                }
+                if args.len() == 2 && arg(1)? != **v {
+                    return Err("pop() default type mismatch".to_string());
+                }
+                Ok((**v).clone())
+            }
+            "setdefault" => {
+                no_kwargs(name, kwargs)?;
+                if args.is_empty() || args.len() > 2 {
+                    return Err("setdefault() takes 1 or 2 arguments".to_string());
+                }
+                if arg(0)? != **k {
+                    return Err("setdefault() key type mismatch".to_string());
+                }
+                if args.len() == 2 && arg(1)? != **v {
+                    return Err("setdefault() default type mismatch".to_string());
                 }
                 Ok((**v).clone())
             }
@@ -2302,6 +2396,14 @@ fn method_call_ty(
                 need_args(name, args, 0)?;
                 Ok(t.clone())
             }
+            "union" | "intersection" | "difference" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                match arg(0)? {
+                    Ty::Set(other) if *other == **inner => Ok(t.clone()),
+                    _ => Err(format!("{}() needs a set of the same type", name)),
+                }
+            }
             _ => Err(format!("method '{}' is not supported on sets", name)),
         },
         Ty::Deque(inner) => match name {
@@ -2332,6 +2434,20 @@ fn method_call_ty(
                 Ok(Ty::Unit)
             }
             _ => Err(format!("method '{}' is not supported on deque", name)),
+        },
+        Ty::Tuple(ts) => match name {
+            "count" | "index" => {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 1)?;
+                if ts.is_empty() || !ts.iter().all(|x| *x == ts[0]) {
+                    return Err("tuple count()/index() needs a tuple with one element type".to_string());
+                }
+                if arg(0)? != ts[0] {
+                    return Err(format!("{}() value type does not match the tuple", name));
+                }
+                Ok(Ty::Int)
+            }
+            _ => Err(format!("method '{}' is not supported on tuples", name)),
         },
         Ty::File => match name {
             "read" => {
@@ -4074,11 +4190,14 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             .ok_or_else(|| format!("unknown class '{}'", name))?;
         if let Some(b) = &raw.base {
             if !parsed.contains_key(b) {
-                return Err(format!("class '{}' inherits from unknown class '{}'", name, b));
+                if !is_builtin_exception(b) {
+                    return Err(format!("class '{}' inherits from unknown class '{}'", name, b));
+                }
+            } else {
+                visiting.push(name.to_string());
+                build_class(b, parsed, classes, order, visiting)?;
+                visiting.pop();
             }
-            visiting.push(name.to_string());
-            build_class(b, parsed, classes, order, visiting)?;
-            visiting.pop();
         }
         let base_info = raw.base.as_ref().and_then(|b| classes.get(b).cloned());
         // fields & inits

@@ -124,6 +124,9 @@ fn bin_sym(op: BinOp) -> &'static str {
         BinOp::FloorDiv => "//",
         BinOp::Mod => "%",
         BinOp::Pow => "**",
+        BinOp::BitOr => "|",
+        BinOp::BitAnd => "&",
+        BinOp::BitXor => "^",
     }
 }
 
@@ -1584,6 +1587,44 @@ impl Gen {
                 };
                 Ok(format!("__qmodf({}, {})", cur_code, r))
             }
+            (Ty::Set(inner), BinOp::Sub) => {
+                let other = match vty {
+                    Ty::Set(x) => x,
+                    _ => return Err("set -= needs a set".to_string()),
+                };
+                if other != inner {
+                    return Err("set -= needs a set of the same type".to_string());
+                }
+                Ok(format!(
+                    "{{ let __soth = ({}).clone(); let mut __scur = ({}).clone(); __scur.retain(|__x| !__soth.contains(__x)); __scur }}",
+                    rhs, cur_code
+                ))
+            }
+            (Ty::Set(inner), BinOp::BitOr)
+            | (Ty::Set(inner), BinOp::BitAnd)
+            | (Ty::Set(inner), BinOp::BitXor) => {
+                let other = match vty {
+                    Ty::Set(x) => x,
+                    _ => return Err("set augmented assignment needs a set".to_string()),
+                };
+                if other != inner {
+                    return Err("set augmented assignment needs a set of the same type".to_string());
+                }
+                let svar = "__scur";
+                let bvar = "__soth";
+                let body = match op {
+                    BinOp::BitOr => format!("__scur.extend({}.iter().cloned());", bvar),
+                    BinOp::BitAnd => format!("{}.retain(|__x| {}.contains(__x));", svar, bvar),
+                    _ => format!(
+                        "let mut __sdiff = __scur.clone(); __sdiff.retain(|__x| !{}.contains(__x)); __scur.retain(|__x| {}.contains(__x)); __scur.extend(__sdiff.into_iter());",
+                        bvar, bvar
+                    ),
+                };
+                Ok(format!(
+                    "{{ let {} = ({}).clone(); let mut {} = ({}).clone(); {} {} }}",
+                    bvar, rhs, svar, cur_code, body, svar
+                ))
+            }
             (Ty::Str, BinOp::Add) => {
                 if *vty != Ty::Str {
                     return Err("string += needs a string".to_string());
@@ -2035,8 +2076,31 @@ impl Gen {
                             Ok(format!("__qpow({}, {})", a, b))
                         }
                     }
+                    BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor => {
+                        let bvar = self.fresh("__sb");
+                        match op {
+                            BinOp::BitOr => Ok(format!(
+                                "{{ let __sb = ({}).clone(); let mut __sa = ({}).clone(); __sa.extend(__sb.iter().cloned()); __sa }}",
+                                b, a
+                            )),
+                            BinOp::BitAnd => Ok(format!(
+                                "{{ let {} = ({}).clone(); let mut __sa = ({}).clone(); __sa.retain(|__x| {}.contains(__x)); __sa }}",
+                                bvar, b, a, bvar
+                            )),
+                            _ => Ok(format!(
+                                "{{ let {} = ({}).clone(); let __sa = ({}).clone(); let mut __oa = __sa.clone(); __oa.retain(|__x| !{}.contains(__x)); let mut __ob = {}.clone(); __ob.retain(|__x| !__sa.contains(__x)); __oa.extend(__ob.into_iter()); __oa }}",
+                                bvar, b, a, bvar, bvar
+                            )),
+                        }
+                    }
                     BinOp::Mod => {
-                        if lt == Ty::Int && rt == Ty::Int {
+                        if lt == Ty::Str {
+                            let tmpl = match &**l {
+                                Expr::Str(s) => s.clone(),
+                                _ => return Err("% formatting needs a literal string on the left".to_string()),
+                            };
+                            self.emit_percent_format(&tmpl, r)
+                        } else if lt == Ty::Int && rt == Ty::Int {
                             Ok(format!("__qmod({}, {})", a, b))
                         } else {
                             Ok(format!("__qmodf({} as f64, {} as f64)", a, b))
@@ -2072,7 +2136,12 @@ impl Gen {
                         }
                     }
                     BinOp::Sub => {
-                        if lt == Ty::Date && rt == Ty::Date {
+                        if let Ty::Set(_) = &lt {
+                            Ok(format!(
+                                "{{ let __so = ({}).clone(); let mut __su = ({}).clone(); __su.retain(|__x| !__so.contains(__x)); __su }}",
+                                b, a
+                            ))
+                        } else if lt == Ty::Date && rt == Ty::Date {
                             Ok(format!("__qdate_diff({}, {})", a, b))
                         } else if lt == Ty::DateTime && rt == Ty::DateTime {
                             Ok(format!("__qdt_diff({}, {})", a, b))
@@ -3351,7 +3420,28 @@ impl Gen {
                     parts.join(", ")
                 ))
             }
-            Ty::Str => self.gen_str_method(obj, name, args),
+            Ty::Tuple(ts) => {
+                let var = self.fresh("__tup");
+                let o = self.gen_expr(obj)?;
+                let mut items = Vec::new();
+                for i in 0..ts.len() {
+                    items.push(format!("{}.{}.clone()", var, i));
+                }
+                let v = self.gen_expr(&args[0])?;
+                let arr = format!("[{}]", items.join(", "));
+                match name {
+                    "count" => Ok(format!(
+                        "{{ let {} = ({}).clone(); let __v = {}; {} .iter().filter(|__e| **__e == __v).count() as i64 }}",
+                        var, o, v, arr
+                    )),
+                    "index" => Ok(format!(
+                        "{{ let {} = ({}).clone(); let __v = {}; {} .iter().position(|__e| *__e == __v).unwrap_or_else(|| panic!(\"tuple.index(x): x not in tuple\")) as i64 }}",
+                        var, o, v, arr
+                    )),
+                    _ => Err(format!("method '{}' is not supported on tuples", name)),
+                }
+            }
+            Ty::Str => self.gen_str_method(obj, name, args, kwargs),
             Ty::List(inner) => self.gen_list_method(obj, &inner, name, args, kwargs),
             Ty::Dict(k, v) => self.gen_dict_method(obj, &k, &v, name, args, false, None),
             Ty::DefaultDict(k, v) => self.gen_dict_method(obj, &k, &v, name, args, true, None),
@@ -3503,7 +3593,155 @@ impl Gen {
         }
     }
 
-    fn gen_str_method(&mut self, obj: &Expr, name: &str, args: &[Expr]) -> Result<String, String> {
+    fn push_value_str(&mut self, e: &Expr, spec: Option<&str>, var: &str) -> Result<String, String> {
+        let t = self.expr_ty(e)?;
+        if let Ty::Class(cname) = &t {
+            let cname = cname.clone();
+            let code = self.class_str_expr(e, &cname)?;
+            return Ok(format!("{}.push_str(&({}));", var, code));
+        }
+        let code = self.gen_expr(e)?;
+        match spec {
+            Some(sp) if sp.starts_with('.') && sp.ends_with('f') => {
+                let n = &sp[1..sp.len() - 1];
+                Ok(format!("{}.push_str(&format!(\"{{:.*}}\", {}, ({} as f64)));", var, n, code))
+            }
+            Some(sp) if sp == "f" => Ok(format!(
+                "{}.push_str(&format!(\"{{:.*}}\", 6, ({} as f64)));",
+                var, code
+            )),
+            Some("d") => Ok(format!("{}.push_str(&format!(\"{{}}\", {}));", var, code)),
+            Some("s") | Some("") | None => match t {
+                Ty::Str => Ok(format!("{}.push_str(&({}));", var, code)),
+                Ty::Path => Ok(format!("{}.push_str(&({}).__str());", var, code)),
+                Ty::Bool => Ok(format!("{}.push_str(__qb({}));", var, code)),
+                Ty::Float => Ok(format!("{}.push_str(&__qf({}));", var, code)),
+                Ty::Int => Ok(format!("{}.push_str(&format!(\"{{}}\", {}));", var, code)),
+                Ty::Json => Ok(format!("{}.push_str(&__qjson_py(&({})));", var, code)),
+                _ => Ok(format!("{}.push_str(&__qrepr(&({})));", var, code)),
+            },
+            Some(other) => Err(format!("unsupported format spec '{}'", other)),
+        }
+    }
+
+    fn emit_format(&mut self, tmpl: &str, args: &[Expr], kwargs: &[(String, Expr)]) -> Result<String, String> {
+        let var = self.fresh("__fmt");
+        let mut out = format!("{{ let mut {} = String::new();", var);
+        let chars: Vec<char> = tmpl.chars().collect();
+        let mut i = 0usize;
+        let mut auto_idx = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            if c == '{' {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    out.push_str(&format!(" {}.push('{{');", var));
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < chars.len() && chars[j] != '}' {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return Err("format(): unmatched '{'".to_string());
+                }
+                let inside: String = chars[i + 1..j].iter().collect();
+                let (field, spec) = match inside.find(':') {
+                    Some(p) => (&inside[..p], Some(&inside[p + 1..])),
+                    None => (inside.as_str(), None),
+                };
+                let expr: Expr = if field.is_empty() {
+                    let a = args.get(auto_idx).cloned().ok_or_else(|| "format(): not enough arguments".to_string())?;
+                    auto_idx += 1;
+                    a
+                } else if field.chars().all(|d| d.is_ascii_digit()) {
+                    let idx: usize = field.parse().map_err(|_| "format(): bad index".to_string())?;
+                    args.get(idx).cloned().ok_or_else(|| "format(): index out of range".to_string())?
+                } else if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == field) {
+                    v.clone()
+                } else {
+                    return Err(format!("format(): unknown field '{}'", field));
+                };
+                let push = self.push_value_str(&expr, spec, &var)?;
+                out.push(' ');
+                out.push_str(&push);
+                i = j + 1;
+            } else if c == '}' {
+                if i + 1 < chars.len() && chars[i + 1] == '}' {
+                    out.push_str(&format!(" {}.push('}}');", var));
+                    i += 2;
+                    continue;
+                }
+                return Err("format(): unmatched '}'".to_string());
+            } else {
+                let mut lit = String::new();
+                while i < chars.len() && chars[i] != '{' && chars[i] != '}' {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                out.push_str(&format!(" {}.push_str({:?});", var, lit));
+            }
+        }
+        out.push_str(&format!(" {} }}", var));
+        Ok(out)
+    }
+
+    fn emit_percent_format(&mut self, tmpl: &str, rhs: &Expr) -> Result<String, String> {
+        let list: Vec<Expr> = match rhs {
+            Expr::Tuple(items) => items.clone(),
+            other => vec![other.clone()],
+        };
+        let var = self.fresh("__pct");
+        let mut out = format!("{{ let mut {} = String::new();", var);
+        let chars: Vec<char> = tmpl.chars().collect();
+        let mut i = 0usize;
+        let mut used = 0usize;
+        while i < chars.len() {
+            if chars[i] == '%' && i + 1 < chars.len() {
+                if chars[i + 1] == '%' {
+                    out.push_str(&format!(" {}.push('%');", var));
+                    i += 2;
+                    continue;
+                }
+                let mut j = i + 1;
+                while j < chars.len() && !chars[j].is_alphabetic() {
+                    j += 1;
+                }
+                if j >= chars.len() {
+                    return Err("% formatting: bad format string".to_string());
+                }
+                let spec: String = chars[i + 1..=j].iter().collect();
+                let arg = list.get(used).cloned().ok_or_else(|| "% formatting: not enough arguments".to_string())?;
+                used += 1;
+                let push = match spec.as_str() {
+                    "s" => self.push_value_str(&arg, Some("s"), &var)?,
+                    "d" | "i" => self.push_value_str(&arg, Some("d"), &var)?,
+                    "f" => self.push_value_str(&arg, Some("f"), &var)?,
+                    other if other.starts_with('.') && other.ends_with('f') => {
+                        self.push_value_str(&arg, Some(other), &var)?
+                    }
+                    other => return Err(format!("% formatting: unsupported spec '{}'", other)),
+                };
+                out.push(' ');
+                out.push_str(&push);
+                i = j + 1;
+            } else {
+                let mut lit = String::new();
+                while i < chars.len() && chars[i] != '%' {
+                    lit.push(chars[i]);
+                    i += 1;
+                }
+                out.push_str(&format!(" {}.push_str({:?});", var, lit));
+            }
+        }
+        if used < list.len() {
+            return Err("% formatting: too many arguments".to_string());
+        }
+        out.push_str(&format!(" {} }}", var));
+        Ok(out)
+    }
+
+    fn gen_str_method(&mut self, obj: &Expr, name: &str, args: &[Expr], kwargs: &[(String, Expr)]) -> Result<String, String> {
         let o = self.gen_expr(obj)?;
         match name {
             "upper" => Ok(format!("({}).to_uppercase()", o)),
@@ -3589,6 +3827,33 @@ impl Gen {
             )),
             "title" => Ok(format!("__qtitle(&({}))", o)),
             "capitalize" => Ok(format!("__qcapitalize(&({}))", o)),
+            "splitlines" => Ok(format!("({}).lines().map(|__l| __l.to_string()).collect::<Vec<String>>()", o)),
+            "zfill" => {
+                let w = self.gen_expr(&args[0])?;
+                Ok(format!("__qzfill(&({}), {})", o, w))
+            }
+            "center" | "ljust" | "rjust" => {
+                let w = self.gen_expr(&args[0])?;
+                let fill = if args.len() == 2 {
+                    let f = self.gen_expr(&args[1])?;
+                    format!("({}).chars().next().unwrap_or(' ')", f)
+                } else {
+                    "' '".to_string()
+                };
+                let f = match name {
+                    "center" => "__qcenter",
+                    "ljust" => "__qljust",
+                    _ => "__qrjust",
+                };
+                Ok(format!("{}(&({}), {}, {})", f, o, w, fill))
+            }
+            "format" => {
+                let tmpl = match obj {
+                    Expr::Str(s) => s.clone(),
+                    _ => return Err("format() needs a literal format string".to_string()),
+                };
+                self.emit_format(&tmpl, args, kwargs)
+            }
             "join" => {
                 let a = self.gen_expr(&args[0])?;
                 Ok(format!(
@@ -3800,9 +4065,31 @@ impl Gen {
             "pop" => {
                 let v = var.ok_or_else(|| "pop() needs a dict variable".to_string())?;
                 let key = self.gen_expr(&args[0])?;
+                if args.len() == 2 {
+                    let d = self.gen_expr(&args[1])?;
+                    let dc = self.copy_val(vty, d);
+                    Ok(format!("{}.remove(&({})).unwrap_or({})", v, key, dc))
+                } else {
+                    Ok(format!(
+                        "{}.remove(&({})).unwrap_or_else(|| panic!(\"key not found\"))",
+                        v, key
+                    ))
+                }
+            }
+            "setdefault" => {
+                let v = var.ok_or_else(|| "setdefault() needs a dict variable".to_string())?;
+                let key = self.gen_expr(&args[0])?;
+                let kc = self.copy_val(kty, key);
+                let def = if args.len() == 2 {
+                    let d = self.gen_expr(&args[1])?;
+                    self.copy_val(vty, d)
+                } else {
+                    vty.default_rust()
+                        .ok_or_else(|| "setdefault() without default needs a 2nd argument".to_string())?
+                };
                 Ok(format!(
-                    "{}.remove(&({})).unwrap_or_else(|| panic!(\"key not found\"))",
-                    v, key
+                    "{{ let __sk = {}; let __sd = {}; match {}.get(&__sk) {{ Some(__sv) => __sv.clone(), None => {{ {}.insert(__sk, __sd.clone()); __sd }} }} }}",
+                    kc, def, v, v
                 ))
             }
             "clear" => {
@@ -3867,6 +4154,18 @@ impl Gen {
             }
             "clear" => Ok(format!("{{ {}.clear(); }}", var)),
             "copy" => Ok(format!("({}).clone()", var)),
+            "union" => {
+                let a = self.gen_expr(&args[0])?;
+                Ok(format!("{{ let mut __su = ({}).clone(); __su.extend(({}).iter().cloned()); __su }}", var, a))
+            }
+            "intersection" => {
+                let a = self.gen_expr(&args[0])?;
+                Ok(format!("{{ let __so = ({}).clone(); let mut __su = ({}).clone(); __su.retain(|__x| __so.contains(__x)); __su }}", a, var))
+            }
+            "difference" => {
+                let a = self.gen_expr(&args[0])?;
+                Ok(format!("{{ let __so = ({}).clone(); let mut __su = ({}).clone(); __su.retain(|__x| !__so.contains(__x)); __su }}", a, var))
+            }
             _ => Err(format!("method '{}' is not supported on sets", name)),
         }
     }
@@ -5397,6 +5696,34 @@ fn __qrange(a: i64, b: i64, step: i64) -> Vec<i64> {
     out
 }
 
+fn __qzfill(s: &str, width: i64) -> String {
+    let n = s.chars().count() as i64;
+    if n >= width { return s.to_string(); }
+    let pad = (width - n) as usize;
+    if s.starts_with('-') || s.starts_with('+') {
+        format!("{}{}{}", &s[..1], "0".repeat(pad), &s[1..])
+    } else {
+        format!("{}{}", "0".repeat(pad), s)
+    }
+}
+fn __qcenter(s: &str, width: i64, fill: char) -> String {
+    let n = s.chars().count() as i64;
+    if n >= width { return s.to_string(); }
+    let marg = width - n;
+    let left = marg / 2 + (marg & width & 1);
+    let right = marg - left;
+    format!("{}{}{}", fill.to_string().repeat(left as usize), s, fill.to_string().repeat(right as usize))
+}
+fn __qljust(s: &str, width: i64, fill: char) -> String {
+    let n = s.chars().count() as i64;
+    if n >= width { return s.to_string(); }
+    format!("{}{}", s, fill.to_string().repeat((width - n) as usize))
+}
+fn __qrjust(s: &str, width: i64, fill: char) -> String {
+    let n = s.chars().count() as i64;
+    if n >= width { return s.to_string(); }
+    format!("{}{}", fill.to_string().repeat((width - n) as usize), s)
+}
 fn __qtitle(s: &str) -> String {
     let mut out = String::new();
     let mut start = true;
