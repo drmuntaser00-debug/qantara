@@ -4,7 +4,7 @@ use crate::ast::{BinOp, Expr, Stmt};
 use crate::codegen::{arith_kind_int, is_num_arith};
 use crate::types::{infer_ty, ClassInfo, FuncSig, ModuleEnv, Ty};
 
-use super::{Callee, IrExpr, IrExprKind, IrFStrPart, IrStmt};
+use super::{Callee, IrExceptHandler, IrExpr, IrExprKind, IrFStrPart, IrMatchCase, IrStmt};
 
 /// محوّل AST → IR. بيقرأ بيئة الأنواع الحالية (المتغيرات والدوال والأصناف والوحدات)
 /// باش كل عقدة IR تطلع بنوعها المحلول.
@@ -265,6 +265,67 @@ impl<'a> Lowerer<'a> {
             Stmt::Continue => IrStmt::Continue,
             Stmt::Pass => IrStmt::Pass,
             Stmt::ExprStmt(e) => IrStmt::Expr(self.lower_expr(e)),
+            Stmt::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            } => IrStmt::Try {
+                body: body.iter().map(|x| self.lower_stmt(x)).collect(),
+                handlers: handlers
+                    .iter()
+                    .map(|h| IrExceptHandler {
+                        kinds: h.kinds.clone(),
+                        name: h.name.clone(),
+                        body: h.body.iter().map(|x| self.lower_stmt(x)).collect(),
+                    })
+                    .collect(),
+                orelse: orelse.iter().map(|x| self.lower_stmt(x)).collect(),
+                finally: finally.iter().map(|x| self.lower_stmt(x)).collect(),
+            },
+            Stmt::With {
+                path,
+                mode,
+                as_name,
+                body,
+            } => {
+                let mode_str = match mode {
+                    None => None,
+                    Some(Expr::Str(m)) => Some(m.clone()),
+                    Some(_) => return IrStmt::Legacy(s.clone()),
+                };
+                IrStmt::With {
+                    path: self.lower_expr(path),
+                    mode: mode_str,
+                    as_name: as_name.clone(),
+                    body: body.iter().map(|x| self.lower_stmt(x)).collect(),
+                }
+            }
+            Stmt::Match { subject, cases } => IrStmt::Match {
+                subject: self.lower_expr(subject),
+                cases: cases
+                    .iter()
+                    .map(|c| IrMatchCase {
+                        patterns: c.patterns.clone(),
+                        guard: c.guard.as_ref().map(|g| self.lower_expr(g)),
+                        body: c.body.iter().map(|x| self.lower_stmt(x)).collect(),
+                    })
+                    .collect(),
+            },
+            Stmt::Raise { kind, msg } => IrStmt::Raise {
+                kind: kind.clone(),
+                msg: msg.as_ref().map(|e| self.lower_expr(e)),
+            },
+            Stmt::Assert(e) => {
+                let (cond_e, msg_e) = match e {
+                    Expr::Tuple(items) if items.len() == 2 => (&items[0], Some(&items[1])),
+                    _ => (e, None),
+                };
+                IrStmt::Assert {
+                    cond: self.lower_expr(cond_e),
+                    msg: msg_e.map(|m| self.lower_expr(m)),
+                }
+            }
             _ => IrStmt::Legacy(s.clone()),
         }
     }
@@ -273,7 +334,7 @@ impl<'a> Lowerer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{BinOp, BoolOp, CmpOp, ExceptHandler, FStrPart};
+    use crate::ast::{BinOp, BoolOp, CmpOp, ExceptHandler, FStrPart, MatchCase, Pattern};
 
     fn empty_maps() -> (
         HashMap<String, Ty>,
@@ -363,7 +424,7 @@ mod tests {
         match lw.lower_stmt(&if_stmt) {
             IrStmt::If { body, .. } => {
                 assert!(matches!(&body[0], IrStmt::Pass));
-                assert!(matches!(&body[1], IrStmt::Legacy(_)));
+                assert!(matches!(&body[1], IrStmt::Try { .. }));
             }
             other => panic!("expected If IR, got {:?}", other),
         }
@@ -617,6 +678,201 @@ mod tests {
                 assert!(matches!(&e.kind, IrExprKind::Call { name, .. } if name == "len"));
             }
             other => panic!("expected Expr IR, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lowers_try_handlers_with_types_and_error_var() {
+        let (mut env, funcs, classes, modules) = empty_maps();
+        env.insert("msg".to_string(), Ty::Str);
+        let lw = Lowerer {
+            env: &env,
+            funcs: &funcs,
+            classes: &classes,
+            modules: &modules,
+        };
+        let stmt = Stmt::Try {
+            body: vec![Stmt::Assign {
+                name: "msg".to_string(),
+                value: Expr::Str("boom".to_string()),
+            }],
+            handlers: vec![ExceptHandler {
+                kinds: vec!["ValueError".to_string(), "KeyError".to_string()],
+                name: Some("e".to_string()),
+                body: vec![Stmt::ExprStmt(Expr::Call {
+                    name: "print".to_string(),
+                    args: vec![Expr::Name("e".to_string())],
+                    kwargs: vec![],
+                })],
+            }],
+            orelse: vec![Stmt::Pass],
+            finally: vec![Stmt::Pass],
+        };
+        match lw.lower_stmt(&stmt) {
+            IrStmt::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            } => {
+                assert_eq!(body.len(), 1);
+                assert!(matches!(&body[0], IrStmt::Assign { name, .. } if name == "msg"));
+                assert_eq!(handlers.len(), 1);
+                let h = &handlers[0];
+                assert_eq!(h.kinds, vec!["ValueError".to_string(), "KeyError".to_string()]);
+                assert_eq!(h.name.as_deref(), Some("e"));
+                assert_eq!(h.body.len(), 1);
+                match &h.body[0] {
+                    IrStmt::Expr(e) => match &e.kind {
+                        IrExprKind::Call { name, args, callee, .. } => {
+                            assert_eq!(name, "print");
+                            assert_eq!(*callee, Callee::Builtin("print".to_string()));
+                            assert!(matches!(&args[0].kind, IrExprKind::Name(n) if n == "e"));
+                        }
+                        other => panic!("expected Call IR, got {:?}", other),
+                    },
+                    other => panic!("expected Expr IR, got {:?}", other),
+                }
+                assert_eq!(orelse.len(), 1);
+                assert_eq!(finally.len(), 1);
+            }
+            other => panic!("expected Try IR, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lowers_raise_and_assert() {
+        let (env, funcs, classes, modules) = empty_maps();
+        let lw = Lowerer {
+            env: &env,
+            funcs: &funcs,
+            classes: &classes,
+            modules: &modules,
+        };
+        let raised = Stmt::Raise {
+            kind: Some("ValueError".to_string()),
+            msg: Some(Expr::Str("bad".to_string())),
+        };
+        match lw.lower_stmt(&raised) {
+            IrStmt::Raise { kind, msg } => {
+                assert_eq!(kind.as_deref(), Some("ValueError"));
+                let m = msg.as_ref().expect("raise message");
+                assert_eq!(m.ty, Ty::Str);
+                assert!(matches!(&m.kind, IrExprKind::Str(s) if s == "bad"));
+            }
+            other => panic!("expected Raise IR, got {:?}", other),
+        }
+        let bare = Stmt::Raise { kind: None, msg: None };
+        match lw.lower_stmt(&bare) {
+            IrStmt::Raise { kind, msg } => {
+                assert!(kind.is_none());
+                assert!(msg.is_none());
+            }
+            other => panic!("expected Raise IR, got {:?}", other),
+        }
+        let assert_with_msg = Stmt::Assert(Expr::Tuple(vec![
+            Expr::Bool(true),
+            Expr::Str("nope".to_string()),
+        ]));
+        match lw.lower_stmt(&assert_with_msg) {
+            IrStmt::Assert { cond, msg } => {
+                assert_eq!(cond.ty, Ty::Bool);
+                assert!(matches!(&cond.kind, IrExprKind::Bool(true)));
+                let m = msg.as_ref().expect("assert message");
+                assert_eq!(m.ty, Ty::Str);
+                assert!(matches!(&m.kind, IrExprKind::Str(s) if s == "nope"));
+            }
+            other => panic!("expected Assert IR, got {:?}", other),
+        }
+        let assert_plain = Stmt::Assert(Expr::Bool(false));
+        match lw.lower_stmt(&assert_plain) {
+            IrStmt::Assert { cond, msg } => {
+                assert!(matches!(&cond.kind, IrExprKind::Bool(false)));
+                assert!(msg.is_none());
+            }
+            other => panic!("expected Assert IR, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lowers_with_and_match_patterns() {
+        let (mut env, funcs, classes, modules) = empty_maps();
+        env.insert("x".to_string(), Ty::Int);
+        let lw = Lowerer {
+            env: &env,
+            funcs: &funcs,
+            classes: &classes,
+            modules: &modules,
+        };
+        let with = Stmt::With {
+            path: Expr::Str("out.txt".to_string()),
+            mode: Some(Expr::Str("w".to_string())),
+            as_name: "f".to_string(),
+            body: vec![Stmt::Pass],
+        };
+        match lw.lower_stmt(&with) {
+            IrStmt::With {
+                path,
+                mode,
+                as_name,
+                body,
+            } => {
+                assert_eq!(path.ty, Ty::Str);
+                assert!(matches!(&path.kind, IrExprKind::Str(s) if s == "out.txt"));
+                assert_eq!(mode.as_deref(), Some("w"));
+                assert_eq!(as_name, "f");
+                assert_eq!(body.len(), 1);
+                assert!(matches!(&body[0], IrStmt::Pass));
+            }
+            other => panic!("expected With IR, got {:?}", other),
+        }
+        let with_bad_mode = Stmt::With {
+            path: Expr::Str("out.txt".to_string()),
+            mode: Some(Expr::Name("m".to_string())),
+            as_name: "f".to_string(),
+            body: vec![Stmt::Pass],
+        };
+        assert!(matches!(
+            lw.lower_stmt(&with_bad_mode),
+            IrStmt::Legacy(Stmt::With { .. })
+        ));
+
+        let guard = Expr::Compare {
+            op: CmpOp::Gt,
+            l: Box::new(Expr::Name("x".to_string())),
+            r: Box::new(Expr::Int(0)),
+        };
+        let match_stmt = Stmt::Match {
+            subject: Expr::Name("x".to_string()),
+            cases: vec![
+                MatchCase {
+                    patterns: vec![Pattern::Int(1), Pattern::Int(2)],
+                    guard: None,
+                    body: vec![Stmt::Pass],
+                },
+                MatchCase {
+                    patterns: vec![Pattern::Capture("n".to_string())],
+                    guard: Some(guard),
+                    body: vec![Stmt::Break],
+                },
+            ],
+        };
+        match lw.lower_stmt(&match_stmt) {
+            IrStmt::Match { subject, cases } => {
+                assert_eq!(subject.ty, Ty::Int);
+                assert!(matches!(&subject.kind, IrExprKind::Name(n) if n == "x"));
+                assert_eq!(cases.len(), 2);
+                assert_eq!(cases[0].patterns.len(), 2);
+                assert!(matches!(&cases[0].patterns[0], Pattern::Int(1)));
+                assert!(cases[0].guard.is_none());
+                assert!(matches!(&cases[0].body[0], IrStmt::Pass));
+                assert!(cases[1].guard.is_some());
+                let g = cases[1].guard.as_ref().unwrap();
+                assert_eq!(g.ty, Ty::Bool);
+                assert!(matches!(&g.kind, IrExprKind::Compare { op: CmpOp::Gt, .. }));
+                assert!(matches!(&cases[1].body[0], IrStmt::Break));
+            }
+            other => panic!("expected Match IR, got {:?}", other),
         }
     }
 }
