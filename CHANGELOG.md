@@ -1,5 +1,13 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.15.0 — 2026-12-29
+
+- الشريحة الثانية من طبقة IR: `src/ir/mod.rs` بقى فيه عقد مكتوبة الأنواع للتعبيرات `Call` (مع تصنيف الهدف: دالة/مدمجة/صنف/موديول)، `MethodCall` (مع نوع المستقبل)، `Attr`، `Index`، `Slice`، `Compare`، `BoolOp`، `FStr` (أجزاء منفصلة)، `ListComp`؛ ونوع `Callee` و`IrFStrPart`، وكل عقدة تحمل `Ty` المحلول.
+- جمل جديدة في IR: `AugAssign` و`ForIn` (مع فك التوسل)، وجمل التعبير بالنداءات بقت تنزل لعقد `Call`/`MethodCall` بدل `Legacy`، مع إبقاء الرجوع التلقائي للمسار القديم لأي بناء غير مدعوم (lambda، أصناف، استثناءات، with، match...).
+- `src/ir/lower.rs` بيحوّل البنى الجديدة كاملة مع أنواعها، و`src/codegen/ir_emit.rs` بيصدرها من IR مع مسار مطابق بالبايت للمسار القديم (إعادة بناء AST المكافئ للعقد الجديدة) عشان البصمات الذهبية لكل الـfixtures تفضل زي ما هي.
+- اختبارات وحدة جديدة في `src/ir/lower.rs` لشكل وأنواع العقد الجديدة (نداء، طريقة، خاصية، فهرسة، شريحة، مقارنة، boolop، f-string، listcomp، `+=`، for-in، جملة نداء).
+- 68 fixture + الأخطاء + multifile + package_demo + 200 موديول صناعي كلها مطابقة لـPython ولـ`tests/golden/INDEX.md` بدون أي تغيير، وCI أخضر (test + bench).
+
 ## v0.14.0 — 2026-12-29
 
 - جدول رموز موحّد للمشروع كله (`src/symtab.rs`): يجمع تعريفات كل الموديولات المحلية (دالة/صنف/ثابت مع اسم الموديول والسطر والتوقيع)، ويحلّ الاستيرادات من خلاله (`import pkg.mod` و`from pkg.mod import name` والـ aliases)، ويكشف الاستيراد الدائري والتعريفات المكرّرة برسائل واضحة. `src/project.rs` صار يستخدمه بدل الدمج المؤقّت لكل موديول، والمخرجات مطابقة بالبايت لكل الـfixtures والـgolden.
@@ -46,7 +54,7 @@
 - أمثلة واختبارات: fixture 61_lexer_continuation و62_func_defaults و63_match_case و64_try_else و`examples/multiline_config.py`، وتحديث `tests/golden/INDEX.md`.
 - تحديث README (الميزات والقيود) وCargo.toml/Cargo.lock إلى 0.9.0.
 
-## v0.8.0 (2026-12-29) — تشخيصات أفضل وHTTP لـ MCP
+## v0.8.0 — 2026-12-29 — تشخيصات أفضل وHTTP لـ MCP
 - تشخيصات منظمة للأخطاء: ملف + سطر + عمود (1-based) + سطر الكود + مؤشر `^` + كود الخطأ (E001 صياغة، E010 ميزة غير مدعومة، E020 أنواع، E030 عام) + رسالة + سطر `help` مقترح، وتُطبع كبلوك مقروء في CLI.
 - علم `--json-diagnostics` (و`--error-format json`) يطبع كل خطأ ككائن JSON واحد فيه `file`, `line`, `column`, `end_column`, `code`, `message`, `source_line`, `help`.
 - نقل Streamable HTTP في `qantara-mcp`: علم `--http [addr:port]` (افتراضي `127.0.0.1:8765`) بـ `TcpListener` من std فقط: `POST /mcp` (JSON-RPC مفرد أو batch، رد JSON، 202 للإشعارات)، `GET /mcp` → 405، `OPTIONS` preflight، `GET /health` → ok، حد 2MB → 413.
@@ -54,31 +62,31 @@
 - اختبارات ذهبية: `tests/golden/INDEX.md` فيه بصمة FNV-1a وطول stdout المتوقع لكل fixture، والاختبارات بتقارن ناتج Python وRust بالبصمة عشان أي انحراف في أي طرف يفشل.
 - توثيق عربي في README لقسم «وضع HTTP (للربط بـ claude.ai وChatGPT والمتصفح)» وتحديث `docs/MCP.md`.
 
-## v0.7.0 (2026-12-29) — مرحلة الصحة
+## v0.7.0 — 2026-12-29 — مرحلة الصحة
 - and/or ترجعان قيمة أحد الطرفين كما في Python (int/str/float/list/bool) مع تقييم قصير واستنتاج نوع الناتج — fixture 59_logic_values.
 - حساب صحيح كله checked: الجمع/الطرح/الضرب/السالب/القيمة المطلقة/الأس/القسمة/القسمة الصحيحة/الباقي؛ التجاوز يرفع OverflowError قابلة للاصطياد وبنفس السلوك في debug وrelease.
-- القسمة والباقي على صفر يرفعان ZeroDivisionError قابلة للاصطياد بدل انهيار Rust.
+- القسمة والباقي على صفر يرفعان ZeroDivisionError قابلة للاصطياد بدل انهيار Rust خام.
 - رفض الأعداد الحرفية الأكبر من i64 برسالة واضحة وقت الترجمة.
 - حساب منطقي على bool: True + 1 وTrue / 2 و-True وsum وغيرها — fixture 60_bool_arith.
 - تقوية اختبارات المقارنة: رمز الخروج، fixtures/errors (تفشل في Python وRust مع تطابق stdout)، واختبار رفض العدد الحرفي الكبير.
 - README: قسم «حدود التوافق» بالعربية.
 
-## v0.6.0 (2026-12-29)
+## v0.6.0 — 2026-12-29
 - خادم MCP (qantara-mcp) عبر stdio JSON-RPC 2.0 بأدوات convert/check/verify/version ومحلل JSON يدوي وتوثيق docs/MCP.md.
 
-## v0.5.0 (2026-12-29)
+## v0.5.0 — 2026-12-29
 - دوال مدمجة موسّعة (enumerate/zip/any/all/min/max/sorted key/sum/round/isinstance/chr/ord/repr/map/filter/range كقيمة).
 - نصوص وحاويات أكثر (splitlines/zfill/format/% formatting، dict/set/tuple methods، defaultdict/deque كامل)، استثناءات مخصصة، csv DictReader/DictWriter، json indent، itertools موسّع، @lru_cache، pathlib glob/iterdir، date strftime.
 - 58 fixture فردي وأمثلة إضافية.
 
-## v0.4.0 (2026-12-29)
+## v0.4.0 — 2026-12-29
 - حِزم محلية (import pkg.mod)، try/except/finally وraise عارية وexcept أنواع متعددة، super() و@property و__eq__، yield إلى Vec، مكتبات re/json/hashlib/base64/dataclass/argparse، ومخرجات --emit-dir.
 
-## v0.3.0 (2026-12-29)
+## v0.3.0 — 2026-12-29
 - مشاريع متعددة الملفات، وراثة أعمق، __str__/__repr__، ثوابت الصنف، @staticmethod، raise/except متعدد، مكتبات pathlib/csv/functools/time/statistics/string/itertools/os، --check مع أرقام الأسطر.
 
-## v0.2.0 (2026-12-28)
+## v0.2.0 — 2026-12-28
 - أصناف مع __init__ ووراثة، f-strings، tuples/sets/slicing/comprehensions/lambda، try/except، with open، مكتبات math/random/datetime/collections/json/re/sys/os.path/itertools و38 fixture.
 
-## v0.1.0 (2026-12-28)
+## v0.1.0 — 2026-12-28
 - الإصدار الأول: AST → Rust، and/or/not، in، //، **، range بخطوة، break/continue، نصوص وقوائم وقواميس أساسية، CLI و17 fixture.
