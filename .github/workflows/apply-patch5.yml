@@ -1,0 +1,33 @@
+name: apply-patch5
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply
+        run: |
+          python3 - <<'EOF'
+          import base64, lzma, glob, json, os
+          data = b''.join(open(p, 'rb').read().strip() for p in sorted(glob.glob('patch5/*.b64')))
+          obj = json.loads(lzma.decompress(base64.b64decode(data)).decode())
+          for path, content in obj["files"].items():
+              d = os.path.dirname(path)
+              if d:
+                  os.makedirs(d, exist_ok=True)
+              with open(path, 'w', encoding='utf-8') as f:
+                  f.write(content)
+          EOF
+          rm -rf patch5
+          git rm -f .github/workflows/apply-patch5.yml
+          git config user.name "qantara-bot"
+          git config user.email "drmuntaser00@icloud.com"
+          git add -A
+          git commit -m "fix: csv example calls main() directly"
+          git push
