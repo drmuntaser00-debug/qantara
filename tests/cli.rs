@@ -209,3 +209,53 @@ fn diagnostics_code_for_unsupported_and_type_errors() {
         Some(qantara::json::Json::Num(7.0))
     );
 }
+
+#[test]
+fn tiny_program_emits_small_source_without_unused_helpers() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"print(1)\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.len() < 5 * 1024,
+        "generated source is {} bytes, expected under 5KB",
+        text.len()
+    );
+    assert!(text.contains("fn main()"), "missing main");
+    assert!(text.contains("fn __qrepr "), "used helper missing");
+    assert!(!text.contains("__qcsv_read"), "unused csv helper leaked");
+    assert!(!text.contains("QDate"), "unused date helper leaked");
+}
+
+#[test]
+fn chained_helpers_are_selected_transitively() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"d = {\"a\": [1]}\nprint(d)\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("fn __qrepr "), "missing __qrepr");
+    assert!(
+        text.contains("fn __qrepr_str"),
+        "missing transitive __qrepr_str"
+    );
+    assert!(text.contains("impl QRepr for String"), "missing String impl");
+    assert!(!text.contains("__qcsv_read"), "unused csv helper leaked");
+}
