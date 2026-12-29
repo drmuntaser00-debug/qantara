@@ -259,3 +259,53 @@ fn chained_helpers_are_selected_transitively() {
     assert!(text.contains("impl QRepr for String"), "missing String impl");
     assert!(!text.contains("__qcsv_read"), "unused csv helper leaked");
 }
+
+
+#[test]
+fn multiple_parse_errors_are_reported_together() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("--check")
+        .arg("--json-diagnostics")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"x = 1\nif True\nglobal x\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "expected two diagnostics, got: {}", text);
+    let v1 = qantara::json::parse_json(lines[0]).expect("diag 1 JSON");
+    let v2 = qantara::json::parse_json(lines[1]).expect("diag 2 JSON");
+    assert_eq!(v1.get("code").and_then(|x| x.as_str()), Some("E001"));
+    assert_eq!(v1.get("line").cloned(), Some(qantara::json::Json::Num(2.0)));
+    assert_eq!(v2.get("code").and_then(|x| x.as_str()), Some("E010"));
+    assert_eq!(v2.get("line").cloned(), Some(qantara::json::Json::Num(3.0)));
+}
+
+#[test]
+fn conversion_with_errors_emits_no_partial_rust() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"x = 1\nif True\nglobal x\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "no partial Rust should be emitted");
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("line 2"), "got: {}", text);
+    assert!(text.contains("line 3"), "got: {}", text);
+}

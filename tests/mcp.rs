@@ -204,14 +204,37 @@ fn free_port() -> u16 {
     l.local_addr().unwrap().port()
 }
 
+fn health_ok(port: u16) -> bool {
+    let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req = format!(
+        "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        port
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let _ = stream.flush();
+    let mut raw = Vec::new();
+    if stream.read_to_end(&mut raw).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&raw);
+    text.starts_with("HTTP/1.1 200") && text.contains("ok")
+}
+
 fn wait_port(port: u16) {
-    for _ in 0..100 {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+    for _ in 0..200 {
+        if health_ok(port) {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    panic!("HTTP server did not start on port {}", port);
+    panic!("HTTP server did not answer /health on port {}", port);
 }
 
 fn spawn_http(port: u16, env: &[(&str, &str)]) -> ServerGuard {
@@ -231,7 +254,23 @@ fn spawn_http(port: u16, env: &[(&str, &str)]) -> ServerGuard {
 }
 
 fn http_roundtrip(port: u16, request: &str) -> (u16, String, String) {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to server");
+    let mut stream = {
+        let mut last_err = None;
+        let mut connected = None;
+        for _ in 0..40 {
+            match TcpStream::connect(("127.0.0.1", port)) {
+                Ok(s) => {
+                    connected = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+        connected.unwrap_or_else(|| panic!("connect to server failed: {:?}", last_err))
+    };
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -270,8 +309,7 @@ fn http_post(port: u16, path: &str, body: &str, extra_headers: &[&str]) -> (u16,
     http_roundtrip(port, &req)
 }
 
-#[test]
-fn http_transport_initialize_list_convert_and_health() {
+fn http_transport_case() {
     let port = free_port();
     let _guard = spawn_http(port, &[]);
 
@@ -386,6 +424,13 @@ fn http_transport_initialize_list_convert_and_health() {
         &["Origin: http://localhost:3000"],
     );
     assert_eq!(status, 200, "localhost origin should be allowed");
+}
+
+#[test]
+fn http_transport_initialize_list_convert_and_health() {
+    // Run the full roundtrip twice to catch startup/connect races.
+    http_transport_case();
+    http_transport_case();
 }
 
 fn content_text_inline(v: &Json) -> (String, bool) {
