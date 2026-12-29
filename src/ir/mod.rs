@@ -4,7 +4,7 @@
 //! التحويل من AST إلى IR جزئي: الجزء المدعوم حاليًا يتحول لعقد IR حقيقية، وأي
 //! بناء لسه على المسار القديم يظهر صراحةً كـ `Legacy` بدل ما يتسرب خطأ صامت.
 
-use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Stmt, UnOp};
+use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
 use crate::types::Ty;
 
 /// تعبير في IR مع نوعه المحلول.
@@ -263,6 +263,22 @@ impl IrExprKind {
     }
 }
 
+/// معالج `except` في IR: أنواع الاستثناءات، واسم المتغير الاختياري، والجسم.
+#[derive(Debug, Clone)]
+pub struct IrExceptHandler {
+    pub kinds: Vec<String>,
+    pub name: Option<String>,
+    pub body: Vec<IrStmt>,
+}
+
+/// حالة `case` في match: الأنماط، وشرط الحراسة الاختياري، والجسم.
+#[derive(Debug, Clone)]
+pub struct IrMatchCase {
+    pub patterns: Vec<Pattern>,
+    pub guard: Option<IrExpr>,
+    pub body: Vec<IrStmt>,
+}
+
 /// جملة في IR. الجمل غير المدعومة بعد تُحفظ كـ `Legacy` بنص AST الأصلي.
 #[derive(Debug, Clone)]
 pub enum IrStmt {
@@ -301,7 +317,31 @@ pub enum IrStmt {
     Continue,
     Pass,
     Expr(IrExpr),
-    /// جملة لسه على المسار القديم (أصناف، استثناءات، with، match، ...).
+    Try {
+        body: Vec<IrStmt>,
+        handlers: Vec<IrExceptHandler>,
+        orelse: Vec<IrStmt>,
+        finally: Vec<IrStmt>,
+    },
+    With {
+        path: IrExpr,
+        mode: Option<String>,
+        as_name: String,
+        body: Vec<IrStmt>,
+    },
+    Match {
+        subject: IrExpr,
+        cases: Vec<IrMatchCase>,
+    },
+    Raise {
+        kind: Option<String>,
+        msg: Option<IrExpr>,
+    },
+    Assert {
+        cond: IrExpr,
+        msg: Option<IrExpr>,
+    },
+    /// جملة لسه على المسار القديم (أصناف، مولدات/دوال محلية، lambda، ...).
     Legacy(Stmt),
 }
 
