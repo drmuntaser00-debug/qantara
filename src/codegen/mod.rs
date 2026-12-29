@@ -1,0 +1,552 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
+use crate::types::{
+    bind_call, collect_program, BoundArg, BoundCall, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
+    stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
+};
+
+mod builtins;
+mod expr;
+mod func;
+mod lib_std;
+mod runtime;
+mod stmt;
+
+use runtime::HELPERS;
+
+#[derive(Clone)]
+pub(crate) struct PartialDef {
+    pub(crate) fname: String,
+    pub(crate) bound: Vec<String>,
+    pub(crate) params: Vec<Ty>,
+}
+
+pub(crate) struct Gen {
+    pub(crate) env: HashMap<String, Ty>,
+    pub(crate) declared: HashSet<String>,
+    pub(crate) funcs: HashMap<String, FuncSig>,
+    pub(crate) classes: HashMap<String, ClassInfo>,
+    pub(crate) class_order: Vec<String>,
+    pub(crate) modules: ModuleEnv,
+    pub(crate) out: String,
+    pub(crate) indent: usize,
+    pub(crate) tmp: usize,
+    pub(crate) cur_ret: Ty,
+    pub(crate) cur_class: Option<String>,
+    pub(crate) init_field_values: Option<HashMap<String, String>>,
+    pub(crate) uses_try: bool,
+    pub(crate) partials: HashMap<String, PartialDef>,
+    pub(crate) cur_def_class: Option<String>,
+    pub(crate) gen_buf: Option<String>,
+    pub(crate) gen_elem: Option<Ty>,
+    pub(crate) exc_stack: Vec<String>,
+}
+
+pub(crate) fn stmt_has_try(s: &Stmt) -> bool {
+    match s {
+        Stmt::Try { .. } => true,
+        Stmt::Match { cases, .. } => cases.iter().any(|c| c.body.iter().any(stmt_has_try)),
+        Stmt::If { body, orelse, .. } => {
+            body.iter().any(stmt_has_try) || orelse.iter().any(stmt_has_try)
+        }
+        Stmt::While { body, .. } => body.iter().any(stmt_has_try),
+        Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => body.iter().any(stmt_has_try),
+        Stmt::With { body, .. } => body.iter().any(stmt_has_try),
+        _ => false,
+    }
+}
+
+pub(crate) fn is_num_arith(t: &Ty) -> bool {
+    matches!(t, Ty::Int | Ty::Float | Ty::Bool)
+}
+
+pub(crate) fn as_f64_code(ty: &Ty, code: &str) -> String {
+    match ty {
+        Ty::Float => format!("(({}) as f64)", code),
+        Ty::Bool => format!("((({}) as i64) as f64)", code),
+        _ => format!("(({}) as f64)", code),
+    }
+}
+
+pub(crate) fn arith_kind_int(t: &Ty) -> bool {
+    matches!(t, Ty::Int | Ty::Bool)
+}
+
+pub(crate) fn as_i64_code(ty: &Ty, code: &str) -> String {
+    match ty {
+        Ty::Bool => format!("(({}) as i64)", code),
+        _ => format!("({})", code),
+    }
+}
+
+pub(crate) fn bin_sym(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::FloorDiv => "//",
+        BinOp::Mod => "%",
+        BinOp::Pow => "**",
+        BinOp::BitOr => "|",
+        BinOp::BitAnd => "&",
+        BinOp::BitXor => "^",
+    }
+}
+
+pub(crate) fn has_yield(stmts: &[Stmt]) -> bool {
+    stmts_have_yield(stmts)
+}
+
+pub(crate) fn always_returns(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Return(_) => return true,
+            Stmt::If { body, orelse, .. } => {
+                if !orelse.is_empty() && always_returns(body) && always_returns(orelse) {
+                    return true;
+                }
+            }
+            Stmt::Try { body, handlers, .. } => {
+                if !handlers.is_empty()
+                    && always_returns(body)
+                    && handlers.iter().all(|h| always_returns(&h.body))
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub fn generate(stmts: &[Stmt]) -> Result<String, String> {
+    let info = collect_program(stmts)?;
+    let mut g = Gen {
+        env: HashMap::new(),
+        declared: HashSet::new(),
+        funcs: info.funcs,
+        classes: info.classes,
+        class_order: info.class_order,
+        modules: info.modules,
+        out: String::new(),
+        indent: 0,
+        tmp: 0,
+        cur_ret: Ty::Unit,
+        cur_class: None,
+        init_field_values: None,
+        uses_try: false,
+        partials: HashMap::new(),
+        cur_def_class: None,
+        gen_buf: None,
+        gen_elem: None,
+        exc_stack: Vec::new(),
+    };
+    g.uses_try = stmts.iter().any(stmt_has_try) || {
+        fn func_has_try(s: &Stmt) -> bool {
+            match s {
+                Stmt::FuncDef { body, .. } => body.iter().any(stmt_has_try),
+                Stmt::ClassDef { body, .. } => body.iter().any(func_has_try),
+                _ => false,
+            }
+        }
+        stmts.iter().any(func_has_try)
+    };
+    g.out
+        .push_str("#![allow(unused_mut, unused_variables, dead_code, unused_imports, non_snake_case, unreachable_patterns, unused_parens)]\n\n");
+    g.out
+        .push_str("use std::collections::{HashMap, BTreeSet, VecDeque};\n");
+    g.out.push_str("use std::rc::Rc;\nuse std::cell::RefCell;\n");
+    g.out.push_str("use std::io::Write;\n\n");
+    g.out.push_str(HELPERS);
+    g.out.push('\n');
+    let order = g.class_order.clone();
+    for cname in &order {
+        let info = g.classes.get(cname).cloned().unwrap();
+        g.gen_class(&info)?;
+    }
+    for s in stmts {
+        if let Stmt::FuncDef { .. } = s {
+            g.gen_stmt(s)?;
+        }
+    }
+    g.out.push_str("fn main() {\n");
+    g.indent = 1;
+    g.declared.clear();
+    g.env.clear();
+    if g.uses_try {
+        g.line("std::panic::set_hook(Box::new(|_| {}));");
+    }
+    for s in stmts {
+        match s {
+            Stmt::FuncDef { .. } | Stmt::ClassDef { .. } | Stmt::Import { .. }
+            | Stmt::FromImport { .. } => {}
+            _ => g.gen_stmt(s)?,
+        }
+    }
+    g.out.push_str("}\n");
+    Ok(g.out)
+}
+
+pub(crate) fn escape_str_lit(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub(crate) fn escape_fmt(s: &str) -> String {
+    s.replace('{', "{{").replace('}', "}}")
+}
+
+pub(crate) fn pattern_captures(p: &Pattern, out: &mut Vec<String>) {
+    match p {
+        Pattern::Capture(n) => out.push(n.clone()),
+        Pattern::Seq(items) => {
+            for it in items {
+                pattern_captures(it, out);
+            }
+        }
+        Pattern::Class { fields, .. } => {
+            for (_, q) in fields {
+                pattern_captures(q, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Gen {
+    pub(crate) fn fresh(&mut self, base: &str) -> String {
+        self.tmp += 1;
+        format!("{}_{}", base, self.tmp)
+    }
+
+    pub(crate) fn line(&mut self, s: &str) {
+        for _ in 0..self.indent {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    pub(crate) fn block(&mut self, body: &[Stmt]) -> Result<(), String> {
+        self.indent += 1;
+        for s in body {
+            self.gen_stmt(s)?;
+        }
+        self.indent -= 1;
+        Ok(())
+    }
+
+    pub(crate) fn expr_ty(&self, e: &Expr) -> Result<Ty, String> {
+        infer_ty(e, &self.env, &self.funcs, &self.classes, &self.modules)
+    }
+
+    pub(crate) fn copy_val(&self, ty: &Ty, code: String) -> String {
+        if ty.needs_clone() {
+            format!("({}).clone()", code)
+        } else {
+            code
+        }
+    }
+
+    pub(crate) fn gen_cond(&mut self, e: &Expr) -> Result<String, String> {
+        let t = self.expr_ty(e)?;
+        if t == Ty::Unit {
+            return Err("condition has no value".to_string());
+        }
+        let code = self.gen_expr(e)?;
+        if t == Ty::Bool {
+            Ok(code)
+        } else {
+            Ok(format!("__qtruthy(&({}))", code))
+        }
+    }
+
+    pub(crate) fn bind_var_line(&mut self, nm: &str, t: &Ty, val: String) -> Result<String, String> {
+        if self.declared.contains(nm) {
+            let old = self.env.get(nm).cloned().unwrap_or(Ty::Int);
+            if old != *t {
+                return Err(format!(
+                    "variable '{}' changes type ({:?} -> {:?}); needs manual review",
+                    nm, old, t
+                ));
+            }
+            Ok(format!("{} = {};", nm, val))
+        } else {
+            self.env.insert(nm.to_string(), t.clone());
+            self.declared.insert(nm.to_string());
+            Ok(format!("let mut {}: {} = {};", nm, t.rust(), val))
+        }
+    }
+
+    pub(crate) fn gen_pattern(
+        &mut self,
+        p: &Pattern,
+        sty: &Ty,
+        acc: &str,
+    ) -> Result<(String, Vec<String>), String> {
+        match p {
+            Pattern::Wildcard => Ok(("true".to_string(), Vec::new())),
+            Pattern::Capture(nm) => {
+                let line = self.bind_var_line(nm, sty, format!("({}).clone()", acc))?;
+                Ok(("true".to_string(), vec![line]))
+            }
+            Pattern::Int(v) => {
+                if *sty != Ty::Int {
+                    return Err(format!(
+                        "match pattern type mismatch: subject is {:?}, pattern is int",
+                        sty
+                    ));
+                }
+                Ok((format!("(({}) == {}i64)", acc, v), Vec::new()))
+            }
+            Pattern::Float(v) => {
+                if *sty != Ty::Float && *sty != Ty::Int {
+                    return Err(format!(
+                        "match pattern type mismatch: subject is {:?}, pattern is float",
+                        sty
+                    ));
+                }
+                Ok((
+                    format!("((({}) as f64) == {:?}f64)", acc, v),
+                    Vec::new(),
+                ))
+            }
+            Pattern::Str(s) => {
+                if *sty != Ty::Str {
+                    return Err(format!(
+                        "match pattern type mismatch: subject is {:?}, pattern is str",
+                        sty
+                    ));
+                }
+                Ok((
+                    format!("(({}).as_str() == \"{}\")", acc, escape_str_lit(s)),
+                    Vec::new(),
+                ))
+            }
+            Pattern::Bool(b) => {
+                if *sty != Ty::Bool {
+                    return Err(format!(
+                        "match pattern type mismatch: subject is {:?}, pattern is bool",
+                        sty
+                    ));
+                }
+                Ok((
+                    format!("(({}) == {})", acc, if *b { "true" } else { "false" }),
+                    Vec::new(),
+                ))
+            }
+            Pattern::None => Ok((format!("__qis_none(&({}))", acc), Vec::new())),
+            Pattern::Seq(items) => match sty {
+                Ty::List(inner) => {
+                    let mut conds: Vec<String> = vec![format!("(({}).len() == {})", acc, items.len())];
+                    let mut binds: Vec<String> = Vec::new();
+                    for (i, p2) in items.iter().enumerate() {
+                        let (c, b) =
+                            self.gen_pattern(p2, inner, &format!("({})[{}].clone()", acc, i))?;
+                        conds.push(c);
+                        binds.extend(b);
+                    }
+                    Ok((format!("({})", conds.join(" && ")), binds))
+                }
+                Ty::Tuple(ts) => {
+                    if ts.len() != items.len() {
+                        return Err(format!(
+                            "match pattern has {} element(s) but subject tuple has {}; tuple patterns must have the same length",
+                            items.len(),
+                            ts.len()
+                        ));
+                    }
+                    let mut conds: Vec<String> = Vec::new();
+                    let mut binds: Vec<String> = Vec::new();
+                    for (i, p2) in items.iter().enumerate() {
+                        let (c, b) =
+                            self.gen_pattern(p2, &ts[i], &format!("({}).{}.clone()", acc, i))?;
+                        conds.push(c);
+                        binds.extend(b);
+                    }
+                    let cond = if conds.is_empty() {
+                        "true".to_string()
+                    } else {
+                        format!("({})", conds.join(" && "))
+                    };
+                    Ok((cond, binds))
+                }
+                _ => Err(format!(
+                    "match pattern type mismatch: subject is {:?}, pattern is a sequence",
+                    sty
+                )),
+            },
+            Pattern::Class { name, fields } => match sty {
+                Ty::Class(cname) => {
+                    let mut ok = cname == name;
+                    if !ok {
+                        let mut cur = self
+                            .classes
+                            .get(cname)
+                            .and_then(|i| i.base.clone());
+                        while let Some(b) = cur {
+                            if &b == name {
+                                ok = true;
+                                break;
+                            }
+                            cur = self.classes.get(&b).and_then(|i| i.base.clone());
+                        }
+                    }
+                    if !ok {
+                        return Err(format!(
+                            "match pattern class '{}' does not match subject class '{}'",
+                            name, cname
+                        ));
+                    }
+                    let info = self
+                        .classes
+                        .get(cname)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                    let mut conds: Vec<String> = Vec::new();
+                    let mut binds: Vec<String> = Vec::new();
+                    for (fname, p2) in fields {
+                        let fty = info
+                            .fields
+                            .iter()
+                            .find(|(n, _)| n == fname)
+                            .map(|(_, t)| t.clone())
+                            .ok_or_else(|| {
+                                format!(
+                                    "class '{}' has no field '{}' for class pattern",
+                                    cname, fname
+                                )
+                            })?;
+                        let (c, b) = self.gen_pattern(
+                            p2,
+                            &fty,
+                            &format!("({}).borrow().{}.clone()", acc, fname),
+                        )?;
+                        conds.push(c);
+                        binds.extend(b);
+                    }
+                    let cond = if conds.is_empty() {
+                        "true".to_string()
+                    } else {
+                        format!("({})", conds.join(" && "))
+                    };
+                    Ok((cond, binds))
+                }
+                _ => Err(format!(
+                    "match pattern type mismatch: subject is {:?}, pattern is class '{}'",
+                    sty, name
+                )),
+            },
+        }
+    }
+
+    pub(crate) fn gen_bound(&mut self, params: &[Ty], bound: &BoundCall) -> Result<Vec<String>, String> {
+        let mut parts: Vec<String> = Vec::new();
+        for (i, slot) in bound.slots.iter().enumerate() {
+            match slot {
+                BoundArg::One(e) => {
+                    let t = params[i].clone();
+                    let code = self.gen_expr(e)?;
+                    parts.push(self.copy_val(&t, code));
+                }
+                BoundArg::Many(es) => {
+                    let et = params[i].clone();
+                    let mut items: Vec<String> = Vec::new();
+                    for e in es {
+                        let code = self.gen_expr(e)?;
+                        items.push(self.copy_val(&et, code));
+                    }
+                    parts.push(format!("vec![{}]", items.join(", ")));
+                }
+                BoundArg::Kw(pairs, kt) => {
+                    let mut body = format!(
+                        "{{ let mut __qkw: HashMap<String, {}> = HashMap::new();",
+                        kt.rust()
+                    );
+                    for (k, v) in pairs {
+                        let code = self.gen_expr(v)?;
+                        let val = self.copy_val(kt, code);
+                        body.push_str(&format!(
+                            " __qkw.insert(\"{}\".to_string(), {});",
+                            escape_str_lit(k),
+                            val
+                        ));
+                    }
+                    body.push_str(" __qkw }");
+                    parts.push(body);
+                }
+            }
+        }
+        Ok(parts)
+    }
+
+    pub(crate) fn gen_args_typed(&mut self, args: &[Expr], tys: &[Ty]) -> Result<Vec<String>, String> {
+        let mut out = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let at = if i < tys.len() {
+                tys[i].clone()
+            } else {
+                self.expr_ty(a)?
+            };
+            let code = self.gen_expr(a)?;
+            out.push(self.copy_val(&at, code));
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn to_vec_expr(&mut self, e: &Expr, t: &Ty) -> Result<String, String> {
+        let code = self.gen_expr(e)?;
+        match t {
+            Ty::List(inner) => Ok(format!("({}).clone()", code)),
+            Ty::Set(inner) => Ok(format!(
+                "({}).iter().cloned().collect::<Vec<{}>>()",
+                code,
+                inner.rust()
+            )),
+            Ty::Deque(inner) => Ok(format!(
+                "({}).iter().cloned().collect::<Vec<{}>>()",
+                code,
+                inner.rust()
+            )),
+            Ty::Str => Ok(format!(
+                "({}).chars().map(|__c| __c.to_string()).collect::<Vec<String>>()",
+                code
+            )),
+            Ty::Dict(k, _) | Ty::DefaultDict(k, _) | Ty::Counter(k) => Ok(format!(
+                "{{ let mut __ks: Vec<{}> = ({}.clone()).keys().cloned().collect(); __ks.sort(); __ks }}",
+                k.rust(),
+                code
+            )),
+            Ty::File => Ok(format!("({}).__lines()", code)),
+            Ty::Tuple(ts) => {
+                if ts.is_empty() {
+                    return Err("for loop over an empty tuple has no element type".to_string());
+                }
+                let first = &ts[0];
+                if !ts.iter().all(|x| x == first) {
+                    return Err("for loop over a mixed tuple is not supported".to_string());
+                }
+                let mut parts = Vec::new();
+                for i in 0..ts.len() {
+                    parts.push(format!("({}).{}.clone()", code, i));
+                }
+                Ok(format!("vec![{}]", parts.join(", ")))
+            }
+            _ => Err(format!("for loop over this type is not supported: {:?}", t)),
+        }
+    }
+
+}

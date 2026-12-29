@@ -1,0 +1,705 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
+use crate::types::{
+    bind_call, collect_program, BoundArg, BoundCall, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
+    stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
+};
+
+use super::*;
+
+impl Gen {
+    pub(crate) fn module_attr_code(&self, module: &str, symbol: &str) -> Result<String, String> {
+        match (module, symbol) {
+            ("math", "pi") => Ok("std::f64::consts::PI".to_string()),
+            ("math", "e") => Ok("std::f64::consts::E".to_string()),
+            ("math", "tau") => Ok("std::f64::consts::TAU".to_string()),
+            ("sys", "argv") => Ok("__qargv()".to_string()),
+            ("os.path", "sep") | ("os.path", "pathsep") => {
+                Ok("String::from(std::path::MAIN_SEPARATOR.to_string())".to_string())
+            }
+            ("string", "ascii_letters") => Ok(
+                "String::from(\"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\")".to_string(),
+            ),
+            ("string", "ascii_lowercase") => {
+                Ok("String::from(\"abcdefghijklmnopqrstuvwxyz\")".to_string())
+            }
+            ("string", "ascii_uppercase") => {
+                Ok("String::from(\"ABCDEFGHIJKLMNOPQRSTUVWXYZ\")".to_string())
+            }
+            ("string", "digits") => Ok("String::from(\"0123456789\")".to_string()),
+            ("string", "punctuation") => Ok(
+                "String::from(\"!\\\"#$%&'()*+,-./:;<=>?@[\\\\]^_`{|}~\")".to_string(),
+            ),
+            ("string", "whitespace") => {
+                Ok("String::from(\" \\t\\n\\r\\x0b\\x0c\")".to_string())
+            }
+            ("string", "hexdigits") => {
+                Ok("String::from(\"0123456789abcdefABCDEF\")".to_string())
+            }
+            _ => Err(format!(
+                "unsupported attribute '{}' on module '{}'",
+                symbol, module
+            )),
+        }
+    }
+
+    pub(crate) fn module_call_code(
+        &mut self,
+        module: &str,
+        symbol: &str,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+    ) -> Result<String, String> {
+        let symbol = if module == "datetime" {
+            symbol.strip_prefix("datetime.").unwrap_or(symbol)
+        } else {
+            symbol
+        };
+        match module {
+            "math" => {
+                let a0 = if !args.is_empty() {
+                    let c = self.gen_expr(&args[0])?;
+                    Some(format!("({} as f64)", c))
+                } else {
+                    None
+                };
+                match symbol {
+                    "gcd" => {
+                        let b = self.gen_expr(&args[1])?;
+                        Ok(format!("__qgcd(({}), ({}))", self.gen_expr(&args[0])?, b))
+                    }
+                    "lcm" => {
+                        let b = self.gen_expr(&args[1])?;
+                        Ok(format!("__qlcm(({}), ({}))", self.gen_expr(&args[0])?, b))
+                    }
+                    "factorial" => Ok(format!("__qfactorial({})", self.gen_expr(&args[0])?)),
+                    "isnan" => Ok(format!("(({}) as f64).is_nan()", self.gen_expr(&args[0])?)),
+                    "sqrt" => Ok(format!("({}).sqrt()", a0.ok_or("sqrt needs an argument")?)),
+                    "sin" => Ok(format!("({}).sin()", a0.ok_or("sin needs an argument")?)),
+                    "cos" => Ok(format!("({}).cos()", a0.ok_or("cos needs an argument")?)),
+                    "tan" => Ok(format!("({}).tan()", a0.ok_or("tan needs an argument")?)),
+                    "exp" => Ok(format!("({}).exp()", a0.ok_or("exp needs an argument")?)),
+                    "fabs" => Ok(format!("({}).abs()", a0.ok_or("fabs needs an argument")?)),
+                    "floor" => Ok(format!("({}).floor() as i64", a0.ok_or("floor needs an argument")?)),
+                    "ceil" => Ok(format!("({}).ceil() as i64", a0.ok_or("ceil needs an argument")?)),
+                    "pow" => {
+                        let a1 = self.gen_expr(&args[1])?;
+                        Ok(format!("({}).powf({} as f64)", a0.unwrap(), a1))
+                    }
+                    "log" => {
+                        if args.len() == 2 {
+                            let a1 = self.gen_expr(&args[1])?;
+                            Ok(format!("({}).log({} as f64)", a0.unwrap(), a1))
+                        } else {
+                            Ok(format!("({}).ln()", a0.unwrap()))
+                        }
+                    }
+                    _ => Err(format!("math.{}() is not supported", symbol)),
+                }
+            }
+            "random" => match symbol {
+                "random" => Ok("__qrand_float()".to_string()),
+                "randint" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    Ok(format!("__qrand_int({}, {})", a, b))
+                }
+                "choice" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let a = self.gen_expr(&args[0])?;
+                    match t {
+                        Ty::List(_) | Ty::Deque(_) => Ok(format!(
+                            "{{ let __c = ({}).clone(); if __c.is_empty() {{ panic!(\"cannot choose from an empty sequence\"); }} let __i = __qrand_int(0, (__c.len() as i64) - 1) as usize; __c[__i].clone() }}",
+                            a
+                        )),
+                        _ => Err("random.choice() needs a list".to_string()),
+                    }
+                }
+                "shuffle" => {
+                    let var = match &args[0] {
+                        Expr::Name(n) => n.clone(),
+                        _ => return Err("random.shuffle() needs a list variable".to_string()),
+                    };
+                    Ok(format!(
+                        "{{ let __n = {}.len(); for __i in (1..__n).rev() {{ let __j = __qrand_int(0, __i as i64) as usize; {}.swap(__i, __j); }} }}",
+                        var, var
+                    ))
+                }
+                "seed" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("{{ __qrand_seed({}); }}", a))
+                }
+                _ => Err(format!("random.{}() is not supported", symbol)),
+            },
+            "datetime" => match symbol {
+                "now" | "utcnow" => Ok("QDateTime::now()".to_string()),
+                "today" => Ok("QDate::today()".to_string()),
+                "date" => {
+                    let y = self.gen_expr(&args[0])?;
+                    let m = self.gen_expr(&args[1])?;
+                    let d = self.gen_expr(&args[2])?;
+                    Ok(format!("QDate::from_ymd({}, {}, {})", y, m, d))
+                }
+                "datetime" => {
+                    let y = self.gen_expr(&args[0])?;
+                    let mo = self.gen_expr(&args[1])?;
+                    let d = self.gen_expr(&args[2])?;
+                    let h = if args.len() > 3 {
+                        self.gen_expr(&args[3])?
+                    } else {
+                        "0i64".to_string()
+                    };
+                    let mi = if args.len() > 4 {
+                        self.gen_expr(&args[4])?
+                    } else {
+                        "0i64".to_string()
+                    };
+                    let s = if args.len() > 5 {
+                        self.gen_expr(&args[5])?
+                    } else {
+                        "0i64".to_string()
+                    };
+                    Ok(format!(
+                        "QDateTime::from_ymd_hms({}, {}, {}, {}, {}, {})",
+                        y, mo, d, h, mi, s
+                    ))
+                }
+                "timedelta" => {
+                    let days_code = if !args.is_empty() {
+                        self.gen_expr(&args[0])?
+                    } else if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "days") {
+                        self.gen_expr(v)?
+                    } else {
+                        "0i64".to_string()
+                    };
+                    Ok(format!("QTimeDelta::new_days({})", days_code))
+                }
+                _ => Err(format!("datetime.{}() is not supported", symbol)),
+            },
+            "collections" => match symbol {
+                "Counter" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let elem = elem_type_of_iter(&t)
+                        .ok_or_else(|| "Counter() needs a list, set or string".to_string())?;
+                    let iter_code = match &t {
+                        Ty::Str => {
+                            let a = self.gen_expr(&args[0])?;
+                            format!("({}).chars().map(|__c| __c.to_string())", a)
+                        }
+                        _ => {
+                            let a = self.gen_expr(&args[0])?;
+                            format!("({}).clone().into_iter()", a)
+                        }
+                    };
+                    Ok(format!(
+                        "{{ let mut __c: HashMap<{}, i64> = HashMap::new(); for __v in {} {{ *__c.entry(__v).or_insert(0i64) += 1; }} __c }}",
+                        elem.rust(),
+                        iter_code
+                    ))
+                }
+                "defaultdict" => Ok("HashMap::new()".to_string()),
+                "deque" => {
+                    if args.is_empty() {
+                        Ok("VecDeque::new()".to_string())
+                    } else {
+                        let a = self.gen_expr(&args[0])?;
+                        Ok(format!("VecDeque::from(({}).clone())", a))
+                    }
+                }
+                _ => Err(format!("collections.{} is not supported", symbol)),
+            },
+            "json" => match symbol {
+                "dumps" => {
+                    let a = self.gen_expr(&args[0])?;
+                    if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "indent") {
+                        let n = self.gen_expr(v)?;
+                        return Ok(format!("__qjson_dumps_indent(&({}), ({} as usize))", a, n));
+                    }
+                    Ok(format!("__qjson_dumps(&({}))", a))
+                }
+                "loads" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qjson_parse(&({}))", a))
+                }
+                "load" => {
+                    let f = self.gen_expr(&args[0])?;
+                    Ok(format!("__qjson_parse(&({}).read())", f))
+                }
+                "dump" => {
+                    let obj = self.gen_expr(&args[0])?;
+                    let f = self.gen_expr(&args[1])?;
+                    Ok(format!(
+                        "{{ let __jd = __qjson_dumps(&({})); ({}).write(__jd.as_str()) }}",
+                        obj, f
+                    ))
+                }
+                _ => Err(format!("json.{}() is not supported", symbol)),
+            },
+            "re" => match symbol {
+                "findall" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    Ok(format!("__qre_findall(&({}), &({}))", a, b))
+                }
+                "search" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    Ok(format!("__qre_search(&({}), &({}))", a, b))
+                }
+                "match" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    Ok(format!("__qre_match_start(&({}), &({}))", a, b))
+                }
+                "finditer" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    Ok(format!("__qre_finditer(&({}), &({}))", a, b))
+                }
+                "sub" => {
+                    let p = self.gen_expr(&args[0])?;
+                    let r = self.gen_expr(&args[1])?;
+                    let t = self.gen_expr(&args[2])?;
+                    let c = if args.len() == 4 {
+                        self.gen_expr(&args[3])?
+                    } else {
+                        "0i64".to_string()
+                    };
+                    Ok(format!("__qre_sub(&({}), &({}), &({}), {})", p, r, t, c))
+                }
+                "split" => {
+                    let p = self.gen_expr(&args[0])?;
+                    let t = self.gen_expr(&args[1])?;
+                    let m = if args.len() == 3 {
+                        self.gen_expr(&args[2])?
+                    } else {
+                        "0i64".to_string()
+                    };
+                    Ok(format!("__qre_split(&({}), &({}), {})", p, t, m))
+                }
+                _ => Err(format!("re.{}() is not supported", symbol)),
+            },
+            "sys" => match symbol {
+                "exit" => {
+                    let code = if args.is_empty() {
+                        "0i32".to_string()
+                    } else {
+                        format!("(({}) as i32)", self.gen_expr(&args[0])?)
+                    };
+                    Ok(format!(
+                        "{{ let __code: i32 = {}; let _ = std::io::stdout().flush(); std::process::exit(__code) }}",
+                        code
+                    ))
+                }
+                "stderr.write" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qstderr_write(&({}))", a))
+                }
+                _ => Err(format!("sys.{}() is not supported", symbol)),
+            },
+            "os.path" => match symbol {
+                "join" => {
+                    let mut parts = Vec::new();
+                    for a in args {
+                        let c = self.gen_expr(a)?;
+                        parts.push(format!("({}).as_str()", c));
+                    }
+                    Ok(format!("__qpath_join(&[{}])", parts.join(", ")))
+                }
+                "exists" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_exists(&({}))", a))
+                }
+                "basename" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_basename(&({}))", a))
+                }
+                "dirname" | "abspath" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let f = if symbol == "dirname" { "__qpath_dirname" } else { "__qpath_abspath" };
+                    Ok(format!("{}(&({}))", f, a))
+                }
+                "isfile" | "isdir" => {
+                    let a = self.gen_expr(&args[0])?;
+                    let f = if symbol == "isfile" { "__qpath_isfile" } else { "__qpath_isdir" };
+                    Ok(format!("{}(&({}))", f, a))
+                }
+                "splitext" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qpath_splitext(&({}))", a))
+                }
+                _ => Err(format!("os.path.{}() is not supported", symbol)),
+            },
+            "itertools" => match symbol {
+                "chain" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let elem = elem_type_of_iter(&t)
+                        .ok_or_else(|| "itertools.chain() needs iterables".to_string())?;
+                    let mut out = format!(
+                        "{{ let mut __c: Vec<{}> = Vec::new();",
+                        elem.rust()
+                    );
+                    for a in args {
+                        let at = self.expr_ty(a)?;
+                        let v = self.to_vec_expr(a, &at)?;
+                        out.push_str(&format!(" __c.extend({});", v));
+                    }
+                    out.push_str(" __c }");
+                    Ok(out)
+                }
+                "product" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let tb = self.expr_ty(&args[1])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
+                    let eb = elem_type_of_iter(&tb)
+                        .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    let vb = self.to_vec_expr(&args[1], &tb)?;
+                    Ok(format!(
+                        "{{ let __a: Vec<{}> = {}; let __b: Vec<{}> = {}; let mut __p: Vec<({}, {})> = Vec::new(); for __x in __a.iter() {{ for __y in __b.iter() {{ __p.push((__x.clone(), __y.clone())); }} }} __p }}",
+                        ea.rust(), va, eb.rust(), vb, ea.rust(), eb.rust()
+                    ))
+                }
+                "combinations" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.combinations() needs an iterable".to_string())?;
+                    let r = match &args[1] {
+                        Expr::Int(n) => *n as usize,
+                        _ => {
+                            return Err(
+                                "itertools.combinations() needs a literal int r".to_string()
+                            )
+                        }
+                    };
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    if r == 2 {
+                        Ok(format!(
+                            "{{ let __cv: Vec<{}> = {}; __qcombinations(&__cv, 2).into_iter().map(|__c| (__c[0].clone(), __c[1].clone())).collect::<Vec<({}, {})>>() }}",
+                            ea.rust(), va, ea.rust(), ea.rust()
+                        ))
+                    } else {
+                        Ok(format!(
+                            "{{ let __cv: Vec<{}> = {}; __qcombinations(&__cv, 3).into_iter().map(|__c| (__c[0].clone(), __c[1].clone(), __c[2].clone())).collect::<Vec<({}, {}, {})>>() }}",
+                            ea.rust(), va, ea.rust(), ea.rust(), ea.rust()
+                        ))
+                    }
+                }
+                "accumulate" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.accumulate() needs an iterable".to_string())?;
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    Ok(format!(
+                        "{{ let __av: Vec<{}> = {}; __qaccumulate(&__av) }}",
+                        ea.rust(),
+                        va
+                    ))
+                }
+                "repeat" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let a = self.gen_expr(&args[0])?;
+                    let n = self.gen_expr(&args[1])?;
+                    let a = self.copy_val(&t, a);
+                    Ok(format!("{{ let __rv = {}; let __rn = ({}) as usize; vec![__rv; __rn] }}", a, n))
+                }
+                "islice" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.islice() needs an iterable".to_string())?;
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    let (st, sp) = if args.len() == 2 {
+                        ("0i64".to_string(), self.gen_expr(&args[1])?)
+                    } else {
+                        (self.gen_expr(&args[1])?, self.gen_expr(&args[2])?)
+                    };
+                    Ok(format!(
+                        "{{ let __iv: Vec<{}> = {}; __qislice(__iv, {}, {}) }}",
+                        ea.rust(), va, st, sp
+                    ))
+                }
+                "groupby" => {
+                    let ta = self.expr_ty(&args[0])?;
+                    let ea = elem_type_of_iter(&ta)
+                        .ok_or_else(|| "itertools.groupby() needs an iterable".to_string())?;
+                    let va = self.to_vec_expr(&args[0], &ta)?;
+                    Ok(format!(
+                        "{{ let __gv: Vec<{e}> = {v}; let mut __g: Vec<({e}, Vec<{e}>)> = Vec::new(); for __x in __gv {{ let mut __same = false; if let Some(__last) = __g.last_mut() {{ if __last.0 == __x {{ __last.1.push(__x.clone()); __same = true; }} }} if !__same {{ __g.push((__x.clone(), vec![__x])); }} }} __g }}",
+                        e = ea.rust(), v = va
+                    ))
+                }
+                _ => Err(format!("itertools.{}() is not supported", symbol)),
+            },
+            "pathlib" => match symbol {
+                "Path" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let c = self.gen_expr(&args[0])?;
+                    if t == Ty::Path {
+                        Ok(format!("({}).clone()", c))
+                    } else {
+                        Ok(format!("QPath::new(&({}))", c))
+                    }
+                }
+                _ => Err(format!("pathlib.{} is not supported", symbol)),
+            },
+            "csv" => match symbol {
+                "reader" => {
+                    let var = match &args[0] {
+                        Expr::Name(n) => n.clone(),
+                        _ => return Err("csv.reader() needs a file variable".to_string()),
+                    };
+                    Ok(format!("__qcsv_read(&mut {})", var))
+                }
+                "DictReader" => {
+                    let var = match &args[0] {
+                        Expr::Name(n) => n.clone(),
+                        _ => return Err("csv.DictReader() needs a file variable".to_string()),
+                    };
+                    Ok(format!("__qcsv_dict_read(&mut {})", var))
+                }
+                "writer" => {
+                    let c = self.gen_expr(&args[0])?;
+                    Ok(format!("__qcsv_writer(&({}))", c))
+                }
+                "DictWriter" => {
+                    let var = match &args[0] {
+                        Expr::Name(n) => n.clone(),
+                        _ => return Err("csv.DictWriter() needs a file variable".to_string()),
+                    };
+                    let fa = if args.len() == 2 {
+                        &args[1]
+                    } else if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "fieldnames") {
+                        v
+                    } else {
+                        return Err("csv.DictWriter() needs fieldnames".to_string());
+                    };
+                    let ft = self.expr_ty(fa)?;
+                    let fv = self.to_vec_expr(fa, &ft)?;
+                    Ok(format!("__qcsv_dict_writer(&{}, &({}))", var, fv))
+                }
+                _ => Err(format!("csv.{} is not supported", symbol)),
+            },
+            "functools" => match symbol {
+                "reduce" => {
+                    let it = self.expr_ty(&args[1])?;
+                    let elem = elem_type_of_iter(&it)
+                        .ok_or_else(|| "functools.reduce() needs an iterable".to_string())?;
+                    let vec_code = self.to_vec_expr(&args[1], &it)?;
+                    let acc = self.fresh("__acc");
+                    let xv = self.fresh("__x");
+                    let vv = self.fresh("__v");
+                    let step = match &args[0] {
+                        Expr::Lambda { params, body } => {
+                            let p0 = params[0].clone();
+                            let p1 = params[1].clone();
+                            let old0 = self.env.get(&p0).cloned();
+                            let old1 = self.env.get(&p1).cloned();
+                            self.env.insert(p0.clone(), elem.clone());
+                            self.env.insert(p1.clone(), elem.clone());
+                            let bcode = self.gen_expr(body)?;
+                            match old0 {
+                                Some(t) => {
+                                    self.env.insert(p0.clone(), t);
+                                }
+                                None => {
+                                    self.env.remove(&p0);
+                                }
+                            }
+                            match old1 {
+                                Some(t) => {
+                                    self.env.insert(p1.clone(), t);
+                                }
+                                None => {
+                                    self.env.remove(&p1);
+                                }
+                            }
+                            format!(
+                                "{{ let {} = {}.clone(); let {} = {}.clone(); {} }}",
+                                p0, acc, p1, xv, bcode
+                            )
+                        }
+                        Expr::Name(fname) => {
+                            let sig = self
+                                .funcs
+                                .get(fname)
+                                .cloned()
+                                .ok_or_else(|| format!("unknown function '{}'", fname))?;
+                            if sig.params.len() != 2 {
+                                return Err(format!(
+                                    "reduce() needs a two-argument function, '{}' takes {}",
+                                    fname,
+                                    sig.params.len()
+                                ));
+                            }
+                            format!("{}({}.clone(), {}.clone())", fname, acc, xv)
+                        }
+                        _ => {
+                            return Err(
+                                "reduce() needs a lambda or a top-level function".to_string()
+                            )
+                        }
+                    };
+                    if args.len() == 3 {
+                        let init = self.gen_expr(&args[2])?;
+                        let init = self.copy_val(&elem, init);
+                        Ok(format!(
+                            "{{ let {}: Vec<{}> = {}; let mut {}: {} = {}; for {} in {}.iter().cloned() {{ {} = {}; }} {} }}",
+                            vv,
+                            elem.rust(),
+                            vec_code,
+                            acc,
+                            elem.rust(),
+                            init,
+                            xv,
+                            vv,
+                            acc,
+                            step,
+                            acc
+                        ))
+                    } else {
+                        Ok(format!(
+                            "{{ let {}: Vec<{}> = {}; if {}.is_empty() {{ __qraise(\"TypeError\", \"reduce() of empty sequence with no initial value\".to_string()); }} let mut {}: {} = {}[0].clone(); for {} in {}.iter().skip(1).cloned() {{ {} = {}; }} {} }}",
+                            vv,
+                            elem.rust(),
+                            vec_code,
+                            vv,
+                            acc,
+                            elem.rust(),
+                            vv,
+                            xv,
+                            vv,
+                            acc,
+                            step,
+                            acc
+                        ))
+                    }
+                }
+                _ => Err(format!("functools.{} is not supported", symbol)),
+            },
+            "time" => match symbol {
+                "sleep" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!(
+                        "std::thread::sleep(std::time::Duration::from_secs_f64(({}) as f64))",
+                        a
+                    ))
+                }
+                "time" | "monotonic" | "perf_counter" => Ok("__qtime_now()".to_string()),
+                _ => Err(format!("time.{} is not supported", symbol)),
+            },
+            "statistics" => {
+                let t = self.expr_ty(&args[0])?;
+                let elem = elem_type_of_iter(&t)
+                    .ok_or_else(|| "statistics needs a list of numbers".to_string())?;
+                let a = self.gen_expr(&args[0])?;
+                let to_f = if elem == Ty::Int {
+                    format!(
+                        "({}).iter().map(|__z| *__z as f64).collect::<Vec<f64>>()",
+                        a
+                    )
+                } else {
+                    format!("({}).iter().cloned().collect::<Vec<f64>>()", a)
+                };
+                match symbol {
+                    "mean" => Ok(format!(
+                        "{{ let __sd: Vec<f64> = {}; __qstat_mean(&__sd) }}",
+                        to_f
+                    )),
+                    "median" => Ok(format!(
+                        "{{ let mut __sd: Vec<f64> = {}; __qstat_median(&mut __sd) }}",
+                        to_f
+                    )),
+                    "stdev" => Ok(format!(
+                        "{{ let __sd: Vec<f64> = {}; __qstat_stdev(&__sd) }}",
+                        to_f
+                    )),
+                    _ => Err(format!("statistics.{} is not supported", symbol)),
+                }
+            }
+            "argparse" => match symbol {
+                "ArgumentParser" => Ok("QArgParser::new()".to_string()),
+                _ => Err(format!("argparse.{} is not supported", symbol)),
+            },
+            "hashlib" => match symbol {
+                "sha256" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qhash_sha256(&({}))", a))
+                }
+                "md5" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qhash_md5(&({}))", a))
+                }
+                _ => Err(format!("hashlib.{} is not supported", symbol)),
+            },
+            "base64" => match symbol {
+                "b64encode" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qb64encode(&({}))", a))
+                }
+                "b64decode" => {
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("__qb64decode(&({}))", a))
+                }
+                _ => Err(format!("base64.{} is not supported", symbol)),
+            },
+            "os" => match symbol {
+                "getcwd" => Ok("__qgetcwd()".to_string()),
+                "listdir" => {
+                    let t = if args.is_empty() {
+                        Ty::Str
+                    } else {
+                        self.expr_ty(&args[0])?
+                    };
+                    let c = if args.is_empty() {
+                        "\".\"".to_string()
+                    } else {
+                        let raw = self.gen_expr(&args[0])?;
+                        if t == Ty::Path {
+                            format!("({}).__str()", raw)
+                        } else {
+                            raw
+                        }
+                    };
+                    Ok(format!("__qlistdir(&({}))", c))
+                }
+                "makedirs" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let raw = self.gen_expr(&args[0])?;
+                    let c = if t == Ty::Path {
+                        format!("({}).__str()", raw)
+                    } else {
+                        raw
+                    };
+                    let exist_ok = match kwargs.iter().find(|(k, _)| k == "exist_ok") {
+                        Some((_, v)) => self.gen_expr(v)?,
+                        None => "false".to_string(),
+                    };
+                    Ok(format!("__qmakedirs(&({}), {})", c, exist_ok))
+                }
+                "remove" => {
+                    let t = self.expr_ty(&args[0])?;
+                    let raw = self.gen_expr(&args[0])?;
+                    let c = if t == Ty::Path {
+                        format!("({}).__str()", raw)
+                    } else {
+                        raw
+                    };
+                    Ok(format!("__qremove(&({}))", c))
+                }
+                "environ.get" => {
+                    let k = self.gen_expr(&args[0])?;
+                    let d = if args.len() >= 2 {
+                        self.gen_expr(&args[1])?
+                    } else {
+                        "String::new()".to_string()
+                    };
+                    Ok(format!("__qenviron_get(&({}), &({}))", k, d))
+                }
+                _ => Err(format!("os.{} is not supported", symbol)),
+            },
+            _ => Err(format!("unsupported module '{}'", module)),
+        }
+    }
+}

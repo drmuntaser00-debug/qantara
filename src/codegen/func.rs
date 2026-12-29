@@ -1,0 +1,323 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
+use crate::types::{
+    bind_call, collect_program, BoundArg, BoundCall, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
+    stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
+};
+
+use super::*;
+
+impl Gen {
+    pub(crate) fn gen_class(&mut self, info: &ClassInfo) -> Result<(), String> {
+        let mut fl = Vec::new();
+        for (fname, fty) in &info.fields {
+            fl.push(format!("{}: {}", fname, fty.rust()));
+        }
+        if fl.is_empty() {
+            self.line(&format!("struct {} {{}}", info.name));
+        } else {
+            self.line(&format!("struct {} {{ {} }}", info.name, fl.join(", ")));
+        }
+        self.indent += 1;
+        // constructor
+        let params: Vec<String> = info
+            .init_params
+            .iter()
+            .zip(info.init_args.iter())
+            .enumerate()
+            .map(|(i, (n, t))| {
+                if Some(i) == info.init_vararg {
+                    format!("mut {}: Vec<{}>", n, t.rust())
+                } else if Some(i) == info.init_varkw {
+                    format!("mut {}: HashMap<String, {}>", n, t.rust())
+                } else {
+                    format!("mut {}: {}", n, t.rust())
+                }
+            })
+            .collect();
+        self.line(&format!("impl {} {{", info.name));
+        self.indent += 1;
+        self.line(&format!(
+            "fn new({}) -> Self {{",
+            params.join(", ")
+        ));
+        self.indent += 1;
+        let saved_env = std::mem::take(&mut self.env);
+        let saved_decl = std::mem::take(&mut self.declared);
+        let saved_class = self.cur_class.clone();
+        let saved_inits = self.init_field_values.clone();
+        self.cur_class = Some(info.name.clone());
+        for (i, (n, t)) in info.init_params.iter().zip(info.init_args.iter()).enumerate() {
+            let pt = if Some(i) == info.init_vararg {
+                Ty::List(Box::new(t.clone()))
+            } else if Some(i) == info.init_varkw {
+                Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+            } else {
+                t.clone()
+            };
+            self.env.insert(n.clone(), pt);
+            self.declared.insert(n.clone());
+        }
+        let mut computed: HashMap<String, String> = HashMap::new();
+        self.init_field_values = Some(HashMap::new());
+        let mut field_codes: Vec<(String, String)> = Vec::new();
+        let inits = info.field_inits.clone();
+        for (fname, init_e) in &inits {
+            let fty = info
+                .fields
+                .iter()
+                .find(|(n, _)| n == fname)
+                .map(|(_, t)| t.clone())
+                .ok_or_else(|| format!("class '{}': unknown field '{}'", info.name, fname))?;
+            let et = self.expr_ty(init_e)?;
+            if et != fty {
+                return Err(format!(
+                    "class '{}': field '{}' is initialized with {:?}, expected {:?}",
+                    info.name, fname, et, fty
+                ));
+            }
+            let raw = self.gen_expr(init_e)?;
+            let val = self.copy_val(&fty, raw);
+            computed.insert(fname.clone(), val.clone());
+            self.init_field_values = Some(computed.clone());
+            if let Some(pos) = field_codes.iter().position(|(n, _)| n == fname) {
+                field_codes[pos].1 = val;
+            } else {
+                field_codes.push((fname.clone(), val));
+            }
+        }
+        for (fname, _) in &info.fields {
+            if !field_codes.iter().any(|(n, _)| n == fname) {
+                return Err(format!(
+                    "class '{}': field '{}' is not assigned in __init__",
+                    info.name, fname
+                ));
+            }
+        }
+        let ordered: Vec<(String, String)> = info
+            .fields
+            .iter()
+            .map(|(n, _)| {
+                let v = field_codes
+                    .iter()
+                    .find(|(fnm, _)| fnm == n)
+                    .map(|(_, v)| v.clone())
+                    .unwrap();
+                (n.clone(), v)
+            })
+            .collect();
+        let init_text: Vec<String> = ordered
+            .iter()
+            .map(|(n, v)| format!("{}: {}", n, v))
+            .collect();
+        self.line(&format!("{} {{ {} }}", info.name, init_text.join(", ")));
+        self.indent -= 1;
+        self.line("}");
+        self.env = saved_env;
+        self.declared = saved_decl;
+        self.cur_class = saved_class;
+        self.init_field_values = saved_inits;
+
+        // methods
+        let mut mnames: Vec<String> = info.methods.keys().cloned().collect();
+        mnames.sort();
+        for mname in mnames {
+            let owner = if info.own_methods.iter().any(|x| x == &mname) {
+                info.name.clone()
+            } else {
+                let mut o = info.name.clone();
+                let mut cur = info.base.clone();
+                while let Some(b) = cur {
+                    if let Some(bi) = self.classes.get(&b).cloned() {
+                        if bi.own_methods.iter().any(|x| x == &mname) {
+                            o = b.clone();
+                            break;
+                        }
+                        cur = bi.base.clone();
+                    } else {
+                        break;
+                    }
+                }
+                o
+            };
+            let mi = self
+                .classes
+                .get(&owner)
+                .and_then(|ci| ci.methods.get(&mname))
+                .cloned()
+                .or_else(|| info.methods.get(&mname).cloned())
+                .unwrap();
+            self.gen_one_method(&info.name, &owner, &mname, &mi)?;
+        }
+        let mut ancestors: Vec<String> = Vec::new();
+        let mut cur = info.base.clone();
+        while let Some(b) = cur {
+            if ancestors.contains(&b) { break; }
+            ancestors.push(b.clone());
+            cur = self.classes.get(&b).and_then(|ci| ci.base.clone());
+        }
+        for anc in &ancestors {
+            if let Some(ai) = self.classes.get(anc).cloned() {
+                let mut am: Vec<String> = ai.own_methods.clone();
+                am.sort();
+                for m in am {
+                    if let Some(mi) = ai.methods.get(&m).cloned() {
+                        let alias = format!("__super_{}_{}", anc, m);
+                        self.gen_one_method(&info.name, anc, &alias, &mi)?;
+                    }
+                }
+            }
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+        Ok(())
+    }
+
+    pub(crate) fn gen_one_method(
+        &mut self,
+        struct_class: &str,
+        owner_class: &str,
+        emit_name: &str,
+        mi: &MethodInfo,
+    ) -> Result<(), String> {
+        let is_gen = has_yield(&mi.def.body);
+        let mut ps: Vec<String> = Vec::new();
+        if !mi.is_static {
+            let self_param = if mi.is_property {
+                "&self"
+            } else if mi.mutates {
+                "&mut self"
+            } else {
+                "&self"
+            };
+            ps.push(self_param.to_string());
+        }
+        for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
+            if Some(i) == mi.def.vararg {
+                ps.push(format!("mut {}: Vec<{}>", n, t.rust()));
+            } else if Some(i) == mi.def.varkw {
+                ps.push(format!("mut {}: HashMap<String, {}>", n, t.rust()));
+            } else {
+                ps.push(format!("mut {}: {}", n, t.rust()));
+            }
+        }
+        self.line(&format!("fn {}({}) -> {} {{", emit_name, ps.join(", "), mi.ret.rust()));
+        self.indent += 1;
+        let saved_env = std::mem::take(&mut self.env);
+        let saved_decl = std::mem::take(&mut self.declared);
+        let saved_ret = self.cur_ret.clone();
+        let saved_class = self.cur_class.clone();
+        let saved_def = self.cur_def_class.clone();
+        let saved_inits = self.init_field_values.clone();
+        let saved_gen_buf = self.gen_buf.clone();
+        let saved_gen_elem = self.gen_elem.clone();
+        let saved_exc = std::mem::take(&mut self.exc_stack);
+        self.cur_ret = mi.ret.clone();
+        self.cur_class = Some(struct_class.to_string());
+        self.cur_def_class = Some(owner_class.to_string());
+        self.init_field_values = None;
+        if !mi.is_static {
+            self.env.insert("self".to_string(), Ty::Class(struct_class.to_string()));
+        }
+        for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
+            let pt = if Some(i) == mi.def.vararg {
+                Ty::List(Box::new(t.clone()))
+            } else if Some(i) == mi.def.varkw {
+                Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+            } else {
+                t.clone()
+            };
+            self.env.insert(n.clone(), pt);
+            self.declared.insert(n.clone());
+        }
+        if is_gen {
+            let elem = match &mi.ret {
+                Ty::List(inner) => (**inner).clone(),
+                _ => Ty::Int,
+            };
+            let buf = self.fresh("__gen");
+            self.line(&format!("let mut {}: Vec<{}> = Vec::new();", buf, elem.rust()));
+            self.gen_buf = Some(buf);
+            self.gen_elem = Some(elem);
+        } else if mi.ret != Ty::Unit && !always_returns(&mi.def.body) {
+            return Err(format!(
+                "method '{}.{}' may finish without returning a value; add a return on every path",
+                struct_class, emit_name
+            ));
+        }
+        for st in &mi.def.body {
+            self.gen_stmt(st)?;
+        }
+        if is_gen {
+            let buf = self.gen_buf.clone().unwrap_or_else(|| "__gen".to_string());
+            self.line(&format!("return {};", buf));
+        }
+        self.indent -= 1;
+        self.env = saved_env;
+        self.declared = saved_decl;
+        self.cur_ret = saved_ret;
+        self.cur_class = saved_class;
+        self.cur_def_class = saved_def;
+        self.init_field_values = saved_inits;
+        self.gen_buf = saved_gen_buf;
+        self.gen_elem = saved_gen_elem;
+        self.exc_stack = saved_exc;
+        self.line("}");
+        Ok(())
+    }
+
+    pub(crate) fn try_gen_partial(&mut self, name: &str, value: &Expr) -> Result<bool, String> {
+        let (cname, args) = match value {
+            Expr::Call { name, args, kwargs } if kwargs.is_empty() => (name.clone(), args.clone()),
+            _ => return Ok(false),
+        };
+        let is_partial = match self.modules.resolve_call(&cname) {
+            Some((m, sym)) => m == "functools" && sym == "partial",
+            None => false,
+        };
+        if !is_partial {
+            return Ok(false);
+        }
+        if args.len() != 2 {
+            return Err(
+                "functools.partial() takes a function and one bound argument".to_string(),
+            );
+        }
+        let fname = match &args[0] {
+            Expr::Name(n) => n.clone(),
+            _ => {
+                return Err(
+                    "functools.partial() needs the name of a top-level function".to_string(),
+                )
+            }
+        };
+        let sig = self
+            .funcs
+            .get(&fname)
+            .cloned()
+            .ok_or_else(|| format!("partial(): unknown function '{}'", fname))?;
+        if sig.params.len() != 2 {
+            return Err(
+                "functools.partial() supports two-argument functions only".to_string(),
+            );
+        }
+        let ty = sig.params[0].clone();
+        let code = self.gen_expr(&args[1])?;
+        let val = self.copy_val(&ty, code);
+        let vname = self.fresh("__qpartial");
+        self.line(&format!("let {}: {} = {};", vname, ty.rust(), val));
+        self.partials.insert(
+            name.to_string(),
+            PartialDef {
+                fname: fname.clone(),
+                bound: vec![vname],
+                params: sig.params.clone(),
+            },
+        );
+        self.env.insert(name.to_string(), Ty::Partial(fname, 1));
+        self.declared.insert(name.to_string());
+        Ok(true)
+    }
+}
