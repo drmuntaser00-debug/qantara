@@ -306,5 +306,6 @@ pub enum IrStmt {
 }
 
 pub mod lower;
+pub mod opt;
 
 pub use lower::Lowerer;
