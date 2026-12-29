@@ -80,3 +80,4 @@ package_demo c0ef1ca76c4c388d 18
 73_os_sys2 5504cba52f2dd155 136
 74_json2 af2f9268f1b267e0 155
 75_datetime2 3f2aef097abb120a 92
+82_local_functions 910b0a3a8346cacb 13

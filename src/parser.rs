@@ -481,7 +481,36 @@ impl Parser {
         match self.peek().clone() {
             Token::At => {
                 self.next();
-                let dec = self.expect_name()?;
+                let mut dec = self.expect_name()?;
+                while self.at(&Token::Dot) {
+                    self.next();
+                    let part = self.expect_name()?;
+                    dec.push('.');
+                    dec.push_str(&part);
+                }
+                if dec == "wraps" || dec == "functools.wraps" {
+                    if self.at(&Token::LParen) {
+                        self.next();
+                        let mut depth = 1usize;
+                        while depth > 0 {
+                            match self.peek() {
+                                Token::LParen => depth += 1,
+                                Token::RParen => depth -= 1,
+                                Token::Eof => break,
+                                _ => {}
+                            }
+                            self.next();
+                        }
+                    }
+                    if self.at(&Token::Newline) {
+                        self.next();
+                    }
+                    let inner = self.parse_stmt_inner()?;
+                    return match inner {
+                        Stmt::FuncDef { .. } => Ok(inner),
+                        _ => Err("@wraps must be followed by a def".to_string()),
+                    };
+                }
                 if dec == "lru_cache" || dec == "functools.lru_cache" {
                     if self.at(&Token::LParen) {
                         self.next();

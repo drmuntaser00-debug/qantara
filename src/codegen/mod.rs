@@ -150,6 +150,11 @@ pub fn generate_collect(
     max_errors: usize,
 ) -> Result<String, Vec<String>> {
     let max_errors = max_errors.max(1);
+    let hoisted = match crate::hoist::hoist_local_functions(stmts) {
+        Ok(v) => v,
+        Err(e) => return Err(vec![e]),
+    };
+    let stmts: &[Stmt] = &hoisted;
     let info = match collect_program(stmts) {
         Ok(i) => i,
         Err(e) => return Err(vec![e]),

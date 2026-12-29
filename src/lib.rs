@@ -2,6 +2,7 @@ pub mod ast;
 pub mod cache;
 pub mod codegen;
 pub mod diag;
+pub mod hoist;
 pub mod http;
 pub mod ir;
 pub mod json;
