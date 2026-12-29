@@ -388,3 +388,144 @@ fn optimizer_flag_accepts_off_and_basic_values() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+fn run_qantara(args: &[&str], stdin: &str) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let std_in = child.stdin.as_mut().unwrap();
+        std_in.write_all(stdin.as_bytes()).unwrap();
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn semantic_errors_are_collected_with_line_column_and_codes() {
+    let src = "x = 1\ny = x + missing_name\ncount = 1\ncount = \"two\"\nz = unknown_fn(1)\n";
+    let out = run_qantara(&["--json-diagnostics", "-"], src);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 3, "expected 3 diagnostics, got: {}", text);
+    let diags: Vec<qantara::json::Json> = lines
+        .iter()
+        .map(|l| qantara::json::parse_json(l).expect("diagnostic JSON parses"))
+        .collect();
+    assert_eq!(diags[0].get("code").and_then(|x| x.as_str()), Some("E020"));
+    assert_eq!(diags[0].get("line").cloned(), Some(qantara::json::Json::Num(2.0)));
+    assert_eq!(diags[0].get("column").cloned(), Some(qantara::json::Json::Num(9.0)));
+    assert!(diags[0]
+        .get("message")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .contains("unknown variable"));
+    assert_eq!(diags[1].get("code").and_then(|x| x.as_str()), Some("E020"));
+    assert_eq!(diags[1].get("line").cloned(), Some(qantara::json::Json::Num(4.0)));
+    assert_eq!(diags[1].get("column").cloned(), Some(qantara::json::Json::Num(1.0)));
+    assert!(diags[1]
+        .get("message")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .contains("changes type"));
+    assert_eq!(diags[2].get("code").and_then(|x| x.as_str()), Some("E020"));
+    assert_eq!(diags[2].get("line").cloned(), Some(qantara::json::Json::Num(5.0)));
+    assert_eq!(diags[2].get("column").cloned(), Some(qantara::json::Json::Num(5.0)));
+    assert!(diags[2]
+        .get("message")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .contains("unknown function"));
+}
+
+#[test]
+fn unknown_variable_has_did_you_mean_help() {
+    let src = "total = 10\nprint(totl)\n";
+    let out = run_qantara(&["--json-diagnostics", "-"], src);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let v = qantara::json::parse_json(text.trim()).expect("diagnostic JSON parses");
+    let help = v.get("help").and_then(|x| x.as_str()).unwrap_or("");
+    assert!(
+        help.contains("did you mean 'total'"),
+        "expected did-you-mean help, got: {}",
+        text
+    );
+}
+
+#[test]
+fn json_diagnostics_include_caret_and_notes_fields() {
+    let src = "x = \"abc\n";
+    let out = run_qantara(&["--check", "--json-diagnostics", "-"], src);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let v = qantara::json::parse_json(text.trim()).expect("diagnostic JSON parses");
+    assert_eq!(v.get("code").and_then(|x| x.as_str()), Some("E001"));
+    assert_eq!(v.get("line").cloned(), Some(qantara::json::Json::Num(1.0)));
+    assert_eq!(v.get("column").cloned(), Some(qantara::json::Json::Num(5.0)));
+    let end_col = match v.get("end_column") {
+        Some(qantara::json::Json::Num(n)) => *n,
+        other => panic!("missing end_column: {:?}", other),
+    };
+    assert!(end_col >= 5.0, "end_column should cover the token");
+    let caret = v.get("caret").and_then(|x| x.as_str()).unwrap_or("");
+    assert!(caret.contains('^'), "caret missing: {}", text);
+    assert!(
+        matches!(v.get("notes"), Some(qantara::json::Json::Arr(_))),
+        "notes should be an array: {}",
+        text
+    );
+}
+
+#[test]
+fn max_errors_caps_collected_diagnostics() {
+    let src = "print(nope1)\nprint(nope2)\nprint(nope3)\nprint(nope4)\nprint(nope5)\n";
+    let out = run_qantara(&["--json-diagnostics", "--max-errors", "2", "-"], src);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(lines.len(), 2, "expected 2 diagnostics capped, got: {}", text);
+
+    let out = run_qantara(&["--max-errors=2", "-"], src);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("2 errors"), "summary line missing: {}", text);
+}
+
+#[test]
+fn quiet_mode_is_compact_and_silences_ok() {
+    let out = run_qantara(&["--check", "--quiet", "-"], "x = 1\nprint(x)\n");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.trim().is_empty(), "quiet check should print nothing: {}", text);
+
+    let out = run_qantara(&["--quiet", "-"], "x = \"abc\n");
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("error[E001]"), "got: {}", text);
+    assert!(!text.contains("-->"), "quiet mode should skip the snippet: {}", text);
+    assert!(!text.contains('\x1b'), "no ANSI codes when piped: {}", text);
+}
+
+#[test]
+fn parser_errors_have_column_info() {
+    let src = "@nope\ndef f():\n    pass\n";
+    let out = run_qantara(&["--check", "--json-diagnostics", "-"], src);
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let v = qantara::json::parse_json(text.trim()).expect("diagnostic JSON parses");
+    assert_eq!(v.get("code").and_then(|x| x.as_str()), Some("E010"));
+    assert_eq!(v.get("line").cloned(), Some(qantara::json::Json::Num(1.0)));
+    assert_eq!(v.get("column").cloned(), Some(qantara::json::Json::Num(1.0)));
+    let help = v.get("help").and_then(|x| x.as_str()).unwrap_or("");
+    assert!(
+        help.contains("@staticmethod") && help.contains("@dataclass"),
+        "decorator help missing: {}",
+        text
+    );
+    assert!(!text.contains('\x1b'), "no ANSI codes in piped JSON output: {}", text);
+}

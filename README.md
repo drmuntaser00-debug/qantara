@@ -161,6 +161,29 @@ QANTARA_CACHE_STATS=1 ./target/release/qantara examples/multifile/main.py --cach
 QANTARA_CACHE_STATS=1 ./target/release/qantara examples/multifile/main.py --cache-dir .qantara-cache
 ```
 
+## التشخيصات (Diagnostics)
+
+- **مواضع دقيقة**: كل توكن من الـlexer بيحمل رقم السطر والعمود (1-based)، وأخطاء المحلل (parser) بتطلع بصيغة `line N:C: ...`، والأخطاء الدلالية (أنواع/متغيرات/دوال) بتوصل لنفس السطر والعمود. رسالة الخطأ فيها كود (`E001` صياغة، `E010` خارج النطاق، `E020` أنواع/أسماء، `E030` عام) + سطر المصدر + مؤشر `^` + `help` + `notes`.
+- **جمع عدة أخطاء**: بعد نجاح التحليل، أخطاء الأنواع/الدلالة كمان بتُجمع على مستوى الجمل (حتى `--max-errors`، الافتراضي 20) بدل التوقف عند أول خطأ، وكل خطأ مربوط بسطره وعموده. أي خطأ واحد معناه رفض الملف بالكامل ومفيش Rust جزئي.
+- **اقتراحات ذكية**: متغير غير معروف ← `did you mean '...'` بأقرب اسم موجود في المصدر (Levenshtein)؛ مكتبة غير مدعومة ← أقرب مكتبة مدعومة + قائمة المكتبات؛ decorator غير مدعوم ← البدائل المدعومة (`@staticmethod, @property, @dataclass, @lru_cache`)؛ عدم توافق أنواع ← النوعان بصيغة بايثون (`int`, `str`, `list(...)`) مع موضع التعبير.
+- **CLI**: `--json-diagnostics` (حقول: `file, line, column, end_column, code, message, source_line, caret, notes, help`)، `--quiet/-q` (سطر مختصر لكل خطأ وبدون snippet)، `--max-errors N`، `--color auto|always|never` (ألوان ANSI مغلقة افتراضيًا لما يكون stderr مش TTY)، وسطر ملخص `N errors` على stderr في الوضع النصي. الخروج 1 عند وجود أخطاء و0 غير كده.
+
+```bash
+$ ./target/release/qantara --check bad.py
+error[E020]: unknown variable 'totl'
+   --> bad.py:2:7 (line 2, column 7)
+  |
+ 2 | print(totl)
+  |       ^^^^
+  |
+   = help: did you mean 'total'? define variables before using them
+   = note: closest name in scope: 'total'
+1 error
+
+$ ./target/release/qantara --json-diagnostics bad.py
+{"file":"bad.py","line":2,"column":7,"end_column":11,"code":"E020","message":"unknown variable 'totl'","source_line":"print(totl)","caret":"      ^^^^","notes":["closest name in scope: 'total'"],"help":"did you mean 'total'? define variables before using them"}
+```
+
 ## التحسينات (Optimizer)
 
 محسّن IR (`src/ir/opt.rs`) بيشتغل تلقائيًا بعد تحويل الكود لـIR وقبل توليد Rust، والمستوى الافتراضي `basic`:
@@ -317,6 +340,14 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.19.0
+
+- تشخيصات بمواضع كاملة: الـlexer بيرجع (سطر، عمود) لكل توكن، وأخطاء المحلل بقت `line N:C:`، والأخطاء الدلالية بتتشخص بسطر وعمود.
+- جمع عدة أخطاء دلالية/أنواع مع بعض (لحد 20 افتراضيًا أو `--max-errors N`) مع رفض الملف كله لو فيه أي خطأ.
+- `help` أذكى: `did you mean` للمتغيرات والدوال، أقرب مكتبة مدعومة، بدائل الـdecorators، وأنواع بصيغة بايثون مع موضع التعبير. JSON بقى فيه `caret` و`notes`.
+- CLI: `--quiet`، `--max-errors N`، `--color auto|always|never` (بدون ANSI لما الإخراج مش TTY)، ملخص `N errors` على stderr.
+- اختبارات CLI جديدة للتشخيصات المتعددة والاقتراحات وحدود `--max-errors` والوضع الهادئ.
 
 ## ما الجديد في v0.18.0
 
