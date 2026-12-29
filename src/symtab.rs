@@ -104,8 +104,15 @@ fn param_text(p: &Param) -> String {
 }
 
 fn find_line(src: &str, keyword: &str, name: &str) -> usize {
+    find_line_from(src, keyword, name, 0)
+}
+
+fn find_line_from(src: &str, keyword: &str, name: &str, after_line: usize) -> usize {
     let needle = format!("{} {}", keyword, name);
     for (i, line) in src.lines().enumerate() {
+        if i < after_line {
+            continue;
+        }
         if line.starts_with(&needle) {
             let rest = &line[needle.len()..];
             if rest.is_empty()
@@ -168,7 +175,10 @@ impl SymTab {
         for s in stmts {
             match s {
                 Stmt::FuncDef { name, params, .. } => {
-                    let line = find_line(src, "def", name);
+                    let line = match seen_types.get(name) {
+                        Some(prev) => find_line_from(src, "def", name, *prev),
+                        None => find_line(src, "def", name),
+                    };
                     if let Some(prev) = seen_types.get(name) {
                         self.diagnostics.push(format!(
                             "line {}: duplicate definition of '{}' in module '{}' (first defined on line {})",
@@ -192,7 +202,10 @@ impl SymTab {
                     });
                 }
                 Stmt::ClassDef { name, base, .. } => {
-                    let line = find_line(src, "class", name);
+                    let line = match seen_types.get(name) {
+                        Some(prev) => find_line_from(src, "class", name, *prev),
+                        None => find_line(src, "class", name),
+                    };
                     if let Some(prev) = seen_types.get(name) {
                         self.diagnostics.push(format!(
                             "line {}: duplicate definition of '{}' in module '{}' (first defined on line {})",
@@ -408,6 +421,7 @@ impl Default for SymTab {
         SymTab::new()
     }
 }
+
 
 #[cfg(test)]
 mod tests {
