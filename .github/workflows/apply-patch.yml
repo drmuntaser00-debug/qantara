@@ -3,7 +3,7 @@ name: apply-patch
 on:
   push:
     paths:
-      - "patch/*.py"
+      - "patch/go*"
 
 jobs:
   apply:
@@ -13,11 +13,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Apply patch scripts
+      - name: Apply patch
         run: |
           git config user.name "qantara-bot"
           git config user.email "drmuntaser00@icloud.com"
-          for f in patch/*.py; do echo "== $f"; python3 "$f"; done
+          cat $(ls patch/*.b64 | sort) | tr -d '\n\r ' | base64 -d > /tmp/apply_all.py
+          python3 /tmp/apply_all.py
           rm -rf patch
       - name: Build and test
         run: |
