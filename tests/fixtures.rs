@@ -39,6 +39,12 @@ fn compare_one(py: &Path, name: &str, tmp: &Path, rust: &str) {
     );
 
     let rs_out = Command::new(&bin_path).current_dir(tmp).output().unwrap();
+    assert!(
+        rs_out.status.success(),
+        "{}: generated program exited unsuccessfully: {}",
+        name,
+        String::from_utf8_lossy(&rs_out.stderr)
+    );
     assert_eq!(
         String::from_utf8_lossy(&rs_out.stdout),
         String::from_utf8_lossy(&py_out.stdout),
