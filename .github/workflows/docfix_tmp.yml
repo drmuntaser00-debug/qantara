@@ -23,7 +23,7 @@ jobs:
           readme_path = 'README.md'
           s = open(readme_path, encoding='utf-8').read()
           section = '## التوسّع والأداء\n\n- **جدول الرموز الموحّد (`src/symtab.rs`)**: عند ترجمة مشروع متعدد الملفات تُبنى فهرسة واحدة لكل الموديولات المحلية (الدوال والأصناف والثوابت مع الموديول والسطر والتوقيع)، وتُحلّ الاستيرادات من خلالها (`import pkg.mod`، `from pkg.mod import name`، والـ aliases). الاستيراد الدائري والتعريف المكرّر داخل نفس الموديول يُبلَّغ عنهما برسالة واضحة، والملفات المحلية تُحلّ بنفس قواعد بايثون (`module.py` أو `package/__init__.py`).\n- **تحويل متوازٍ (`--jobs N` أو `-j N`)**: الموديولات المستقلة تُحلَّل وتُحوَّل بالتوازي عبر خيوط `std` (بدون مكتبات خارجية). الافتراضي عدد أنوية الجهاز بحد أقصى 8، و`--jobs 1` للتشغيل التسلسلي. النتائج تُجمع بترتيب المصدر، فالمخرجات مطابقة بالبايت مهما اختلف عدد الخيوط (مثبت على `fixtures/multifile` وعلى مشروع صناعي بـ200 موديول في `tests/scale.rs`).\n- **كاش بمفتاح المحتوى (اختياري، مطفأ افتراضيًا)**: `--cache-dir <dir>` أو متغير البيئة `QANTARA_CACHE` يخزّن ناتج تحويل كل موديول تحت بصمة FNV-1a 64 للإصدار واسم الموديول ومحتواه. عند تطابق البصمة يُعاد استخدام الموديول المحوَّل بدون إعادة تحليله، ويبقى ضمن الناتج بنفس الشكل. عدّل أي ملف فيتغيّر مفتاحه فقط ويعيد ترجمته؛ أضف `--cache-stats` لطباعة عدد الإصابات والغيابات على stderr.\n- **تشخيص عدة أخطاء في تشغيل واحد**: المحلل يستعيد بعد الجملة الفاسدة ويتخطى إلى أول جملة عليا تالية، فيجمع حتى 20 خطأ في المرة (أكواد E001/E010 مع أرقام الأسطر والأعمدة)، والـCLI يطبعها كلها ويخرج بخطأ. أي ملف به أخطاء لا يُنتج له Rust جزئي إطلاقًا.\n\n```bash\n# تسلسلي مقابل متوازٍ (الناتج نفسه بالبايت)\n./target/release/qantara examples/multifile/main.py -j 1 -o out-j1.rs\n./target/release/qantara examples/multifile/main.py -j 4 -o out-j4.rs\ncmp out-j1.rs out-j4.rs && echo identical\n\n# الكاش الاختياري: أول تشغيل غياب ثم إصابة\nQANTARA_CACHE_STATS=1 ./target/release/qantara examples/multifile/main.py --cache-dir .qantara-cache\nQANTARA_CACHE_STATS=1 ./target/release/qantara examples/multifile/main.py --cache-dir .qantara-cache\n```\n\n'
-          marker = '## استخدام قنطرة مع مساعدات الذكاء الاصطناعي (MCP)'
+          marker = '## استخدام قنطرة مع مساعدات الذكاء الاصطناعت (MCP)'
           if '## التوسّع والأداء' not in s:
               assert marker in s
               s = s.replace(marker, section + marker, 1)
@@ -52,7 +52,7 @@ jobs:
           open('scripts/bench.sh', 'w', encoding='utf-8').write(s)
           print('docs fixed')
 
-EOF
+          EOF
           python3 /tmp/fix.py
           git add README.md CHANGELOG.md scripts/bench.sh
           git commit -m "docs: v0.14.0 Arabic scale section and changelog"
