@@ -103,3 +103,109 @@ fn emit_dir_writes_cargo_project() {
     let main_rs = std::fs::read_to_string(dir.join("src").join("main.rs")).unwrap();
     assert!(main_rs.contains("println!"));
 }
+
+#[test]
+fn diagnostics_text_block_has_code_column_caret_and_help() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("--check")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"x = \"abc\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("error[E001]"), "got: {}", text);
+    assert!(text.contains("line 1"), "got: {}", text);
+    assert!(text.contains("column "), "got: {}", text);
+    assert!(text.contains("-->"), "got: {}", text);
+    assert!(text.contains("^"), "got: {}", text);
+    assert!(text.contains("help:"), "got: {}", text);
+    assert!(text.contains("x = \"abc"), "got: {}", text);
+}
+
+#[test]
+fn json_diagnostics_emit_one_object_per_error() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("--check")
+        .arg("--json-diagnostics")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"x = 1\ny = (2 +\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let line = text.trim();
+    assert!(line.starts_with('{') && line.ends_with('}'), "got: {}", line);
+    let v = qantara::json::parse_json(line).expect("diagnostic JSON parses");
+    assert_eq!(v.get("code").and_then(|x| x.as_str()), Some("E001"));
+    assert_eq!(
+        v.get("line").cloned(),
+        Some(qantara::json::Json::Num(2.0))
+    );
+    assert!(v.get("column").is_some());
+    assert!(v.get("message").and_then(|x| x.as_str()).is_some());
+    assert!(v.get("source_line").and_then(|x| x.as_str()).is_some());
+}
+
+#[test]
+fn diagnostics_code_for_unsupported_and_type_errors() {
+    // Unsupported feature -> E010 (conversion, not just parsing).
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("--json-diagnostics")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"import numpy\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let v = qantara::json::parse_json(text.trim()).expect("diagnostic JSON parses");
+    assert_eq!(v.get("code").and_then(|x| x.as_str()), Some("E010"));
+
+    // Unknown variable -> E020, located at the variable in the source.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("--json-diagnostics")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(b"x = 1\nprint(nope)\n").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    let v = qantara::json::parse_json(text.trim()).expect("diagnostic JSON parses");
+    assert_eq!(v.get("code").and_then(|x| x.as_str()), Some("E020"));
+    assert_eq!(
+        v.get("line").cloned(),
+        Some(qantara::json::Json::Num(2.0))
+    );
+    assert_eq!(
+        v.get("column").cloned(),
+        Some(qantara::json::Json::Num(7.0))
+    );
+}
