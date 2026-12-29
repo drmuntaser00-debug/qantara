@@ -3,7 +3,7 @@ name: apply-patch
 on:
   push:
     paths:
-      - "patch/*.patch"
+      - "patch/*.py"
 
 jobs:
   apply:
@@ -13,11 +13,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Apply patch
+      - name: Apply patch scripts
         run: |
           git config user.name "qantara-bot"
           git config user.email "drmuntaser00@icloud.com"
-          git apply --whitespace=nowarn patch/*.patch
+          for f in patch/*.py; do echo "== $f"; python3 "$f"; done
           rm -rf patch
       - name: Build and test
         run: |
@@ -26,5 +26,4 @@ jobs:
       - name: Commit and push
         run: |
           git add -A
-          git commit -m "chore: apply patch"
-          git push
+          if git diff --cached --quiet; then echo "nothing to commit"; else git commit -m "chore: apply patch"; git push; fi
