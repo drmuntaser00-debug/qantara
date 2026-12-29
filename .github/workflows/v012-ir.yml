@@ -4,6 +4,7 @@ on:
   push:
     paths:
       - 'tools/apply_v012_ir.b64.gz'
+      - '.github/workflows/v012-ir.yml'
   workflow_dispatch:
 
 permissions:
@@ -17,7 +18,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Apply IR patch
         run: |
-          base64 -d tools/apply_v012_ir.b64.gz | gunzip > tools/apply_v012_ir.py
+          gunzip -c tools/apply_v012_ir.b64.gz > tools/apply_v012_ir.py
           python3 tools/apply_v012_ir.py
       - name: Test
         run: cargo test
