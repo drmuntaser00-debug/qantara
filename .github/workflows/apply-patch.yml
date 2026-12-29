@@ -1,0 +1,32 @@
+name: apply-patch
+
+on:
+  push:
+    paths:
+      - "patch/go*"
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Fetch patch script
+        run: |
+          curl -fsSL "https://github.com/drmuntaser00-debug/qantara/releases/download/patch-work/apply_all.py" -o /tmp/apply_all.py
+      - name: Apply patch
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "drmuntaser00@icloud.com"
+          python3 /tmp/apply_all.py
+          rm -rf patch
+      - name: Build and test
+        run: |
+          cargo build --release
+          cargo test
+      - name: Commit and push
+        run: |
+          git add -A
+          if git diff --cached --quiet; then echo "nothing to commit"; else git commit -m "chore: apply patch"; git push; fi
