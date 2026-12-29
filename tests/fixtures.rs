@@ -6,22 +6,18 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures")
 }
 
-fn compare_one(py: &Path, name: &str, tmp: &Path, rust: &str) {
+fn python_cmd() -> &'static str {
+    if Command::new("python3").arg("--version").output().is_ok() {
+        "python3"
+    } else {
+        "python"
+    }
+}
+
+fn rustc_build(name: &str, tmp: &Path, rust: &str) -> PathBuf {
     let rs_path = tmp.join(format!("{}.rs", name));
     let bin_path = tmp.join(name);
     fs::write(&rs_path, rust).unwrap();
-
-    let py_out = Command::new("python3")
-        .arg(py)
-        .current_dir(tmp)
-        .output()
-        .expect("python3 is required for the fixture tests");
-    assert!(
-        py_out.status.success(),
-        "{}: python3 failed: {}",
-        name,
-        String::from_utf8_lossy(&py_out.stderr)
-    );
 
     let rc = Command::new("rustc")
         .arg("--edition=2021")
@@ -37,12 +33,63 @@ fn compare_one(py: &Path, name: &str, tmp: &Path, rust: &str) {
         String::from_utf8_lossy(&rc.stderr),
         rust
     );
+    bin_path
+}
+
+fn compare_one(py: &Path, name: &str, tmp: &Path, rust: &str) {
+    let bin_path = rustc_build(name, tmp, rust);
+
+    let py_out = Command::new(python_cmd())
+        .arg(py)
+        .current_dir(tmp)
+        .output()
+        .expect("python is required for the fixture tests");
+    assert!(
+        py_out.status.success(),
+        "{}: python failed: {}",
+        name,
+        String::from_utf8_lossy(&py_out.stderr)
+    );
 
     let rs_out = Command::new(&bin_path).current_dir(tmp).output().unwrap();
+    assert!(
+        rs_out.status.success(),
+        "{}: rust binary failed:\n{}\n--- generated ---\n{}",
+        name,
+        String::from_utf8_lossy(&rs_out.stderr),
+        rust
+    );
     assert_eq!(
         String::from_utf8_lossy(&rs_out.stdout),
         String::from_utf8_lossy(&py_out.stdout),
         "{}: output differs from python\n--- generated ---\n{}",
+        name,
+        rust
+    );
+}
+
+fn compare_error(py: &Path, name: &str, tmp: &Path, rust: &str) {
+    let bin_path = rustc_build(name, tmp, rust);
+
+    let py_out = Command::new(python_cmd())
+        .arg(py)
+        .current_dir(tmp)
+        .output()
+        .expect("python is required for the fixture tests");
+    assert!(!py_out.status.success(), "{}: python unexpectedly succeeded", name);
+    assert!(!py_out.stderr.is_empty(), "{}: python produced no error message", name);
+
+    let rs_out = Command::new(&bin_path).current_dir(tmp).output().unwrap();
+    assert!(!rs_out.status.success(), "{}: rust binary unexpectedly succeeded", name);
+    assert!(
+        !rs_out.stderr.is_empty(),
+        "{}: rust binary produced no error message",
+        name
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&rs_out.stdout),
+        String::from_utf8_lossy(&py_out.stdout),
+        "{}: partial output differs from python\n--- generated ---\n{}",
         name,
         rust
     );
@@ -72,6 +119,29 @@ fn fixtures_match_python() {
 }
 
 #[test]
+fn error_fixtures_fail_like_python() {
+    let dir = fixture_dir().join("errors");
+    let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+        .expect("fixtures/errors folder")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().map(|x| x == "py").unwrap_or(false))
+        .collect();
+    entries.sort();
+    assert!(!entries.is_empty(), "no error fixtures found");
+
+    let tmp = std::env::temp_dir().join(format!("qantara_errors_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+
+    for py in entries {
+        let name = py.file_stem().unwrap().to_string_lossy().to_string();
+        let src = fs::read_to_string(&py).unwrap();
+        let rust =
+            qantara::convert(&src).unwrap_or_else(|e| panic!("{}: convert failed: {}", name, e));
+        compare_error(&py, &format!("err_{}", name), &tmp, &rust);
+    }
+}
+
+#[test]
 fn multifile_fixtures_match_python() {
     let dir = fixture_dir();
     let tmp = std::env::temp_dir().join(format!("qantara_multifile_{}", std::process::id()));
@@ -80,7 +150,7 @@ fn multifile_fixtures_match_python() {
     let mut dirs: Vec<PathBuf> = fs::read_dir(&dir)
         .expect("fixtures folder")
         .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() && p.file_name().map(|n| n != "errors").unwrap_or(false))
         .collect();
     dirs.sort();
     for d in dirs {
@@ -121,6 +191,22 @@ fn rejects_new_out_of_scope_code() {
     assert!(qantara::convert("@property\ndef f():\n    return 1\n").is_err());
     assert!(qantara::convert("def f():\n    raise\n").is_err());
     assert!(qantara::convert("import functools\nf = functools.partial(len)\n").is_err());
+}
+
+#[test]
+fn rejects_overflowing_int_literal() {
+    let err = qantara::convert("x = 99999999999999999999\n").unwrap_err();
+    assert!(
+        err.contains("does not fit in i64"),
+        "unexpected error: {}",
+        err
+    );
+    assert!(
+        err.contains("big integers are not supported yet"),
+        "unexpected error: {}",
+        err
+    );
+    assert!(qantara::convert("x = 9223372036854775807\n").is_ok());
 }
 
 #[test]
