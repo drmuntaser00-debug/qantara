@@ -23,7 +23,7 @@ except ZeroDivisionError:
     r = -1
 print(r)
 try:
-    r = 10 / 0
+    r = int(10 / 0)
 except ZeroDivisionError:
     r = -2
 print(r)
