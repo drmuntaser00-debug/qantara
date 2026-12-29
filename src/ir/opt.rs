@@ -344,19 +344,39 @@ fn py_order(a: &IrExpr, b: &IrExpr) -> Option<std::cmp::Ordering> {
     }
 }
 
+fn is_num_lit(e: &IrExpr) -> bool {
+    matches!(
+        &e.kind,
+        IrExprKind::Int(_) | IrExprKind::Float(_) | IrExprKind::Bool(_)
+    )
+}
+
+fn is_nan_lit(e: &IrExpr) -> bool {
+    matches!(&e.kind, IrExprKind::Float(f) if f.is_nan())
+}
+
 fn py_compare_lit(l: &IrExpr, op: CmpOp, r: &IrExpr) -> Option<bool> {
     match op {
         CmpOp::Eq => py_eq(l, r),
         CmpOp::Ne => py_eq(l, r).map(|v| !v),
         CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
-            let ord = py_order(l, r)?;
-            Some(match op {
-                CmpOp::Lt => ord == std::cmp::Ordering::Less,
-                CmpOp::Le => ord != std::cmp::Ordering::Greater,
-                CmpOp::Gt => ord == std::cmp::Ordering::Greater,
-                CmpOp::Ge => ord != std::cmp::Ordering::Less,
-                _ => return None,
-            })
+            match py_order(l, r) {
+                Some(ord) => Some(match op {
+                    CmpOp::Lt => ord == std::cmp::Ordering::Less,
+                    CmpOp::Le => ord != std::cmp::Ordering::Greater,
+                    CmpOp::Gt => ord == std::cmp::Ordering::Greater,
+                    CmpOp::Ge => ord != std::cmp::Ordering::Less,
+                    _ => return None,
+                }),
+                None => {
+                    // NaN مع عدد: Python ترجع False لكل مقارنات الترتيب.
+                    if (is_nan_lit(l) || is_nan_lit(r)) && is_num_lit(l) && is_num_lit(r) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+            }
         }
         CmpOp::In | CmpOp::NotIn => {
             let found = match (&l.kind, &r.kind) {
