@@ -295,6 +295,7 @@ fn conversion_with_errors_emits_no_partial_rust() {
         .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     {
