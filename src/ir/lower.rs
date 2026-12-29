@@ -4,7 +4,7 @@ use crate::ast::{BinOp, Expr, Stmt};
 use crate::codegen::{arith_kind_int, is_num_arith};
 use crate::types::{infer_ty, ClassInfo, FuncSig, ModuleEnv, Ty};
 
-use super::{IrExpr, IrExprKind, IrStmt};
+use super::{Callee, IrExpr, IrExprKind, IrFStrPart, IrStmt};
 
 /// محوّل AST → IR. بيقرأ بيئة الأنواع الحالية (المتغيرات والدوال والأصناف والوحدات)
 /// باش كل عقدة IR تطلع بنوعها المحلول.
@@ -25,6 +25,31 @@ impl<'a> Lowerer<'a> {
         IrExpr {
             kind: IrExprKind::Legacy(Box::new(e.clone())),
             ty,
+        }
+    }
+
+    fn callee_of(&self, name: &str) -> Callee {
+        if let Some((module, symbol)) = self.modules.symbols.get(name) {
+            return Callee::Module {
+                module: module.clone(),
+                symbol: symbol.clone(),
+            };
+        }
+        if self.classes.contains_key(name) {
+            return Callee::Class(name.to_string());
+        }
+        if self.funcs.contains_key(name) {
+            return Callee::Function(name.to_string());
+        }
+        const BUILTINS: &[&str] = &[
+            "print", "len", "str", "int", "float", "bool", "abs", "sum", "min", "max",
+            "sorted", "map", "filter", "enumerate", "zip", "any", "all", "round",
+            "isinstance", "chr", "ord", "repr", "range", "list", "set",
+        ];
+        if BUILTINS.contains(&name) {
+            Callee::Builtin(name.to_string())
+        } else {
+            Callee::Other
         }
     }
 
@@ -53,6 +78,93 @@ impl<'a> Lowerer<'a> {
                     r: Box::new(self.lower_expr(r)),
                 }
             }
+            Expr::BoolOp { op, l, r } => IrExprKind::BoolOp {
+                op: *op,
+                l: Box::new(self.lower_expr(l)),
+                r: Box::new(self.lower_expr(r)),
+            },
+            Expr::Compare { op, l, r } => IrExprKind::Compare {
+                op: *op,
+                l: Box::new(self.lower_expr(l)),
+                r: Box::new(self.lower_expr(r)),
+            },
+            Expr::Call { name, args, kwargs } => IrExprKind::Call {
+                name: name.clone(),
+                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                kwargs: kwargs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), self.lower_expr(v)))
+                    .collect(),
+                callee: self.callee_of(name),
+            },
+            Expr::MethodCall {
+                obj,
+                name,
+                args,
+                kwargs,
+            } => {
+                let receiver_ty = self.expr_ty(obj).unwrap_or(Ty::Unit);
+                IrExprKind::MethodCall {
+                    obj: Box::new(self.lower_expr(obj)),
+                    receiver_ty,
+                    name: name.clone(),
+                    args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                    kwargs: kwargs
+                        .iter()
+                        .map(|(k, v)| (k.clone(), self.lower_expr(v)))
+                        .collect(),
+                }
+            }
+            Expr::Attr { obj, name } => {
+                let receiver_ty = self.expr_ty(obj).unwrap_or(Ty::Unit);
+                IrExprKind::Attr {
+                    obj: Box::new(self.lower_expr(obj)),
+                    receiver_ty,
+                    name: name.clone(),
+                }
+            }
+            Expr::Index { obj, idx } => {
+                let obj_ty = self.expr_ty(obj).unwrap_or(Ty::Unit);
+                IrExprKind::Index {
+                    obj: Box::new(self.lower_expr(obj)),
+                    idx: Box::new(self.lower_expr(idx)),
+                    obj_ty,
+                }
+            }
+            Expr::Slice {
+                obj,
+                start,
+                stop,
+                step,
+            } => IrExprKind::Slice {
+                obj: Box::new(self.lower_expr(obj)),
+                start: start.as_ref().map(|x| Box::new(self.lower_expr(x))),
+                stop: stop.as_ref().map(|x| Box::new(self.lower_expr(x))),
+                step: step.as_ref().map(|x| Box::new(self.lower_expr(x))),
+            },
+            Expr::FStr(parts) => IrExprKind::FStr(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        crate::ast::FStrPart::Lit(s) => IrFStrPart::Lit(s.clone()),
+                        crate::ast::FStrPart::Expr { expr, spec } => IrFStrPart::Expr {
+                            expr: Box::new(self.lower_expr(expr)),
+                            spec: spec.clone(),
+                        },
+                    })
+                    .collect(),
+            ),
+            Expr::ListComp {
+                elem,
+                var,
+                iter,
+                cond,
+            } => IrExprKind::ListComp {
+                elem: Box::new(self.lower_expr(elem)),
+                var: var.clone(),
+                iter: Box::new(self.lower_expr(iter)),
+                cond: cond.as_ref().map(|c| Box::new(self.lower_expr(c))),
+            },
             Expr::List(items) => {
                 if !matches!(&ty, Ty::List(_)) {
                     return self.fallback(e);
@@ -112,6 +224,11 @@ impl<'a> Lowerer<'a> {
                 name: name.clone(),
                 value: self.lower_expr(value),
             },
+            Stmt::AugAssign { target, op, value } => IrStmt::AugAssign {
+                target: self.lower_expr(target),
+                op: *op,
+                value: self.lower_expr(value),
+            },
             Stmt::If {
                 cond,
                 body,
@@ -138,6 +255,11 @@ impl<'a> Lowerer<'a> {
                 step: step.as_ref().map(|x| self.lower_expr(x)),
                 body: body.iter().map(|x| self.lower_stmt(x)).collect(),
             },
+            Stmt::ForIn { vars, iter, body } => IrStmt::ForIn {
+                vars: vars.clone(),
+                iter: self.lower_expr(iter),
+                body: body.iter().map(|x| self.lower_stmt(x)).collect(),
+            },
             Stmt::Return(opt) => IrStmt::Return(opt.as_ref().map(|e| self.lower_expr(e))),
             Stmt::Break => IrStmt::Break,
             Stmt::Continue => IrStmt::Continue,
@@ -151,7 +273,7 @@ impl<'a> Lowerer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::{BinOp, ExceptHandler};
+    use crate::ast::{BinOp, BoolOp, CmpOp, ExceptHandler, FStrPart};
 
     fn empty_maps() -> (
         HashMap<String, Ty>,
@@ -251,9 +373,250 @@ mod tests {
             args: vec![Expr::Int(1)],
             kwargs: vec![],
         };
-        assert!(matches!(
-            &lw.lower_expr(&call).kind,
-            IrExprKind::Legacy(_)
-        ));
+        match &lw.lower_expr(&call).kind {
+            IrExprKind::Call { name, args, callee, .. } => {
+                assert_eq!(name, "print");
+                assert_eq!(*callee, Callee::Builtin("print".to_string()));
+                assert_eq!(args.len(), 1);
+                assert!(matches!(&args[0].kind, IrExprKind::Int(1)));
+            }
+            other => panic!("expected Call IR, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lowers_calls_methods_attrs_index_slice_compare_and_fstr() {
+        let (mut env, funcs, classes, modules) = empty_maps();
+        env.insert("xs".to_string(), Ty::List(Box::new(Ty::Int)));
+        env.insert("s".to_string(), Ty::Str);
+        env.insert("dt".to_string(), Ty::DateTime);
+        env.insert("a".to_string(), Ty::Int);
+        env.insert("b".to_string(), Ty::Int);
+        env.insert("p".to_string(), Ty::Bool);
+        env.insert("q".to_string(), Ty::Bool);
+        let lw = Lowerer {
+            env: &env,
+            funcs: &funcs,
+            classes: &classes,
+            modules: &modules,
+        };
+
+        let call = Expr::Call {
+            name: "len".to_string(),
+            args: vec![Expr::Name("xs".to_string())],
+            kwargs: vec![],
+        };
+        let ir = lw.lower_expr(&call);
+        assert_eq!(ir.ty, Ty::Int);
+        match &ir.kind {
+            IrExprKind::Call { name, callee, args, .. } => {
+                assert_eq!(name, "len");
+                assert_eq!(*callee, Callee::Builtin("len".to_string()));
+                assert_eq!(args[0].ty, Ty::List(Box::new(Ty::Int)));
+                assert!(matches!(&args[0].kind, IrExprKind::Name(n) if n == "xs"));
+            }
+            other => panic!("expected Call IR, got {:?}", other),
+        }
+
+        let mc = Expr::MethodCall {
+            obj: Box::new(Expr::Name("s".to_string())),
+            name: "upper".to_string(),
+            args: vec![],
+            kwargs: vec![],
+        };
+        let ir = lw.lower_expr(&mc);
+        assert_eq!(ir.ty, Ty::Str);
+        match &ir.kind {
+            IrExprKind::MethodCall {
+                obj,
+                receiver_ty,
+                name,
+                ..
+            } => {
+                assert_eq!(*receiver_ty, Ty::Str);
+                assert_eq!(name, "upper");
+                assert_eq!(obj.ty, Ty::Str);
+            }
+            other => panic!("expected MethodCall IR, got {:?}", other),
+        }
+
+        let attr = Expr::Attr {
+            obj: Box::new(Expr::Name("dt".to_string())),
+            name: "year".to_string(),
+        };
+        let ir = lw.lower_expr(&attr);
+        assert_eq!(ir.ty, Ty::Int);
+        match &ir.kind {
+            IrExprKind::Attr {
+                receiver_ty, name, ..
+            } => {
+                assert_eq!(*receiver_ty, Ty::DateTime);
+                assert_eq!(name, "year");
+            }
+            other => panic!("expected Attr IR, got {:?}", other),
+        }
+
+        let index = Expr::Index {
+            obj: Box::new(Expr::Name("xs".to_string())),
+            idx: Box::new(Expr::Int(0)),
+        };
+        let ir = lw.lower_expr(&index);
+        assert_eq!(ir.ty, Ty::Int);
+        match &ir.kind {
+            IrExprKind::Index { obj_ty, idx, .. } => {
+                assert_eq!(*obj_ty, Ty::List(Box::new(Ty::Int)));
+                assert!(matches!(&idx.kind, IrExprKind::Int(0)));
+            }
+            other => panic!("expected Index IR, got {:?}", other),
+        }
+
+        let slice = Expr::Slice {
+            obj: Box::new(Expr::Name("s".to_string())),
+            start: Some(Box::new(Expr::Int(1))),
+            stop: Some(Box::new(Expr::Int(3))),
+            step: None,
+        };
+        let ir = lw.lower_expr(&slice);
+        assert_eq!(ir.ty, Ty::Str);
+        match &ir.kind {
+            IrExprKind::Slice {
+                start,
+                stop,
+                step,
+                ..
+            } => {
+                assert!(matches!(&start.as_ref().unwrap().kind, IrExprKind::Int(1)));
+                assert!(matches!(&stop.as_ref().unwrap().kind, IrExprKind::Int(3)));
+                assert!(step.is_none());
+            }
+            other => panic!("expected Slice IR, got {:?}", other),
+        }
+
+        let cmp = Expr::Compare {
+            op: CmpOp::Lt,
+            l: Box::new(Expr::Name("a".to_string())),
+            r: Box::new(Expr::Name("b".to_string())),
+        };
+        let ir = lw.lower_expr(&cmp);
+        assert_eq!(ir.ty, Ty::Bool);
+        match &ir.kind {
+            IrExprKind::Compare { op, .. } => assert_eq!(*op, CmpOp::Lt),
+            other => panic!("expected Compare IR, got {:?}", other),
+        }
+
+        let logic = Expr::BoolOp {
+            op: BoolOp::And,
+            l: Box::new(Expr::Name("p".to_string())),
+            r: Box::new(Expr::Name("q".to_string())),
+        };
+        let ir = lw.lower_expr(&logic);
+        assert_eq!(ir.ty, Ty::Bool);
+        match &ir.kind {
+            IrExprKind::BoolOp { op, .. } => assert_eq!(*op, BoolOp::And),
+            other => panic!("expected BoolOp IR, got {:?}", other),
+        }
+
+        let fstr = Expr::FStr(vec![
+            FStrPart::Lit("a=".to_string()),
+            FStrPart::Expr {
+                expr: Expr::Name("a".to_string()),
+                spec: Some("d".to_string()),
+            },
+        ]);
+        let ir = lw.lower_expr(&fstr);
+        assert_eq!(ir.ty, Ty::Str);
+        match &ir.kind {
+            IrExprKind::FStr(parts) => {
+                assert_eq!(parts.len(), 2);
+                assert!(matches!(&parts[0], IrFStrPart::Lit(s) if s == "a="));
+                match &parts[1] {
+                    IrFStrPart::Expr { expr, spec } => {
+                        assert_eq!(expr.ty, Ty::Int);
+                        assert_eq!(spec.as_deref(), Some("d"));
+                    }
+                    other => panic!("expected f-string expr part, got {:?}", other),
+                }
+            }
+            other => panic!("expected FStr IR, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn lowers_listcomp_augassign_forin_and_expr_stmt_calls() {
+        let (mut env, funcs, classes, modules) = empty_maps();
+        env.insert("x".to_string(), Ty::Int);
+        env.insert("xs".to_string(), Ty::List(Box::new(Ty::Int)));
+        env.insert("flag".to_string(), Ty::Bool);
+        let lw = Lowerer {
+            env: &env,
+            funcs: &funcs,
+            classes: &classes,
+            modules: &modules,
+        };
+
+        let lc = Expr::ListComp {
+            elem: Box::new(Expr::Int(1)),
+            var: "item".to_string(),
+            iter: Box::new(Expr::Name("xs".to_string())),
+            cond: Some(Box::new(Expr::Name("flag".to_string()))),
+        };
+        let ir = lw.lower_expr(&lc);
+        assert_eq!(ir.ty, Ty::List(Box::new(Ty::Int)));
+        match &ir.kind {
+            IrExprKind::ListComp {
+                elem,
+                var,
+                iter,
+                cond,
+            } => {
+                assert_eq!(var, "item");
+                assert_eq!(elem.ty, Ty::Int);
+                assert!(matches!(&iter.kind, IrExprKind::Name(n) if n == "xs"));
+                assert!(cond.is_some());
+            }
+            other => panic!("expected ListComp IR, got {:?}", other),
+        }
+
+        let aug = Stmt::AugAssign {
+            target: Expr::Name("x".to_string()),
+            op: BinOp::Add,
+            value: Expr::Int(2),
+        };
+        match lw.lower_stmt(&aug) {
+            IrStmt::AugAssign { target, op, value } => {
+                assert!(matches!(&target.kind, IrExprKind::Name(n) if n == "x"));
+                assert_eq!(op, BinOp::Add);
+                assert_eq!(value.ty, Ty::Int);
+                assert!(matches!(&value.kind, IrExprKind::Int(2)));
+            }
+            other => panic!("expected AugAssign IR, got {:?}", other),
+        }
+
+        let forin = Stmt::ForIn {
+            vars: vec!["item".to_string()],
+            iter: Expr::Name("xs".to_string()),
+            body: vec![Stmt::Pass],
+        };
+        match lw.lower_stmt(&forin) {
+            IrStmt::ForIn { vars, iter, body } => {
+                assert_eq!(vars, vec!["item".to_string()]);
+                assert!(matches!(&iter.kind, IrExprKind::Name(n) if n == "xs"));
+                assert!(matches!(&body[0], IrStmt::Pass));
+            }
+            other => panic!("expected ForIn IR, got {:?}", other),
+        }
+
+        let expr_stmt = Stmt::ExprStmt(Expr::Call {
+            name: "len".to_string(),
+            args: vec![Expr::Name("xs".to_string())],
+            kwargs: vec![],
+        });
+        match lw.lower_stmt(&expr_stmt) {
+            IrStmt::Expr(e) => {
+                assert_eq!(e.ty, Ty::Int);
+                assert!(matches!(&e.kind, IrExprKind::Call { name, .. } if name == "len"));
+            }
+            other => panic!("expected Expr IR, got {:?}", other),
+        }
     }
 }
