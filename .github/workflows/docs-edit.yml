@@ -1,0 +1,19 @@
+name: docs-edit
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update docs
+        run: python3 edit_docs.py
+      - name: Commit
+        run: |
+          git config user.email "drmuntaser00@icloud.com"
+          git config user.name "منتصر محمد احمد محمد"
+          git add -A
+          git commit -m "Docs and version 0.18.0"
+          git push
