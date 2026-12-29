@@ -4876,8 +4876,9 @@ impl QPath {
     fn exists(&self) -> bool { std::path::Path::new(&self.p).exists() }
     fn is_file(&self) -> bool { std::path::Path::new(&self.p).is_file() }
     fn is_dir(&self) -> bool { std::path::Path::new(&self.p).is_dir() }
-    fn mkdir(&self) {
-        std::fs::create_dir_all(&self.p).unwrap_or_else(|e| panic!("cannot make directory {}: {}", self.p, e));
+    fn mkdir(&self, exist_ok: bool) {
+        let r = if exist_ok { std::fs::create_dir_all(&self.p) } else { std::fs::create_dir(&self.p) };
+        r.unwrap_or_else(|e| panic!("cannot make directory {}: {}", self.p, e));
     }
     fn unlink(&self) {
         std::fs::remove_file(&self.p).unwrap_or_else(|e| panic!("cannot remove {}: {}", self.p, e));
