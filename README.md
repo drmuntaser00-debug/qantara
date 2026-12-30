@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.39.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.40.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
@@ -439,6 +439,15 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.40.0
+
+- **تحديد entry في وضع المشروع**: الملف يتعامل كـentry بس لو فيه `if __name__ == "__main__"` أو اسمه `main.py`/`__main__.py`/`app.py`/`cli.py`، مع استبعاد أي مسار فيه `extras/` أو `packaging/` أو `tools/` أو `benchmarks/` أو `build/` أو `vendor/` أو `setup.py` أو `conftest.py`؛ الستابس مش بتشتغل في `main`، والتحذير بيسرد الستابس مرة واحدة، و`report.json` فيه `entry`/`entry_reason` لكل ملف.
+- **`sys.exit` و`SystemExit`**: `sys.exit(n)` (كود خروج)، `sys.exit()`، `sys.exit("msg")` (رسالة على stderr وخروج 1)، و`raise SystemExit`.
+- **definite assignment**: متغيرات `x = None` وبعدين بتتسند، try/except، if/else، ومتغيرات اللوب مش بتطلع أخطاء "possibly uninitialized"؛ وبقت تـhoist مع default مناسب.
+- **lenient**: استيرادات جوه البلوكات بتتخطى بتحذير بدل ما توقف، والدوال الفاشلة تبقى stubs.
+- **إصلاحات parser/lowering**: `yield from`، f-string بـ`=`، subscript tuple، `nonlocal` في lenient، و`__iter__`/`__next__`/`__bool__`.
+- **نتيجة HTTPie (تجربة فعلية)**: 105/192 متحوّل و27 stub، الـcrate المولّد يبني، و`httpie --help` يخرج 0.
 
 ## ما الجديد في v0.39.0
 

@@ -1,5 +1,15 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.40.0 — اختيار entry، `sys.exit`، التعيين القاطع، و`yield from` (2026-12-30)
+
+- **تحديد entry**: `src/project_mode.rs` بقى يعتبر الملف entry فقط لو فيه `if __name__ == "__main__"` أو اسمه `main.py`/`__main__.py`/`app.py`/`cli.py`، ويستبعد `extras/` و`packaging/` و`tools/` و`benchmarks/` و`build/` و`vendor/` و`setup.py` و`conftest.py` و`docs/` و`tests/`؛ الستابس لا تُنفّذ من `main.rs`، وتحذير واحد يسردها، و`report.json` يضيف `entry`/`entry_reason`.
+- **`sys.exit`/`raise SystemExit`**: يدعم `sys.exit(n)` عبر `std::process::exit`، و`sys.exit()`، و`sys.exit("msg")` يطبع على stderr ويخرج 1، و`raise SystemExit`؛ ويقبل أي نوع للوسيط.
+- **definite assignment**: إزالة أخطاء "possibly uninitialized variable" للتعيين في `if/else` و`try/except` و`with` واللوبات و`x = None` ثم قيمة، مع hoisting للـlocals وتعيين default للأنواع البدائية.
+- **lenient وnested imports**: الاستيراد داخل البلوكات يُتخطى في lenient، والدوال غير المترجمة تصبح stubs بلا panic عند بدء التشغيل، و`qantara verify` يجرب strict وبعدين lenient.
+- **parser/lowering**: `yield from` (عبر `__qantara_yield_from` مع IR lowering)، f-string debug `=`، subscript tuple (`a[1, 2]`)، `nonlocal` في lenient، و`__iter__`/`__next__`/`__bool__`.
+- **اختبارات**: `tests/v040.rs` (sys.exit، entry selection مع extras/packaging، definite assignment، parser/IR fixes) وتحديث `tests/project.rs` و`tests/project_links.rs`.
+- **HTTPie**: `qantara build --lenient` → total 192، converted 105، skipped 60، error/stubs 27، third_party 201؛ `cargo build` للكود المولّد ينجح؛ `--help` يخرج 0؛ و`qantara verify httpie/__main__.py` يخرج 0 (مع stub معلن لـmain__py).
+
 ## v0.39.0 — المكتبات الخارجية: requests وrich وpygments وclick + `qantara verify` (2026-12-30)
 
 - **شيمات مكتبات خارجية في الـruntime المولّد** (`src/codegen/runtime3.rs`، تُختار حيًّا حسب الاستخدام):
