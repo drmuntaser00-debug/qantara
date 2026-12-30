@@ -1,5 +1,14 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.26.0 (2026-12-30) — واجهة TypeScript فوق محرك JavaScript
+
+- **دعم TypeScript (نطاق معلن)**: `src/js/` بقى يقبل `.ts`/`.mts` و`--lang ts` بنفس الـlexer/parser/codegen بتاع JavaScript — `let x: number = 1;`، أنواع معاملات الدوال والأسهم وقيمة الرجوع، معاملات اختيارية `a?: number`، باقي معاملات `...rest: T[]`، `interface`/`type` aliases بتتقرأ وتُتجاهل، `as` assertions و`!` غير الفارغة بتُتجاهل، generics في الأنواع (`function id<T>(x: T)`، `<T>(x: T) => x`، `Array<T>`) بتُتجاهل، `public/private/protected/readonly/override/abstract` و`implements` و`extends` بأنواع، `catch (e: unknown)`، و`for (let i: number = 0; ...)`.
+- **`enum` بسيط**: enums النصوص والأرقام بتتحوّل لـ`const` object (`enum Color { Red = "R" }`، `enum Level { Low, Mid = 5, High }`)؛ القيم غير الحرفية بترجع خطأ واضح، و`namespace`/decorators/overloads/parameter properties خارج النطاق (الـmodifier بيتجاهل والمتغير يتسند صريح).
+- **`js_emit.rs` و`strip_types`**: مُصدّر JavaScript من الـAST عشان `verify` واختبارات TS يقارنوا مع `node` على نسخة JavaScript نقي بعد مسح الأنواع، ولو `node` أو المسح مش متاح يتخطى بملاحظة `node_compare` واضحة.
+- **CLI**: اكتشاف تلقائي من `.ts`/`.mts`، و`--lang ts` (ومع stdin)، وتشخيصات `line:col` وJSON diagnostics.
+- **MCP**: `convert`/`check`/`verify` بيدعموا `ts` بالامتداد أو `lang`، و`verify` بيقارن مع `node` على الملف المؤقت بعد المسح.
+- **اختبارات وتوثيق**: 8 fixtures في `fixtures_ts/` (متغيرات/دوال بأنواع، أسهم، interfaces/types، أصناف بـmodifiers، generics، معاملات اختيارية وenums، closures/templates، `as`/`!`) + `tests/ts.rs` (مقارنة مع `node`، CLI، JSON diagnostics، MCP) + قسم TypeScript في README + Cargo.toml/Cargo.lock إلى 0.26.0.
+
 ## v0.25.0 (2026-12-30) — واجهة JavaScript: closures وأصناف وتحكم موسّع وJSON
 
 - **closures ودوال أعلى-رتبة**: دوال السهم بقت قيم `JsVal::Fn` (جدول دوال مولّد `__js_dispatch` + `JsClosure { id, env }` بالمتغيرات الحرة الملتقطة)، و`map/filter/reduce/forEach/find/findIndex/some/every/sort(compareFn)` بتاخد arrow أو دالة مسمّاة، و`const f = x => x + offset` و`makeAdder(7)(3)` شغالين.

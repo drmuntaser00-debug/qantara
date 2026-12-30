@@ -1,32 +1,32 @@
 # قنطرة (Qantara)
 
-قنطرة = «جسر». أداة مكتوبة بـ Rust تحوّل كود Python (وكمان JavaScript بنطاق معلن) إلى كود Rust، لنطاق معلن من كل لغة، ومتحققة باختبارات تقارن ناتج التشغيل مع Python وNode.
+قنطرة = «جسر». أداة مكتوبة بـ Rust تحوّل كود Python (وكمان JavaScript وTypeScript بنطاق معلن) إلى كود Rust، لنطاق معلن من كل لغة، ومتحققة باختبارات تقارن ناتج التشغيل مع Python وNode.
 
 ## الحالة
 
-نسخة v0.25.0. فيه **واجهتان أماميتان**:
+نسخة v0.26.0. فيه **واجهتان أماميتان** (JavaScript + TypeScript وPython):
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
-2. **JavaScript (نطاق معلن) → Rust** (من v0.24.0، وموسّعة في v0.25.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط.
+2. **JavaScript (نطاق معلن) → Rust** (من v0.24.0، وموسّعة في v0.25.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. ومن v0.26.0 نفس الواجهة بتقبل **TypeScript** كمان (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
 
-الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن تصريفه بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`. الاختيار بين الواجهتين تلقائي من الامتداد: `.js`/`.mjs` → JavaScript، وأي حاجة تانية (`.py`) → Python، ويمكن تجبر اللغة بـ `--lang js|py`.
+الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن تصريفه بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`. الاختيار بين الواجهتين تلقائي من الامتداد: `.js`/`.mjs` → JavaScript، `.ts`/`.mts` → TypeScript، وأي حاجة تانية (`.py`) → Python، ويمكن تجبر اللغة بـ `--lang js|ts|py`.
 
 ## بنية المشروع
 
 | المسار | المحتوى |
 |---|---|
-| `src/lib.rs` | نقاط الدخول العامة (`convert`, `check`, `convert_file`, `convert_js`, `check_js`) |
+| `src/lib.rs` | نقاط الدخول العامة (`convert`, `check`, `convert_file`, `convert_js`, `check_js`, `convert_ts`, `check_ts`) |
 | `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` | تحليل Python (lexer/parser/AST) |
 | `src/types/` | الأنواع الأساسية (`Ty`, `FuncSig`, ...), جمع البرنامج، استنتاج الأنواع، المكتبات القياسية، الأصناف |
 | `src/codegen/` | توليد Rust: `mod` (`Gen`), `runtime`, `expr`, `stmt`, `func`, `builtins`, `lib_std`, `qval`, `ir_emit` |
 | `src/ir/` | التمثيل الوسيط المكتوب الأنواع: `mod`, `lower`, `opt` (المحسّن) |
 | `src/project.rs`, `src/project_v2.rs`, `src/symtab.rs`, `src/multierror.rs`, `src/cache.rs` | المشاريع متعددة الملفات، جدول الرموز، جمع الأخطاء، الكاش |
 | `src/hoist.rs`, `src/raw.rs`, `src/stdlib2.rs` | الدوال المحلية على IR، بلوك Rust اليدوي، مكتبات إضافية |
-| **`src/js/`** | **واجهة JavaScript**: `ast.rs`, `lexer.rs`, `parser.rs`, `codegen.rs`, `runtime.txt`, `mod.rs` |
+| **`src/js/`** | **واجهة JavaScript/TypeScript**: `ast.rs`, `lexer.rs`, `parser.rs`, `codegen.rs`, `js_emit.rs` (مسح الأنواع لـJavaScript), `runtime.txt`, `mod.rs` |
 | `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
 | `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version |
-| `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript |
-| `fixtures/` و`fixtures_js/` | fixtures للـPython (87) وللـJavaScript (16) |
+| `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript |
+| `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (87) وللـJavaScript (16) وللـTypeScript (8) |
 
 ## الواجهة الثانية: JavaScript
 
@@ -111,6 +111,43 @@
 ### اختبارات JavaScript
 
 `tests/js.rs` بيترجم كل ملفات `fixtures_js/*.js` (16 fixture) لـRust ويصرّفها بـ`rustc` ويشغّلها ويقارن stdout بالبايت مع `node <file>`. لو `node` مش موجود في PATH الاختبار بيتخطى برسالة واضحة بدل ما يفشل. على CI (`ubuntu-latest`) الـNode موجود، فالمقارنة بتشتغل كاملة.
+
+## TypeScript (نطاق معلن) → Rust
+
+من v0.26.0 قنطرة بتقبل ملفات TypeScript (`.ts`/`.mts`، أو `--lang ts`) وبتعيد استخدام نفس واجهة JavaScript بالكامل: الأنواع بتتقرأ وتُتجاهل (type erasure) والكود المولّد Rust مستقل بنفس runtime `JsVal`، فكل ميزات JavaScript الشغالة شغالة في ملفات TS بنفس الشكل. الاختيار تلقائي من الامتداد: `.ts`/`.mts` → TypeScript، و`.js`/`.mjs` → JavaScript، وأي حاجة تانية → Python.
+
+### التشغيل
+
+    qantara app.ts -o app.rs
+    rustc --edition=2021 app.rs -o app && ./app
+    qantara --check app.ts
+    qantara --lang ts - < app.ts
+
+### المدعوم في TypeScript
+
+- **متغيرات بأنواع**: `let x: number = 1;`، `const s: string = "a";`، `let b: boolean;`، و`let x!: number;` (الـ`!` بعد الاسم بتُتجاهل).
+- **دوال وأسهم بأنواع**: أنواع المعاملات وقيمة الرجوع `function f(a: number, b: string): boolean { ... }`، `const g = (n: number): number => n * 2`، ومعاملات اختيارية `b?: string` وباقي معاملات `...rest: number[]`.
+- **interfaces وtype aliases**: `interface X { ... }` (مع `extends`) و`type Y = ...;` بيتقروا ويتجاهلوا بالكامل (مفيش أي كود مولّد منهم).
+- **Generics في الأنواع**: معلمات عامة للدوال والأصناف والأسهم بتُتجاهل: `function id<T>(x: T): T`، `const wrap = <T>(x: T): T => x`، و`Array<number>`/`Map<K, V>` جوه الأنواع.
+- **`as` و`!`**: `x as string` و`obj!.name` بيتجاهلوا (بدون فحص أنواع وقت التشغيل).
+- **أصناف TypeScript**: حقول بأنواع `x: number = 1;` أو بدون قيمة `y: string;`، و`public`/`private`/`protected`/`readonly`/`override`/`abstract` على الحقول والـconstructor والمعاملات بتُتجاهل، و`implements` و`extends` بأنواع عامة، وأنواع رجوع الدوال.
+- **`enum` بسيط**: enums النصوص والأرقام (`enum Color { Red = "R" }`، `enum Level { Low, Mid = 5, High }`) بتتحوّل لـ`const` object (الأرقام بتتسلسل تلقائيًا). القيم لازم تكون نص أو رقم حرفي.
+- **`catch (e: unknown)`** و`for (let i: number = 0; ...)` بأنواع.
+- **`export`**: كلمة `export` (و`export default`) و`export { ... }` بتُتجاهل؛ `import` لسه خارج النطاق.
+- كل حاجة في قسم JavaScript (closures، أصناف، `switch`، `try/catch`، تفكيك، spread، JSON، template literals، إلخ) شغالة في TS زي ما هي.
+
+### القيود
+
+- **بدون فحص أنواع**: الأنواع بتتقرأ وتُتجاهل؛ مفيش type checker ومفيش تشغيل لـ`interface`/`type`.
+- **بدون تحويل غير قابل للمسح**: `namespace`/`module`، decorators، overloads، `abstract` methods المتقدمة، وparameter properties (`constructor(private x: number)`) — الـmodifier بيتجاهل والمتغير لازم يتسند صراحة `this.x = x` جوه الـconstructor.
+- **`enum`**: نصوص وأرقام حرفية فقط؛ مفيش حسابات ولا مراجع لأعضاء تانية، ومفيش reverse mapping للأرقام.
+- **Generics في النداءات** (`foo<number>(x)`) مش مدعومة في التعبيرات، و`for (const x: T of arr)` بأنواع مش مدعومة (اكتبها من غير نوع).
+- **`as const`** بيتجاهل كـ`as` عادي (مش بيغيّر السلوك)، و`import`/`export` من ملفات تانية خارج النطاق.
+- `verify` في MCP: بيصرّف الـRust المولّد ويقارن الناتج مع `node` على نسخة JavaScript بعد مسح الأنواع (ملف مؤقت `prog.js`)؛ لو المسح أو `node` مش متاح بيتخطى المقارنة برسالة واضحة (`node_compare`) بدل ما يفشل.
+
+### اختبارات TypeScript
+
+`fixtures_ts/` فيه 8 fixtures: متغيرات ودوال بأنواع، أسهم بأنواع رجوع، interfaces/types، أصناف بـmodifiers، generics، معاملات اختيارية وenums، closures مع template literals، و`as`/`!`. و`tests/ts.rs` بيترجم كل fixture لـRust ويصرّفه ويشغّله ويقارن stdout بالبايت مع `node` وهو شغال على نسخة `strip_types` (JavaScript نقي)، ولو `node` مش موجود بيتخطى برسالة واضحة. كمان فيه اختبارات CLI (`--check`/stdin/`--lang js|ts`)، تشخيصات JSON، وأدوات MCP.
 
 ## واجهة Python
 
@@ -227,10 +264,19 @@ rustc out.rs -o out && ./out
 - `try/except` مبني على `catch_unwind` حول كتل `try`.
 - غير معالَج بعد: big ints، async/await، decorators مخصصة، closures، أنماط match المتقدمة (التسلسل/الأصناف/القاموس).
 - واجهة JavaScript: راجع «القيود (خارج النطاق)» في قسم JavaScript.
+- واجهة TypeScript: راجع «القيود» في قسم TypeScript.
 
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.26.0
+
+- **واجهة TypeScript** — نفس واجهة JavaScript في `src/js/` بقت تقبل `.ts`/`.mts` و`--lang ts`: قراءة الأنواع وتجاهلها (متغيرات، معاملات، أنواع رجوع، interfaces، type aliases، `as`، `!`، generics في الأنواع، `public/private/readonly`، `implements`، `catch (e: unknown)`)، و`enum` نصي/رقمي بيتحوّل لـ`const` object.
+- **CLI**: اكتشاف `.ts`/`.mts`، و`--lang ts` (شغال مع stdin)، و`--check` و`--json-diagnostics` للـTypeScript.
+- **MCP**: `convert`/`check`/`verify` بقوا يقبلوا ملفات و`lang: "ts"`؛ و`verify` بيقارن مع `node` على نسخة JavaScript بعد مسح الأنواع (`strip_types`) ولو مش ممكن بيتخطى المقارنة بملاحظة `node_compare` واضحة.
+- **`src/js/js_emit.rs`**: مُصدّر JavaScript نقي من الـAST (يستخدمه `strip_types` للاختبارات و`verify`).
+- **اختبارات**: 8 fixtures جديدة في `fixtures_ts/` + `tests/ts.rs` (مقارنة مع `node` على نسخة مسح الأنواع)، وCargo.toml/Cargo.lock إلى 0.26.0.
 
 ## ما الجديد في v0.25.0
 
