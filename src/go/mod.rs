@@ -1,4 +1,4 @@
-//! Go (subset) frontend for Qantara (v0.28.0).
+//! Go (subset) frontend for Qantara (v0.29.0).
 //!
 //! A separate hand-written front end — lexer, parser, AST and a typed
 //! code generator — that lowers a declared subset of Go to standalone Rust
@@ -14,6 +14,7 @@ pub mod codegen4;
 pub mod lexer;
 pub mod parser;
 pub mod parser2;
+pub mod v29;
 
 use std::path::Path;
 

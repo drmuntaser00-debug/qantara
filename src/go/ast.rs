@@ -1,4 +1,4 @@
-//! AST for the Go subset frontend (v0.28.0).
+//! AST for the Go subset frontend (v0.29.0).
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Type {
@@ -7,11 +7,13 @@ pub enum Type {
     Str,
     Bool,
     Rune,
+    Error,
     Slice(Box<Type>),
     Array(Box<Type>, usize),
     Map(Box<Type>, Box<Type>),
     Struct(String),
     Ptr(Box<Type>),
+    Tuple(Vec<Type>),
     Void,
 }
 
@@ -23,17 +25,26 @@ impl Type {
             Type::Str => "String".to_string(),
             Type::Bool => "bool".to_string(),
             Type::Rune => "char".to_string(),
+            Type::Error => "String".to_string(),
             Type::Slice(t) => format!("Vec<{}>", t.rust()),
             Type::Array(t, n) => format!("[{}; {}]", t.rust(), n),
             Type::Map(k, v) => format!("std::collections::HashMap<{}, {}>", k.rust(), v.rust()),
             Type::Struct(n) => n.clone(),
             Type::Ptr(t) => format!("&mut {}", t.rust()),
+            Type::Tuple(ts) => {
+                let parts: Vec<String> = ts.iter().map(|t| t.rust()).collect();
+                format!("({})", parts.join(", "))
+            }
             Type::Void => "()".to_string(),
         }
     }
 
     pub fn is_copy(&self) -> bool {
-        matches!(self, Type::Int | Type::Float | Type::Bool | Type::Rune)
+        match self {
+            Type::Int | Type::Float | Type::Bool | Type::Rune => true,
+            Type::Tuple(ts) => ts.iter().all(|t| t.is_copy()),
+            _ => false,
+        }
     }
 
     pub fn display(&self) -> String {
@@ -43,11 +54,16 @@ impl Type {
             Type::Str => "string".to_string(),
             Type::Bool => "bool".to_string(),
             Type::Rune => "rune".to_string(),
+            Type::Error => "error".to_string(),
             Type::Slice(t) => format!("[]{}", t.display()),
             Type::Array(t, n) => format!("[{}]{}", n, t.display()),
             Type::Map(k, v) => format!("map[{}]{}", k.display(), v.display()),
             Type::Struct(n) => n.clone(),
             Type::Ptr(t) => format!("*{}", t.display()),
+            Type::Tuple(ts) => {
+                let parts: Vec<String> = ts.iter().map(|t| t.display()).collect();
+                format!("({})", parts.join(", "))
+            }
             Type::Void => "void".to_string(),
         }
     }
@@ -129,7 +145,8 @@ pub enum StmtKind {
         cases: Vec<SwitchCase>,
         default: Option<Vec<Stmt>>,
     },
-    Return(Option<Expr>),
+    Return(Vec<Expr>),
+    Defer(Expr),
     Break,
     Continue,
     ExprStmt(Expr),
@@ -164,7 +181,7 @@ pub struct FuncDecl {
     pub name: String,
     pub receiver: Option<(String, Type)>,
     pub params: Vec<Param>,
-    pub ret: Option<Type>,
+    pub rets: Vec<Type>,
     pub body: Vec<Stmt>,
     pub line: usize,
     pub col: usize,
