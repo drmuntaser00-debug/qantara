@@ -1019,17 +1019,16 @@ impl Gen {
             if !should {
                 continue;
             }
-            let mut ty = info.ty.unwrap_or(Ty::QVal);
-            let mut default = if ty == Ty::QVal {
+            let ty = info.ty.unwrap_or(Ty::QVal);
+            let default = if ty == Ty::QVal {
                 Some("qbool(false)".to_string())
             } else {
                 ty.default_rust()
             };
-            if default.is_none() {
-                ty = Ty::QVal;
-                default = Some("qbool(false)".to_string());
-            }
-            let d = default.unwrap();
+            let d = match default {
+                Some(d) => d,
+                None => continue,
+            };
             if ty == Ty::QVal {
                 self.qval.insert(name.clone());
             }
