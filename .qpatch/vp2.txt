@@ -1,0 +1,294 @@
+diff --git a/src/codegen/lib_std.rs b/src/codegen/lib_std.rs
+--- a/src/codegen/lib_std.rs
++++ b/src/codegen/lib_std.rs
+@@ -38,6 +38,7 @@
+             ("string", "hexdigits") => {
+                 Ok("String::from(\"0123456789abcdefABCDEF\")".to_string())
+             }
++            ("re", "IGNORECASE") | ("re", "I") => Ok("2i64".to_string()),
+             _ => Err(format!(
+                 "unsupported attribute '{}' on module '{}'",
+                 symbol, module
+@@ -136,6 +137,63 @@
+                             Ok(format!("({}).ln()", a0.unwrap()))
+                         }
+                     }
++                    "radians" => Ok(format!("({}).to_radians()", a0.ok_or("radians needs an argument")?)),
++                    "degrees" => Ok(format!("({}).to_degrees()", a0.ok_or("degrees needs an argument")?)),
++                    "dist" => {
++                        let t0 = self.expr_ty(&args[0])?;
++                        let t1 = self.expr_ty(&args[1])?;
++                        let to_vec_f64 = |g: &mut Gen, e: &Expr, t: &Ty| -> Result<String, String> {
++                            match t {
++                                Ty::Tuple(ts) => {
++                                    let raw = g.gen_expr(e)?;
++                                    let tmp = g.fresh("__dv");
++                                    let mut items = Vec::new();
++                                    for (i, tt) in ts.iter().enumerate() {
++                                        let acc = format!("({}.{})", tmp, i);
++                                        if *tt == Ty::Bool {
++                                            items.push(format!("((({} as i64)) as f64)", acc));
++                                        } else if *tt == Ty::Int {
++                                            items.push(format!("(({}) as f64)", acc));
++                                        } else {
++                                            items.push(format!("(({}) as f64)", acc));
++                                        }
++                                    }
++                                    Ok(format!(
++                                        "{{ let {} = {}; vec![{}] }}",
++                                        tmp,
++                                        raw,
++                                        items.join(", ")
++                                    ))
++                                }
++                                Ty::List(inner) | Ty::Deque(inner) | Ty::Set(inner) => {
++                                    let raw = g.gen_expr(e)?;
++                                    if **inner == Ty::Bool {
++                                        Ok(format!(
++                                            "({}).iter().map(|__z| ((*__z as i64) as f64)).collect::<Vec<f64>>()",
++                                            raw
++                                        ))
++                                    } else if **inner == Ty::Int {
++                                        Ok(format!(
++                                            "({}).iter().map(|__z| (*__z as f64)).collect::<Vec<f64>>()",
++                                            raw
++                                        ))
++                                    } else {
++                                        Ok(format!(
++                                            "({}).iter().map(|__z| *__z).collect::<Vec<f64>>()",
++                                            raw
++                                        ))
++                                    }
++                                }
++                                _ => Err("math.dist() needs sequences of numbers".to_string()),
++                            }
++                        };
++                        let va = to_vec_f64(self, &args[0], &t0)?;
++                        let vb = to_vec_f64(self, &args[1], &t1)?;
++                        Ok(format!(
++                            "{{ let __da: Vec<f64> = {}; let __db: Vec<f64> = {}; if __da.len() != __db.len() {{ __qraise(\"ValueError\", \"math.dist() arguments must have the same length\".to_string()); }} let mut __s = 0.0f64; for __i in 0..__da.len() {{ let __d = __da[__i] - __db[__i]; __s += __d * __d; }} __s.sqrt() }}",
++                            va, vb
++                        ))
++                    }
+                     _ => Err(format!("math.{}() is not supported", symbol)),
+                 }
+             }
+@@ -305,15 +363,25 @@
+                     let b = self.gen_expr(&args[1])?;
+                     Ok(format!("__qre_findall(&({}), &({}))", a, b))
+                 }
+-                "search" => {
++                "search" | "match" | "fullmatch" => {
+                     let a = self.gen_expr(&args[0])?;
+                     let b = self.gen_expr(&args[1])?;
+-                    Ok(format!("__qre_search(&({}), &({}))", a, b))
++                    let ci = if args.len() == 3 {
++                        let fl = self.gen_expr(&args[2])?;
++                        format!("((({}) & 2i64) != 0)", fl)
++                    } else {
++                        "false".to_string()
++                    };
++                    let f = match symbol {
++                        "search" => "__qre_search_f",
++                        "match" => "__qre_match_start_f",
++                        _ => "__qre_fullmatch_f",
++                    };
++                    Ok(format!("{}(&({}), &({}), {})", f, a, b, ci))
+                 }
+-                "match" => {
++                "escape" => {
+                     let a = self.gen_expr(&args[0])?;
+-                    let b = self.gen_expr(&args[1])?;
+-                    Ok(format!("__qre_match_start(&({}), &({}))", a, b))
++                    Ok(format!("__qre_escape(&({}))", a))
+                 }
+                 "finditer" => {
+                     let a = self.gen_expr(&args[0])?;
+@@ -432,17 +500,82 @@
+                     Ok(out)
+                 }
+                 "product" => {
++                    if args.len() == 1 {
++                        let ta = self.expr_ty(&args[0])?;
++                        let ea = elem_type_of_iter(&ta)
++                            .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
++                        let va = self.to_vec_expr(&args[0], &ta)?;
++                        let r = kwargs
++                            .iter()
++                            .find(|(k, _)| k == "repeat")
++                            .and_then(|(_, v)| match v {
++                                Expr::Int(n) => Some(*n as usize),
++                                _ => None,
++                            })
++                            .unwrap_or(1);
++                        if r < 1 || r > 4 {
++                            return Err(
++                                "itertools.product() repeat must be between 1 and 4".to_string()
++                            );
++                        }
++                        let e = ea.rust();
++                        let mut loops = String::new();
++                        let mut names: Vec<String> = Vec::new();
++                        for k in 0..r {
++                            let vn = format!("__i{}", k);
++                            names.push(vn.clone());
++                            loops.push_str(&format!("for {} in 0..__a.len() {{ ", vn));
++                        }
++                        let items: Vec<String> = names
++                            .iter()
++                            .map(|n| format!("__a[{}].clone()", n))
++                            .collect();
++                        let tuple = if r == 1 {
++                            format!("({},)", items[0])
++                        } else {
++                            format!("({})", items.join(", "))
++                        };
++                        let tuple_ty = if r == 1 {
++                            format!("({},)", e)
++                        } else {
++                            let parts: Vec<String> = vec![e.clone(); r];
++                            format!("({})", parts.join(", "))
++                        };
++                        let close = "} ".repeat(r);
++                        Ok(format!(
++                            "{{ let __a: Vec<{e}> = {va}; let mut __p: Vec<{tt}> = Vec::new(); {loops}__p.push({tuple}); {close}__p }}",
++                            e = e,
++                            va = va,
++                            tt = tuple_ty,
++                            loops = loops,
++                            tuple = tuple,
++                            close = close
++                        ))
++                    } else {
++                        let ta = self.expr_ty(&args[0])?;
++                        let tb = self.expr_ty(&args[1])?;
++                        let ea = elem_type_of_iter(&ta)
++                            .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
++                        let eb = elem_type_of_iter(&tb)
++                            .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
++                        let va = self.to_vec_expr(&args[0], &ta)?;
++                        let vb = self.to_vec_expr(&args[1], &tb)?;
++                        Ok(format!(
++                            "{{ let __a: Vec<{}> = {}; let __b: Vec<{}> = {}; let mut __p: Vec<({}, {})> = Vec::new(); for __x in __a.iter() {{ for __y in __b.iter() {{ __p.push((__x.clone(), __y.clone())); }} }} __p }}",
++                            ea.rust(), va, eb.rust(), vb, ea.rust(), eb.rust()
++                        ))
++                    }
++                }
++                "pairwise" => {
+                     let ta = self.expr_ty(&args[0])?;
+-                    let tb = self.expr_ty(&args[1])?;
+                     let ea = elem_type_of_iter(&ta)
+-                        .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
+-                    let eb = elem_type_of_iter(&tb)
+-                        .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
++                        .ok_or_else(|| "itertools.pairwise() needs an iterable".to_string())?;
+                     let va = self.to_vec_expr(&args[0], &ta)?;
+-                    let vb = self.to_vec_expr(&args[1], &tb)?;
++                    let e = ea.rust();
+                     Ok(format!(
+-                        "{{ let __a: Vec<{}> = {}; let __b: Vec<{}> = {}; let mut __p: Vec<({}, {})> = Vec::new(); for __x in __a.iter() {{ for __y in __b.iter() {{ __p.push((__x.clone(), __y.clone())); }} }} __p }}",
+-                        ea.rust(), va, eb.rust(), vb, ea.rust(), eb.rust()
++                        "{{ let __w: Vec<{e}> = {va}; __w.windows(2).map(|__s| (__s[0].clone(), __s[1].clone())).collect::<Vec<({e}, {e})>>() }}",
++                        e = e,
++                        va = va
+                     ))
+                 }
+                 "combinations" => {
+diff --git a/src/codegen/mod.rs b/src/codegen/mod.rs
+--- a/src/codegen/mod.rs
++++ b/src/codegen/mod.rs
+@@ -176,7 +176,11 @@
+         Err(e) => return Err(vec![e]),
+     };
+     let remapped = crate::stdlib2::remap_imports(&hoisted);
+-    let stmts: &[Stmt] = &remapped;
++    let expanded = match crate::stdlib2::expand_namedtuples(&remapped) {
++        Ok(v) => v,
++        Err(e) => return Err(vec![e]),
++    };
++    let stmts: &[Stmt] = &expanded;
+     let info = match collect_program(stmts) {
+         Ok(i) => i,
+         Err(e) => return Err(vec![e]),
+@@ -241,7 +245,20 @@
+                 continue;
+             }
+             let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+-            let qv = qval::scan_qval_vars(body, &pnames, &HashMap::new(), &g.funcs, &g.classes, &g.modules);
++            let mut penv: HashMap<String, Ty> = HashMap::new();
++            if let Some(sig) = g.funcs.get(name) {
++                for (p, t) in params.iter().zip(sig.params.iter()) {
++                    let pt = if p.vararg {
++                        Ty::List(Box::new(t.clone()))
++                    } else if p.varkw {
++                        Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
++                    } else {
++                        t.clone()
++                    };
++                    penv.insert(p.name.clone(), pt);
++                }
++            }
++            let qv = qval::scan_qval_vars(body, &pnames, &penv, &g.funcs, &g.classes, &g.modules);
+             g.qval = qv;
+             if g.lenient {
+                 g.lenient_top_func(s);
+@@ -645,15 +662,17 @@
+             match slot {
+                 BoundArg::One(e) => {
+                     let t = params[i].clone();
++                    let at = self.expr_ty(e)?;
+                     let code = self.gen_expr(e)?;
+-                    parts.push(self.copy_val(&t, code));
++                    parts.push(self.coerce_value(&t, &at, code, "argument")?);
+                 }
+                 BoundArg::Many(es) => {
+                     let et = params[i].clone();
+                     let mut items: Vec<String> = Vec::new();
+                     for e in es {
++                        let at = self.expr_ty(e)?;
+                         let code = self.gen_expr(e)?;
+-                        items.push(self.copy_val(&et, code));
++                        items.push(self.coerce_value(&et, &at, code, "argument")?);
+                     }
+                     parts.push(format!("vec![{}]", items.join(", ")));
+                 }
+@@ -682,13 +701,14 @@
+     pub(crate) fn gen_args_typed(&mut self, args: &[Expr], tys: &[Ty]) -> Result<Vec<String>, String> {
+         let mut out = Vec::new();
+         for (i, a) in args.iter().enumerate() {
+-            let at = if i < tys.len() {
++            let target = if i < tys.len() {
+                 tys[i].clone()
+             } else {
+                 self.expr_ty(a)?
+             };
++            let actual = self.expr_ty(a)?;
+             let code = self.gen_expr(a)?;
+-            out.push(self.copy_val(&at, code));
++            out.push(self.coerce_value(&target, &actual, code, "argument")?);
+         }
+         Ok(out)
+     }
+diff --git a/src/codegen/qval.rs b/src/codegen/qval.rs
+--- a/src/codegen/qval.rs
++++ b/src/codegen/qval.rs
+@@ -200,6 +200,19 @@
+         }
+     }
+ 
++    pub(crate) fn coerce_value(
++        &self,
++        target: &Ty,
++        actual: &Ty,
++        code: String,
++        what: &str,
++    ) -> Result<String, String> {
++        if *target == Ty::QVal {
++            return self.qval_wrap_value(what, actual, code);
++        }
++        Ok(self.copy_val(target, code))
++    }
++
+     pub(crate) fn qval_bind(&mut self, name: &str, ty: &Ty, raw: String) -> Result<(), String> {
+         let val = self.qval_wrap_value(name, ty, raw)?;
+         if self.declared.contains(name) {
