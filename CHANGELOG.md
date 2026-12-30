@@ -1,5 +1,16 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.29.0 (2026-12-30) — Go: قيم رجوع متعددة وأخطاء وdefer ومكتبات موسّعة
+
+- **قيم رجوع متعددة**: `func f() (int, int)` و`func g() (int, error)` — الدالة بتتحوّل لدالة Rust بترجّع tuple `(i64, i64)` أو `(i64, String)`، و`return a, b` / `return 0, nil` / `return 0, errors.New("msg")` كلها شغالة، و`a, b := f()` و`v, err := g()` و`_, err := g()` و`a, b = f()` بتفكّك الـtuple، و`return f()` بتمرّر كل النتائج.
+- **`error` كنوع**: `error` بيتحوّل لـ`String` والفاضي معناه `nil`: `errors.New` و`fmt.Errorf` بيرجّعوا الرسالة، و`err == nil` / `err != nil` بيبقوا `err.is_empty()` / `!err.is_empty()`، و`err.Error()` بترجّع الرسالة نفسها، وطباعة الخطأ بـ`fmt.Println(err)` بتطبع الرسالة، و`var err error` قيمته الصفرية `nil` (`String::new()`). `strconv.Atoi/ParseInt/ParseFloat` بقت ترجّع `(قيمة, error)` زي Go (بدل bool)، ورسالة الخطأ بنفس صيغة Go (`strconv.Atoi: parsing "x": invalid syntax`).
+- **`defer`**: `defer f(...)` (أو method call) بيتسجّل ويتنفّذ عند خروج الدالة بترتيب LIFO (مع كل `return` وفي آخر الجسم)، مع دعم أكتر من defer. ملاحظة معلنة: المعاملات بتتقيّم وقت الخروج مش وقت جملة `defer`.
+- **مكتبات قياسية إضافية**: استيراد `sort` و`slices` و`os` و`errors` بقى مسموحًا؛ `sort.Ints`/`sort.Strings`/`slices.Sort` (ترتيب في المكان)، `slices.Contains`/`slices.Index`، `strings.LastIndex`/`TrimPrefix`/`TrimSuffix`/`ToTitle`، `strconv.FormatInt` (أساس 2/8/10/16) و`strconv.ParseInt(s, base, 64)` (أساس 0/2/8/10/16)، `math.Mod`/`math.Inf`، `copy(dst, src)` للشرائح، و`os.Args` (بـ`Vec<String>`) و`os.Exit(code)`. و`sort.Slice` مرفوض برسالة صريحة.
+- **تحويلات الأنواع**: `float64(i)`/`int(f)`/`string(r)`/`rune(n)`، و`[]byte(s)` (نص → شريحة بايتات `Vec<i64>`) و`string(bytes)` (شريحة بايتات → نص بـ`from_utf8_lossy`)، مع `b[i] = v` على `[]byte` والمرور `for _, b := range []byte("abc")`.
+- **ترتيب الخرائط الحتمي**: `for k, v := range m` في الـRust المولّد بيزور المفاتيح بترتيب مرتّب (المفاتيح بتتجمّع وتترّب قبل التكرار) عشان الناتج يبقى حتمي؛ Go عشوائي في الترتيب فالمقارنة مع `go run` بتحتاج ترتيب المفاتيح في كود Go نفسه (زي fixture 14).
+- **مرفوض بوضوح لسه**: goroutines (`go`)، القنوات (`chan`)، `select`/`goto`/`fallthrough`، `interface`، الدوال المجهولة (`func(...)`)، `iota`.
+- **اختبارات**: 5 fixtures جديدة في `fixtures_go/` — `12_multireturn_error`، `13_defer`، `14_sort_strings`، `15_conversions`، `16_os` (الإجمالي 16) كلها بتتقارن بالبايت مع `go run`، مع تحديث اختبارات الرفض وإضافة `go_v029_supports_features` في `tests/go.rs`، وتحديث README (قسم Go) وCargo.toml/Cargo.lock إلى 0.29.0.
+
 ## v0.28.0 (2026-12-30) — الواجهة الثالثة: Go (نطاق معلن) → Rust
 
 - **واجهة Go أمامية جديدة بالكامل** في `src/go/` (std فقط، مكتوبة من الصفر): `ast.rs`، `lexer.rs` (بإدخال الفاصلة المنقوطة التلقائية)، `parser.rs`/`parser2.rs`، `codegen.rs`..`codegen4.rs` (توليد Rust بأنواع حقيقية)، `mod.rs`.
