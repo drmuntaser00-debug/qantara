@@ -180,3 +180,5 @@ fn wrong_typed_js_argument_panics_with_target_function_name() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("add"), "panic omitted function name: {}", stderr);
 }
+
+// The tests above intentionally exercise generated binaries, not only emitted Rust text.
