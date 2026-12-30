@@ -1,4 +1,4 @@
-//! Tests for the Go frontend (v0.28.0).
+//! Tests for the Go frontend (v0.29.0).
 //!
 //! Every `fixtures_go/*.go` file is translated to Rust, compiled with rustc,
 //! run, and its stdout compared byte-for-byte with `go run <file>`. When go
@@ -124,20 +124,20 @@ fn go_check_reports_line_and_column() {
 
 #[test]
 fn go_convert_rejects_unsupported_features() {
-    let bad_import = qantara::go::convert("package main\n\nimport \"os\"\n\nfunc main() {}\n").unwrap_err();
+    let bad_import = qantara::go::convert("package main\n\nimport \"net/http\"\n\nfunc main() {}\n").unwrap_err();
     assert!(bad_import.contains("unsupported import"), "got: {}", bad_import);
 
     let pkg = qantara::go::convert("package lib\n\nfunc main() {}\n").unwrap_err();
     assert!(pkg.contains("package main"), "got: {}", pkg);
 
-    let multi = qantara::go::convert("package main\n\nfunc f() (int, error) {\n\treturn 0, nil\n}\n").unwrap_err();
-    assert!(multi.contains("multiple return values"), "got: {}", multi);
+    let chan = qantara::go::convert("package main\n\nfunc main() {\n\tch := make(chan int)\n\t_ = ch\n}\n").unwrap_err();
+    assert!(chan.contains("not supported"), "got: {}", chan);
+
+    let iface = qantara::go::convert("package main\n\nfunc main() {\n\tvar x interface{}\n\t_ = x\n}\n").unwrap_err();
+    assert!(iface.contains("not supported"), "got: {}", iface);
 
     let goroutine = qantara::go::convert("package main\n\nfunc f() {}\n\nfunc main() {\n\tgo f()\n}\n").unwrap_err();
     assert!(goroutine.contains("not supported"), "got: {}", goroutine);
-
-    let defer = qantara::go::convert("package main\n\nfunc main() {\n\tdefer f()\n}\n").unwrap_err();
-    assert!(defer.contains("not supported"), "got: {}", defer);
 
     let verb = qantara::go::convert("package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Printf(\"%x\\n\", 255)\n}\n").unwrap_err();
     assert!(verb.contains("unsupported fmt verb"), "got: {}", verb);
@@ -145,7 +145,18 @@ fn go_convert_rejects_unsupported_features() {
     let unknown = qantara::go::convert("package main\n\nfunc main() {\n\tfoo(1)\n}\n").unwrap_err();
     assert!(unknown.contains("unknown function 'foo'"), "got: {}", unknown);
 
-    assert!(qantara::go::convert("package main\n\nfunc main() {\n\tx := 1\n\ty := nil\n}\n").is_err());
+    let slice_sort = qantara::go::convert("package main\n\nimport \"sort\"\n\nfunc main() {\n\ts := []int{2, 1}\n\tsort.Slice(s, less)\n}\n").unwrap_err();
+    assert!(slice_sort.contains("sort.Slice is not supported"), "got: {}", slice_sort);
+
+    let nil_value = qantara::go::convert("package main\n\nfunc main() {\n\tx := 1\n\ty := nil\n\t_ = x + y\n}\n").unwrap_err();
+    assert!(nil_value.contains("nil"), "got: {}", nil_value);
+
+    let nil_print = qantara::go::convert("package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(nil)\n}\n").unwrap_err();
+    assert!(nil_print.contains("nil"), "got: {}", nil_print);
+
+    let tuple_single = qantara::go::convert("package main\n\nfunc f() (int, int) {\n\treturn 1, 2\n}\n\nfunc main() {\n\tx := f()\n\t_ = x\n}\n").unwrap_err();
+    assert!(tuple_single.contains("multiple return values"), "got: {}", tuple_single);
+
     assert!(qantara::go::convert("package main\n\nvar g int = 1\n\nfunc main() {}\n").is_err());
 }
 
@@ -157,6 +168,31 @@ fn go_v028_supports_features() {
     assert!(qantara::go::convert("package main\n\nimport (\n\t\"fmt\"\n\t\"strconv\"\n\t\"strings\"\n)\n\nfunc main() {\n\tn, _ := strconv.Atoi(\"7\")\n\tfmt.Println(strings.ToUpper(strconv.Itoa(n)))\n}\n").is_ok());
     assert!(qantara::go::convert("package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 3\n\tswitch x {\n\tcase 3:\n\t\tfmt.Println(\"three\")\n\tdefault:\n\t\tfmt.Println(\"other\")\n\t}\n}\n").is_ok());
     assert!(qantara::go::convert("package main\n\nimport \"fmt\"\n\ntype C struct {\n\tN int\n}\n\nfunc (c *C) Inc() {\n\tc.N++\n}\n\nfunc main() {\n\tc := C{}\n\tc.Inc()\n\tfmt.Println(c.N)\n}\n").is_ok());
+}
+
+#[test]
+fn go_v029_supports_features() {
+    let multi = qantara::go::convert("package main\n\nimport \"fmt\"\n\nfunc f() (int, int) {\n\treturn 1, 2\n}\n\nfunc main() {\n\ta, b := f()\n\tfmt.Println(a, b)\n}\n").unwrap();
+    assert!(multi.contains("-> (i64, i64)"), "got: {}", multi);
+
+    let errs = qantara::go::convert("package main\n\nimport (\n\t\"errors\"\n\t\"fmt\"\n)\n\nfunc g(n int) (int, error) {\n\tif n < 0 {\n\t\treturn 0, errors.New(\"neg\")\n\t}\n\treturn n, nil\n}\n\nfunc main() {\n\tv, err := g(3)\n\tif err != nil {\n\t\tfmt.Println(err)\n\t}\n\tfmt.Println(v, err == nil)\n}\n").unwrap();
+    assert!(errs.contains("-> (i64, String)"), "got: {}", errs);
+    assert!(errs.contains(".is_empty()"), "got: {}", errs);
+
+    let defer_src = qantara::go::convert("package main\n\nimport \"fmt\"\n\nfunc main() {\n\tdefer fmt.Println(\"bye\")\n\tfmt.Println(\"hi\")\n}\n").unwrap();
+    let first_print = defer_src.find("hi").unwrap_or(0);
+    let bye = defer_src.rfind("bye").unwrap_or(0);
+    assert!(bye > first_print, "defer should run after the body: {}", defer_src);
+
+    assert!(qantara::go::convert("package main\n\nimport (\n\t\"fmt\"\n\t\"slices\"\n\t\"sort\"\n\t\"strconv\"\n\t\"strings\"\n)\n\nfunc main() {\n\tnums := []int{3, 1}\n\tsort.Ints(nums)\n\tslices.Sort(nums)\n\twords := []string{\"b\", \"a\"}\n\tsort.Strings(words)\n\tfmt.Println(strings.LastIndex(\"abc\", \"b\"), strings.TrimPrefix(\"hi\", \"h\"), strings.TrimSuffix(\"hi\", \"i\"))\n\tv, err := strconv.ParseInt(\"ff\", 16, 64)\n\tfmt.Println(v, err == nil, strconv.FormatInt(v, 16))\n}\n").is_ok());
+
+    let conv = qantara::go::convert("package main\n\nimport \"fmt\"\n\nfunc main() {\n\ts := \"hi\"\n\tb := []byte(s)\n\tb[0] = 104\n\tfmt.Println(string(b), len(b), string(rune(65)))\n}\n").unwrap();
+    assert!(conv.contains("from_utf8_lossy"), "got: {}", conv);
+
+    let copies = qantara::go::convert("package main\n\nimport \"fmt\"\n\nfunc main() {\n\ta := []int{1, 2}\n\tb := make([]int, 2)\n\tn := copy(b, a)\n\tfmt.Println(n, b)\n}\n").unwrap();
+    assert!(copies.contains(".clone()"), "got: {}", copies);
+
+    assert!(qantara::go::convert("package main\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n\nfunc main() {\n\tfmt.Println(len(os.Args) > 0)\n\tos.Exit(0)\n}\n").is_ok());
 }
 
 #[test]
