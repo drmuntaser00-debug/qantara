@@ -517,6 +517,119 @@ struct Unit {
     stmts: Vec<Stmt>,
 }
 
+fn package_base_dir(file: &Path) -> PathBuf {
+    let mut dir = file
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    if dir.as_os_str().is_empty() {
+        dir = PathBuf::from(".");
+    }
+    let start = dir.clone();
+    let mut top = start.clone();
+    loop {
+        if dir.join("__init__.py").is_file() {
+            top = dir
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("."));
+            if top.as_os_str().is_empty() {
+                top = PathBuf::from(".");
+            }
+            dir = top.clone();
+        } else {
+            break;
+        }
+    }
+    if top == start {
+        start
+    } else {
+        top
+    }
+}
+
+fn resolve_relative_module(module: &str, file: &Path, base_dir: &Path) -> Result<String, String> {
+    let dots = module.chars().take_while(|c| *c == '.').count();
+    if dots == 0 {
+        return Ok(module.to_string());
+    }
+    let rest = &module[dots..];
+    let parent = file.parent().unwrap_or_else(|| Path::new("."));
+    let rel = parent.strip_prefix(base_dir).unwrap_or(Path::new(""));
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| c.as_os_str().to_str().map(|s| s.to_string()))
+        .filter(|s| s != ".")
+        .collect();
+    let up = dots - 1;
+    if up > parts.len() {
+        return Err(format!(
+            "relative import '{}' goes beyond the top-level package",
+            module
+        ));
+    }
+    let kept = &parts[..parts.len() - up];
+    let mut out = kept.join(".");
+    if !rest.is_empty() {
+        if !out.is_empty() {
+            out.push('.');
+        }
+        out.push_str(rest);
+    }
+    if out.is_empty() {
+        return Ok(module.to_string());
+    }
+    Ok(out)
+}
+
+fn normalize_relative_stmts(stmts: &mut Vec<Stmt>, file: &Path, base_dir: &Path) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::FromImport { module, .. } if module.starts_with('.') => {
+                if let Ok(m) = resolve_relative_module(module, file, base_dir) {
+                    *module = m;
+                }
+            }
+            Stmt::If { body, orelse, .. } => {
+                normalize_relative_stmts(body, file, base_dir);
+                normalize_relative_stmts(orelse, file, base_dir);
+            }
+            Stmt::While { body, .. }
+            | Stmt::ForRange { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::With { body, .. } => normalize_relative_stmts(body, file, base_dir),
+            Stmt::FuncDef { body, .. } => normalize_relative_stmts(body, file, base_dir),
+            Stmt::ClassDef { body, .. } => normalize_relative_stmts(body, file, base_dir),
+            Stmt::Try { body, handlers, orelse, finally } => {
+                normalize_relative_stmts(body, file, base_dir);
+                for h in handlers {
+                    normalize_relative_stmts(&mut h.body, file, base_dir);
+                }
+                normalize_relative_stmts(orelse, file, base_dir);
+                normalize_relative_stmts(finally, file, base_dir);
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases {
+                    normalize_relative_stmts(&mut c.body, file, base_dir);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn strip_local_imports(stmts: &mut Vec<Stmt>, base_dir: &Path) {
+    stmts.retain(|s| match s {
+        Stmt::Import { module, .. } => {
+            !(module.starts_with('.') || local_file(base_dir, module).is_some())
+        }
+        Stmt::FromImport { module, .. } => {
+            !(module.starts_with('.') || local_file(base_dir, module).is_some())
+        }
+        _ => true,
+    });
+}
+
 fn local_file(base_dir: &Path, module: &str) -> Option<PathBuf> {
     if is_stdlib(module) {
         return None;
@@ -540,8 +653,13 @@ fn local_file(base_dir: &Path, module: &str) -> Option<PathBuf> {
     None
 }
 
-fn parse_source_multi(src: &str, path: &Path, max_errors: usize) -> Result<Vec<Stmt>, Vec<String>> {
-    match crate::multierror::parse_module_multi_opts(src, max_errors) {
+fn parse_source_multi(
+    src: &str,
+    path: &Path,
+    max_errors: usize,
+    lenient: bool,
+) -> Result<Vec<Stmt>, Vec<String>> {
+    match crate::multierror::parse_module_multi_opts_lenient(src, max_errors, lenient) {
         Ok(stmts) => Ok(stmts),
         Err(errs) => Err(errs
             .into_iter()
@@ -737,13 +855,22 @@ pub fn convert_project_opts(
     path: &Path,
     opts: &Options,
 ) -> Result<Vec<Stmt>, Vec<String>> {
-    let main_stmts = parse_source_multi(source, path, opts.max_errors)?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let base_dir = if base_dir.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        base_dir
-    };
+    let mut main_stmts = parse_source_multi(source, path, opts.max_errors, opts.lenient)?;
+    let base_dir_buf = package_base_dir(path);
+    let base_dir = base_dir_buf.as_path();
+    normalize_relative_stmts(&mut main_stmts, path, base_dir);
+    if opts.standalone {
+        strip_local_imports(&mut main_stmts, base_dir);
+        let unit = Unit {
+            path: "__main__".to_string(),
+            canonical: "__main__".to_string(),
+            file: path.to_path_buf(),
+            src: source.to_string(),
+            stmts: main_stmts,
+        };
+        let empty = SymTab::new();
+        return transform_unit(&unit, true, &empty).map_err(|e| vec![e]);
+    }
     let jobs = opts.jobs.max(1);
     let mut symtab = SymTab::new();
     let mut units: Vec<Unit> = vec![Unit {
@@ -800,7 +927,7 @@ pub fn convert_project_opts(
         }
         let max_errors = opts.max_errors;
         let parsed = parallel_map(&files, jobs, |_i, f| {
-            parse_source_multi(&f.2, &f.1, max_errors)
+            parse_source_multi(&f.2, &f.1, max_errors, opts.lenient)
         });
         let mut errs: Vec<String> = Vec::new();
         for r in &parsed {
@@ -818,6 +945,8 @@ pub fn convert_project_opts(
                 Err(_) => Vec::new(),
             };
             let idx = units.len();
+            let mut stmts = stmts;
+            normalize_relative_stmts(&mut stmts, &file, base_dir);
             units.push(Unit {
                 path: name.clone(),
                 canonical: canon_module(&name),

@@ -40,6 +40,9 @@ pub struct Options {
     /// Lenient mode: emit a panicking stub for functions/methods that fail
     /// translation and print a warning (E010) instead of refusing the file.
     pub lenient: bool,
+    /// Project mode: every source file is translated on its own (local
+    /// imports are not merged into the module).
+    pub standalone: bool,
 }
 
 impl Options {
@@ -66,6 +69,7 @@ impl Options {
             optimize: true,
             max_errors: 20,
             lenient,
+            standalone: false,
         }
     }
 }

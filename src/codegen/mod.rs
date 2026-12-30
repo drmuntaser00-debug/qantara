@@ -3,7 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
 use crate::types::{
     bind_call, collect_program, BoundArg, BoundCall, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
-    stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
+    stmts_have_yield, is_builtin_exception, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
+    SUPPORTED_MODULES,
 };
 
 mod builtins;
@@ -180,7 +181,65 @@ pub fn generate_collect_full(
         Ok(v) => v,
         Err(e) => return Err(vec![e]),
     };
-    let stmts: &[Stmt] = &expanded;
+    let filtered_storage: Vec<Stmt>;
+    let stmts: &[Stmt] = if lenient {
+        let mut v = expanded.clone();
+        v.retain(|s| match s {
+            Stmt::Import { module, .. } => {
+                if SUPPORTED_MODULES.contains(&module.as_str()) {
+                    true
+                } else {
+                    eprintln!(
+                        "{}: warning[E010]: unsupported import '{}' skipped",
+                        label, module
+                    );
+                    false
+                }
+            }
+            Stmt::FromImport { module, .. } => {
+                if module == "__future__" || SUPPORTED_MODULES.contains(&module.as_str()) {
+                    true
+                } else {
+                    eprintln!(
+                        "{}: warning[E010]: unsupported import '{}' skipped",
+                        label, module
+                    );
+                    false
+                }
+            }
+            _ => true,
+        });
+        let class_names: HashSet<String> = v
+            .iter()
+            .filter_map(|s| match s {
+                Stmt::ClassDef { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        for s in &mut v {
+            let mut clear_base = false;
+            if let Stmt::ClassDef { name, base, .. } = &*s {
+                if let Some(b) = base.clone() {
+                    if !class_names.contains(&b) && !is_builtin_exception(&b) {
+                        eprintln!(
+                            "{}: warning[E010]: class '{}' base '{}' is not available; treated as no base",
+                            label, name, b
+                        );
+                        clear_base = true;
+                    }
+                }
+            }
+            if clear_base {
+                if let Stmt::ClassDef { base, .. } = s {
+                    *base = None;
+                }
+            }
+        }
+        filtered_storage = v;
+        &filtered_storage
+    } else {
+        &expanded
+    };
     let info = match collect_program(stmts) {
         Ok(i) => i,
         Err(e) => return Err(vec![e]),
@@ -294,18 +353,44 @@ pub fn generate_collect_full(
         g.line("std::panic::set_hook(Box::new(|_| {}));");
     }
     for s in stmts {
-        if g.errors.len() >= g.max_errors {
+        if !lenient && g.errors.len() >= g.max_errors {
             break;
         }
         match s {
             Stmt::FuncDef { .. } | Stmt::ClassDef { .. } | Stmt::Import { .. }
             | Stmt::FromImport { .. } => {}
             _ => {
-                g.try_stmt(s);
+                if lenient {
+                    let saved_out = g.out.len();
+                    let saved_env = g.env.clone();
+                    let saved_decl = g.declared.clone();
+                    let saved_exc = g.exc_stack.clone();
+                    let saved_qv = g.qval.clone();
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        g.gen_stmt(s)
+                    }));
+                    let failed = match res {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some(e),
+                        Err(_) => Some(
+                            "internal codegen error while translating this statement".to_string(),
+                        ),
+                    };
+                    if let Some(e) = failed {
+                        g.out.truncate(saved_out);
+                        g.env = saved_env;
+                        g.declared = saved_decl;
+                        g.exc_stack = saved_exc;
+                        g.qval = saved_qv;
+                        g.warnings.push(format!("skipped top-level statement: {}", e));
+                    }
+                } else {
+                    g.try_stmt(s);
+                }
             }
         }
     }
-    if !g.errors.is_empty() {
+    if !lenient && !g.errors.is_empty() {
         return Err(std::mem::take(&mut g.errors));
     }
     g.out.push_str("}\n");

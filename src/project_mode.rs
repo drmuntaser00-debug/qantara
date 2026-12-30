@@ -516,7 +516,9 @@ pub fn build_project(
         let lang_dir = src_root.join(ld);
         let module_file = lang_dir.join(format!("{}.rs", ident));
 
-        match crate::convert_file_opts(&source, &abs, opts) {
+        let mut fopts = opts.clone();
+        fopts.standalone = true;
+        match crate::convert_file_opts(&source, &abs, &fopts) {
             Ok(rust) => {
                 let has_entry = source_has_entry(&source, lang);
                 let code = match rewrite_entry(&rust) {

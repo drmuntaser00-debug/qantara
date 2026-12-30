@@ -18,6 +18,14 @@ pub fn parse_module_multi(source: &str) -> Result<Vec<Stmt>, Vec<String>> {
 }
 
 pub fn parse_module_multi_opts(source: &str, max_errors: usize) -> Result<Vec<Stmt>, Vec<String>> {
+    parse_module_multi_opts_lenient(source, max_errors, false)
+}
+
+pub fn parse_module_multi_opts_lenient(
+    source: &str,
+    max_errors: usize,
+    lenient: bool,
+) -> Result<Vec<Stmt>, Vec<String>> {
     let max_errors = max_errors.max(1);
     let (toks, spans) = match lexer::tokenize_with_spans(source) {
         Ok(x) => x,
@@ -26,6 +34,7 @@ pub fn parse_module_multi_opts(source: &str, max_errors: usize) -> Result<Vec<St
     let lines: Vec<usize> = spans.iter().map(|(l, _)| *l).collect();
     let cols: Vec<usize> = spans.iter().map(|(_, c)| *c).collect();
     let mut whole = Parser::with_spans(toks.clone(), lines.clone(), cols.clone());
+    whole.lenient = lenient;
     match whole.parse_module() {
         Ok(stmts) => return Ok(stmts),
         Err(first_err) => {
@@ -44,6 +53,7 @@ pub fn parse_module_multi_opts(source: &str, max_errors: usize) -> Result<Vec<St
                     col_no = *c;
                 }
                 let mut p = Parser::with_spans(seg_toks, seg_lines, seg_cols);
+                p.lenient = lenient;
                 if let Err(e) = p.parse_module() {
                     let msg = if e.starts_with("line ") {
                         e

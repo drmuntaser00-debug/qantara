@@ -567,8 +567,16 @@ impl Gen {
                 self.line(&format!("{}.push({});", buf, val));
                 Ok(())
             }
-            Stmt::AnnAssign { .. } => {
-                Err("annotated assignment is only supported inside @dataclass classes".to_string())
+            Stmt::AnnAssign { name, default, .. } => {
+                if let Some(val) = default {
+                    let a = Stmt::Assign {
+                        name: name.clone(),
+                        value: val.clone(),
+                    };
+                    self.gen_stmt_legacy(&a)
+                } else {
+                    Ok(())
+                }
             }
             Stmt::ClassDef { .. } => Err("classes can only be defined at module top level".to_string()),
             Stmt::Import { .. } | Stmt::FromImport { .. } => {

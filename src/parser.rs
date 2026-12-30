@@ -6,21 +6,22 @@ pub struct Parser {
     lines: Vec<usize>,
     cols: Vec<usize>,
     pos: usize,
+    pub lenient: bool,
 }
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
         let n = toks.len();
-        Parser { toks, lines: vec![0; n], cols: vec![0; n], pos: 0 }
+        Parser { toks, lines: vec![0; n], cols: vec![0; n], pos: 0, lenient: false }
     }
 
     pub fn with_lines(toks: Vec<Token>, lines: Vec<usize>) -> Self {
         let n = toks.len();
-        Parser { toks, lines, cols: vec![0; n], pos: 0 }
+        Parser { toks, lines, cols: vec![0; n], pos: 0, lenient: false }
     }
 
     pub fn with_spans(toks: Vec<Token>, lines: Vec<usize>, cols: Vec<usize>) -> Self {
-        Parser { toks, lines, cols, pos: 0 }
+        Parser { toks, lines, cols, pos: 0, lenient: false }
     }
 
     pub fn parse_module(&mut self) -> Result<Vec<Stmt>, String> {
@@ -666,7 +667,7 @@ impl Parser {
                 if self.at(&Token::LParen) {
                     self.next();
                     if !self.at(&Token::RParen) {
-                        let b = self.expect_name()?;
+                        let b = self.parse_dotted_name()?;
                         if self.at(&Token::Comma) {
                             return Err(
                                 "multiple inheritance is not supported; only a single base class is allowed"
@@ -770,28 +771,71 @@ impl Parser {
             }
             Token::KwFrom => {
                 self.next();
-                let module = self.parse_dotted_name()?;
+                let mut level = 0usize;
+                while self.at(&Token::Dot) {
+                    self.next();
+                    level += 1;
+                }
+                let mut module = if matches!(self.peek(), Token::Name(_)) {
+                    self.parse_dotted_name()?
+                } else {
+                    String::new()
+                };
+                if level == 0 && module.is_empty() {
+                    return Err(self.pos_err("expected a module name after from".to_string()));
+                }
+                if level > 0 {
+                    let mut pref = ".".repeat(level);
+                    pref.push_str(&module);
+                    module = pref;
+                }
                 self.expect(&Token::KwImport)?;
+                let parenthesized = if self.at(&Token::LParen) {
+                    self.next();
+                    true
+                } else {
+                    false
+                };
                 let mut names = Vec::new();
                 loop {
-                    let n = self.expect_name()?;
-                    let alias = if self.at(&Token::KwAs) {
+                    if parenthesized && self.at(&Token::RParen) {
+                        break;
+                    }
+                    if self.at(&Token::Newline) {
+                        break;
+                    }
+                    if self.at(&Token::Star) {
                         self.next();
-                        Some(self.expect_name()?)
+                        names.push(("*".to_string(), None));
                     } else {
-                        None
-                    };
-                    names.push((n, alias));
+                        let n = self.expect_name()?;
+                        let alias = if self.at(&Token::KwAs) {
+                            self.next();
+                            Some(self.expect_name()?)
+                        } else {
+                            None
+                        };
+                        names.push((n, alias));
+                    }
                     if self.at(&Token::Comma) {
                         self.next();
-                        if self.at(&Token::Newline) {
+                        if parenthesized && self.at(&Token::RParen) {
+                            break;
+                        }
+                        if !parenthesized && self.at(&Token::Newline) {
                             break;
                         }
                     } else {
                         break;
                     }
                 }
+                if parenthesized {
+                    self.expect(&Token::RParen)?;
+                }
                 self.expect(&Token::Newline)?;
+                if module == "__future__" {
+                    return Ok(Stmt::Pass);
+                }
                 Ok(Stmt::FromImport { module, names })
             }
             Token::KwTry => {
@@ -810,15 +854,24 @@ impl Parser {
                         }
                         let e = self.parse_expr()?;
                         match e {
-                            Expr::Name(n) => kinds.push(n),
+                            Expr::Name(_) | Expr::Attr { .. } => {
+                                if let Some(n) = expr_dotted_name(&e) {
+                                    kinds.push(n);
+                                } else {
+                                    return Err(
+                                        "except clause only supports exception type names"
+                                            .to_string(),
+                                    );
+                                }
+                            }
                             Expr::Tuple(items) => {
                                 if items.is_empty() {
                                     return Err("except () is not valid".to_string());
                                 }
                                 for it in items {
-                                    match it {
-                                        Expr::Name(n) => kinds.push(n),
-                                        _ => {
+                                    match expr_dotted_name(&it) {
+                                        Some(n) => kinds.push(n),
+                                        None => {
                                             return Err(
                                                 "except tuple must contain exception type names"
                                                     .to_string(),
@@ -895,12 +948,39 @@ impl Parser {
                 let kind = self.parse_dotted_name()?;
                 let msg = if self.at(&Token::LParen) {
                     self.next();
-                    let mut m = None;
-                    if !self.at(&Token::RParen) {
-                        m = Some(self.parse_expr()?);
+                    let mut args: Vec<Expr> = Vec::new();
+                    while !self.at(&Token::RParen) {
+                        if let Token::Name(n) = self.peek().clone() {
+                            if self.peek_at(1) == &Token::Assign {
+                                self.next();
+                                self.next();
+                                args.push(self.parse_expr()?);
+                                if self.at(&Token::Comma) {
+                                    self.next();
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        if self.at(&Token::Star) || self.at(&Token::Pow) {
+                            self.next();
+                        }
+                        args.push(self.parse_expr()?);
+                        if self.at(&Token::Comma) {
+                            self.next();
+                            if self.at(&Token::RParen) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
                     }
                     self.expect(&Token::RParen)?;
-                    m
+                    match args.len() {
+                        0 => None,
+                        1 => Some(args.remove(0)),
+                        _ => Some(Expr::Tuple(args)),
+                    }
                 } else {
                     None
                 };
@@ -915,7 +995,7 @@ impl Parser {
                 if self.at(&Token::Newline) {
                     return Err("yield needs a value (bare yield is not supported)".to_string());
                 }
-                let e = self.parse_expr()?;
+                let e = self.parse_assign_rhs()?;
                 self.expect(&Token::Newline)?;
                 Ok(Stmt::Yield(e))
             }
@@ -963,7 +1043,27 @@ impl Parser {
                 if self.peek_at(1) == &Token::Colon {
                     let name = self.expect_name()?;
                     self.expect(&Token::Colon)?;
-                    let annot = self.parse_dotted_name()?;
+                    let annot = if matches!(self.peek(), Token::Name(_)) {
+                        let save = self.pos;
+                        let mut simple = self.parse_dotted_name()?;
+                        if matches!(
+                            self.peek(),
+                            Token::LBracket
+                                | Token::LParen
+                                | Token::Pipe
+                                | Token::Star
+                                | Token::Comma
+                                | Token::Dot
+                        ) {
+                            self.pos = save;
+                            self.skip_annotation()?;
+                            simple = String::new();
+                        }
+                        simple
+                    } else {
+                        self.skip_annotation()?;
+                        String::new()
+                    };
                     let default = if self.at(&Token::Assign) {
                         self.next();
                         Some(self.parse_assign_rhs()?)
@@ -1732,6 +1832,19 @@ fn parse_fstring(content: &str) -> Result<Expr, String> {
         parts.push(FStrPart::Lit(lit));
     }
     Ok(Expr::FStr(parts))
+}
+
+fn expr_dotted_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Name(n) => Some(n.clone()),
+        Expr::Attr { obj, name } => {
+            let mut p = expr_dotted_name(obj)?;
+            p.push('.');
+            p.push_str(name);
+            Some(p)
+        }
+        _ => None,
+    }
 }
 
 fn parser_pattern_has_capture(p: &Pattern) -> bool {
