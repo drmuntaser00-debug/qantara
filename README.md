@@ -537,3 +537,41 @@ AGPL-3.0 (راجع ملف LICENSE).
 - **JS/TS**: `export` بيتشال تلقائيًا في وضع المشروع، و`import { f } from './a.js'` بتربط بـ`__f_N` في الموديول الهدف مع runtime مشترك `src/js/rt.rs` أو `src/ts/rt.rs`؛ `require`/`import * as ns` وdefault export لسه `stub` معلنة. الدوال اللي بتعتمد على متغيرات عليا مش بتترّبط.
 - **report.json**: `"links": [{"from_file","to_file","symbol","status":"linked"|"stub","reason"}]`، وأي استيراد غير محلول بيطلع تحذير على stderr.
 - **ترتيب التشغيل**: `__qantara_entry` لموديولات بايثون بتتنادى بترتيب الاعتماد (المستورَد الأول)، وغيرها بترتيب المسار.
+
+## النداءات بين اللغات (v0.37.0)
+
+وضع المشروع (`qantara build`) بقى بيربط الدوال بين اللغات في نفس الـcrate، مش بس بين ملفات نفس اللغة. الأنواع المسموحة في التوقيع هي البدائيات بس: `int`/`float`/`str`/`bool` في Python، `number`/`string`/`boolean` في JS/TS، و`int`/`float64`/`string`/`bool` في Go. أي توقيع فيه `list` أو `dict` أو كائن أو غيرها بيتسجل `stub` في `report.json` بسبب `cross-language non-primitive signature` من غير ما يوقف الترجمة.
+
+الاتجاهات المدعومة:
+- **JS/TS ← Python**: `import { add } from './a.py'` بينده دالة Python اللي في `a.py` من خلال adapter بيحوّل `JsVal` للبدائيات والعكس؛ رقم عشري مش صحيح أو قيمة غلط أو `null`/`undefined` بتعمل panic باسم الدالة.
+- **Python ← JS/TS**: `from mod import double` بيدوّر على `mod.py` الأول، وبعدها `mod.js`/`mod.ts`؛ لو الاتنين موجودين بيتسجل `stub` بسبب `ambiguous cross-language import`. النداء بيروح لـdispatch الـJS مع تحويل للبدائيات.
+- **Go ← Python**: تعليق `// qantara:python "./a.py"` فوق الملف بيخلي دوال Python العلوية قابلة للنداء من Go كأنها دوال Go عادية بنفس البدائيات.
+
+مثال:
+```python
+# a.py
+def add(a: int, b: int) -> int:
+    return a + b
+```
+```js
+// b.js
+import { add } from './a.py';
+console.log(add(10, 20)); // 30
+```
+```python
+# main.py
+from mod import double
+print(double(21)) # 42
+```
+```go
+// main.go
+package main
+import "fmt"
+// qantara:python "./a.py"
+func main() { fmt.Println(add(20, 22)) } // 42
+```
+
+تقرير `report.json` بقى كل عنصر في `links` فيه `from_lang` و`to_lang` جنب `from_file`/`to_file`/`symbol`/`status`/`reason`.
+
+الحدود: البدائيات فقط؛ الدوال اللي فيها defaults أو `*args`/`**kwargs` أو ترجع أكتر من قيمة أو تستخدم متغيرات علوية متغيرة (في JS) بتبقى stubs. النداءات بين اللغات متزامنة (بدون async) وبتشتغل داخل نفس الـcrate الـstd-only.
+

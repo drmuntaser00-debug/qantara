@@ -1,5 +1,13 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.37.0 — نداءات بين اللغات في وضع المشروع (2026-12-30)
+
+- ربط JS/TS بدوال Python: `import { f } from './a.py'` مع adapter يحوّل `JsVal` ↔ البدائيات ويعمل panic باسم الدالة عند نوع غلط أو `null`/`undefined`.
+- ربط Python بدوال JS/TS: `from mod import f` يدوّر على `mod.py` ثم `mod.js`/`mod.ts`، والحالة المزدوجة تبقى stub بسبب `ambiguous cross-language import`.
+- ربط Go بدوال Python عبر `// qantara:python "./a.py"`.
+- `report.json` أضاف `from_lang` و`to_lang` لكل رابط، والتوقيعات غير البدائية أو الدوال غير المدعومة تتسجل stub بسبب `cross-language non-primitive signature` من غير أخطاء ترجمة.
+- 5 اختبارات تكامل جديدة في `tests/project_cross.rs` (الإجمالي 161 اختبار) — كلها خضراء.
+
 ## v0.36.0 (2026-12-30) — ربط الموديولات في وضع المشروع
 
 - **ربط بايثون في `qantara build`**: `from .a import f` و`import a` بقوا نداء حقيقي على `crate::py::a::f(...)` والدوال في الموديول الهدف بقت `pub fn`؛ جدول رموز على مستوى المشروع (`src/project_links.rs`) بيحل الاستيرادات النسبية والحِزم، والدوال اللي فيها defaults/*args/**kwargs أو أنواع رجوع مركّبة أو مترجمة كـstub بتتسجل `stub` بسبب واضح. كلاسات وثوابت بايثون المستوردة بين الملفات لسه `stub` معلنة. ترتيب `__qantara_entry` للبايثون بقى بترتيب الاعتماد (المستورَد قبل المستورِد) مع رجوع لترتيب المسار عند الحلقات.
