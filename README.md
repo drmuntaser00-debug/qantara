@@ -4,11 +4,11 @@
 
 ## الحالة
 
-نسخة v0.28.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.29.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
-3. **Go (نطاق معلن) → Rust** (من v0.28.0، في `src/go/`): lexer وparser وAST وcodegen مكتوبين من الصفر، وبما إن Go ذات أنواع ثابتة فالكود المولّد يستخدم **أنواع Rust حقيقية** (`int -> i64`، `string -> String`، `[]T -> Vec<T>`، `map[K]V -> HashMap`، `struct` → struct)، ومساعدات طباعة `GoStr` تطبع الشرائح والمصفوفات بنفس شكل Go (`[1 2 3]`).
+3. **Go (نطاق معلن) → Rust** (من v0.28.0، وموسّعة في v0.29.0، في `src/go/`): lexer وparser وAST وcodegen مكتوبين من الصفر، وبما إن Go ذات أنواع ثابتة فالكود المولّد يستخدم **أنواع Rust حقيقية** (`int -> i64`، `string -> String`، `[]T -> Vec<T>`، `map[K]V -> HashMap`، `struct` → struct)، ومساعدات طباعة `GoStr` تطبع الشرائح والمصفوفات بنفس شكل Go (`[1 2 3]`). ومن v0.29.0 بيدعم قيم الرجوع المتعددة و`error` و`defer` ومكتبات إضافية.
 
 الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن تصريفه بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`. الاختيار بين الواجهات تلقائي من الامتداد: `.js`/`.mjs` → JavaScript، `.ts`/`.mts` → TypeScript، `.go` → Go، وأي حاجة تانية (`.py`) → Python، ويمكن تجبر اللغة بـ `--lang js|ts|go|py`.
 
@@ -24,11 +24,11 @@
 | `src/project.rs`, `src/project_v2.rs`, `src/symtab.rs`, `src/multierror.rs`, `src/cache.rs` | المشاريع متعددة الملفات، جدول الرموز، جمع الأخطاء، الكاش |
 | `src/hoist.rs`, `src/raw.rs`, `src/stdlib2.rs` | الدوال المحلية على IR، بلوك Rust اليدوي، مكتبات إضافية |
 | **`src/js/`** | **واجهة JavaScript/TypeScript**: `ast.rs`, `lexer.rs`, `parser.rs`, `codegen.rs`, `js_emit.rs` (مسح الأنواع لـJavaScript), `runtime.txt`, `mod.rs` |
-| **`src/go/`** | **واجهة Go**: `ast.rs`, `lexer.rs` (فاصلة منقوطة تلقائية), `parser.rs`/`parser2.rs`, `codegen.rs`..`codegen4.rs` (Rust بأنواع حقيقية), `mod.rs` |
+| **`src/go/`** | **واجهة Go**: `ast.rs`, `lexer.rs` (فاصلة منقوطة تلقائية), `parser.rs`/`parser2.rs`, `codegen.rs`..`codegen4.rs` (Rust بأنواع حقيقية), `v29.rs` (قيم رجوع متعددة و`error` و`defer` وتحويلات), `mod.rs` |
 | `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
 | `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version |
 | `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo |
-| `fixtures_go/` | fixtures للـGo (11) |
+| `fixtures_go/` | fixtures للـGo (16) |
 | `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (87) وللـJavaScript (22) وللـTypeScript (10) |
 
 ## الواجهة الثالثة: Go
@@ -46,16 +46,21 @@
 
 | المجال | المدعوم |
 |---|---|
-| الملف والاستيراد | `package main` (غيره مرفوض)، `import "fmt"` و`"strings"` و`"strconv"` و`"math"` (أي استيراد تاني برسالة واضحة)، والصيغة المجمّعة `import ( ... )` |
-| الدوال | `func main()` ودوال تانية بعدد معاملات وقيمة رجوع واحدة، المعاملات المتجمعة `a, b int`، والاستدعاء الذاتي؛ تعدد قيم الرجوع `(int, error)` مرفوض برسالة صريحة |
-| المتغيرات والثوابت | `var x int = 1`، `var x = 1`، `var x, y int`، `:=`، `const` (بما فيها كتل `const (...)`) |
-| الأنواع | `int`, `int64`, `int32`, `float64`, `string`, `bool`, `rune`، `[]T`، `[N]T`، `map[K]V`، `struct` |
+| الملف والاستيراد | `package main` (غيره مرفوض)، `import "fmt"` و`"strings"` و`"strconv"` و`"math"` و`"sort"` و`"slices"` و`"os"` و`"errors"` (أي استيراد تاني برسالة واضحة)، والصيغة المجمّعة `import ( ... )` |
+| الدوال | `func main()` ودوال تانية، المعاملات المتجمعة `a, b int`، والاستدعاء الذاتي؛ **قيم رجوع متعددة** `func f() (int, int)` و`func g() (int, error)`، و`return a, b` و`return 0, nil` و`return 0, errors.New("msg")` و`return f()` |
+| `error` و`nil` | `error` بيتحوّل لـ`String` والفاضي معناه `nil`: `errors.New`/`fmt.Errorf`، `err == nil`/`err != nil`، `err.Error()`، `var err error`، و`fmt.Println(err)` بيطبع الرسالة |
+| `defer` | `defer f(...)` أو `defer x.Method(...)` بيتنفّذ عند خروج الدالة بترتيب LIFO (مع كل `return` وفي آخر الجسم) |
+| المتغيرات والثوابت | `var x int = 1`، `var x = 1`، `var x, y int`، `:=` (بما فيه `a, b := f()` و`v, err := g()` و`_, err := g()`)، `= ` متعدد، `const` (بما فيها كتل `const (...)`) |
+| الأنواع | `int`, `int64`, `int32`, `float64`, `string`, `bool`, `rune`, `byte`, `error`، `[]T`، `[N]T`، `map[K]V`، `struct` |
 | الحرفيّات | أرقام عشرية/hex `0x`/ثنائية/ثمانية، أعداد عائمة، نصوص `"..."` واسترنجات خامة `` `...` ``، `'a'`، `true/false` |
-| التحكم | `if/else if/else` مع init، `for` (بثلاثة أجزاء / شرط / لانهائي) و`for range` على الشرائح والمصفوفات والخرائط، `switch` بقيمة أو مختلفة (tagless) مع `case` متعدد و`default` وinit، `break`/`continue`، `return` |
-| الشرائح والمصفوفات | `[]int{1, 2}`، `[3]int{7, 8, 9}`، `append` (بما فيه `append(s, other...)`)، `len`، `make([]T, n)`، الفهرسة والإسناد، والتقطيع `x[a:b]`/`x[:b]`/`x[a:]` |
-| الخرائط | `map[string]int{...}`، `make(map[K]V)`، `m[k]` (بترجع القيمة الصفرية لو مش موجودة)، `m[k] = v`، `m[k] += v`، `delete(m, k)`، `v, ok := m[k]`، `for k, v := range m` |
-| النصوص | `+`، `len`، `s[i]` (بايت)، التقطيع، و`strings.ToUpper/ToLower/Contains/HasPrefix/HasSuffix/Split/Join/TrimSpace/Index/ReplaceAll/Repeat/Count/Fields` |
-| strconv وmath | `strconv.Itoa`، `Quote`، `FormatFloat(.., 'f', ..)`؛ و`Atoi`/`ParseFloat` بصيغة القيمتين `n, _ := strconv.Atoi(s)`؛ و`math.Sqrt/Abs/Floor/Ceil/Max/Min/Pow` و`math.Pi/E` |
+| التحكم | `if/else if/else` مع init، `for` (بثلاثة أجزاء / شرط / لانهائي) و`for range` على الشرائح والمصفوفات والخرائط، `switch` بقيمة أو مختلفة (tagless) مع `case` متعدد و`default` وinit، `break`/`continue`، `return` (بقيمة أو بقيم متعددة أو بدون) |
+| الشرائح والمصفوفات | `[]int{1, 2}`، `[3]int{7, 8, 9}`، `append` (بما فيه `append(s, other...)`)، `copy(dst, src)`، `len`، `make([]T, n)`، الفهرسة والإسناد، والتقطيع `x[a:b]`/`x[:b]`/`x[a:]` |
+| الخرائط | `map[string]int{...}`، `make(map[K]V)`، `m[k]` (بترجع القيمة الصفرية لو مش موجودة)، `m[k] = v`، `m[k] += v`، `delete(m, k)`، `v, ok := m[k]`، `for k, v := range m` (ترتيب المفاتيح مرتّب في الـRust المولّد) |
+| النصوص | `+`، `len`، `s[i]` (بايت)، التقطيع، و`strings.ToUpper/ToLower/ToTitle/Contains/HasPrefix/HasSuffix/Split/Join/TrimSpace/TrimPrefix/TrimSuffix/Index/LastIndex/ReplaceAll/Repeat/Count/Fields` |
+| strconv وmath | `strconv.Itoa`، `Quote`، `FormatFloat(.., 'f', ..)`، `FormatInt(i, base)` (2/8/10/16)؛ و`Atoi`/`ParseInt(s, base, 64)`/`ParseFloat` بصيغة `v, err := ...` (الخطأ `error` زي Go)؛ و`Sqrt/Abs/Floor/Ceil/Max/Min/Pow/Mod/Inf` و`math.Pi/E` |
+| sort وslices | `sort.Ints`، `sort.Strings`، `slices.Sort` (ترتيب في المكان)، `slices.Contains`، `slices.Index`؛ و`sort.Slice` مرفوض برسالة واضحة |
+| os | `os.Args` (`[]string`)، `os.Exit(code)` |
+| التحويلات | `int(x)`، `float64(x)`، `rune(n)`، `string(r)`، `string(bytes)`، `[]byte(s)`، و`b[i] = v` على `[]byte` |
 | الأصناف والطرق | `type Point struct { X int; Y int }`، طرق بـvalue receiver أو pointer receiver (`func (p *Point) Move(...)` تعدّل الحقول)، `Point{X: 1}` مع القيم الصفرية للحقول الناقصة، ومؤشرات `&x`/`*p` بشكل مصغّر |
 | الطباعة | `fmt.Println`/`Print`/`Printf`/`Sprintf`: `Println` بيطبع الشرائح والمصفوفات زي Go `[1 2 3]`، و`Printf` يدعم `%d %s %f %.2f %v %t %q %c %%` والعرض `%5d`, `%-5d`, `%05d`, `%10s` |
 
@@ -66,6 +71,7 @@
 | `int`, `int64`, `int32` | `i64` |
 | `float64` | `f64` |
 | `string` | `String` |
+| `error` | `String` (الفاضي = `nil`) |
 | `bool` | `bool` |
 | `rune` | `char` |
 | `[]T` | `Vec<T>` |
@@ -73,6 +79,7 @@
 | `map[K]V` | `std::collections::HashMap<K, V>` |
 | `struct` | `struct` مع `#[derive(Clone, Debug)]` |
 | `*T` | `&mut T` |
+| `(T1, T2)` (قيم رجوع متعددة) | `(T1, T2)` (tuple) |
 
 ### مثال
 
@@ -105,21 +112,22 @@
 
 ### القيود (خارج النطاق)
 
-- **بدون goroutines** (`go`)، `defer`، `select`، `goto`، `fallthrough`، القنوات (`chan`)، الدوال المجهولة (`func(...) { ... }`)، `interface`، `nil`، `iota`، والأصناف المembedدة — كلها برسالة خطأ بسطر:عمود.
-- **قيمة رجوع واحدة فقط**؛ تعدد القيم `(T, error)` مرفوض (استثناء: `strconv.Atoi`/`ParseFloat` بصيغة القيمتين)، ومفيش `error` كنوع.
-- **الاستيرادات المقبولة أربعة فقط** (`fmt`, `strings`, `strconv`, `math`)؛ أي حزمة تانية برسالة واضحة.
-- **حرفيات `fmt`**: `Printf`/`Sprintf` بيقبلوا نص صيغة حرفيًا فقط؛ `%x %b %o %e %g` مرفوضة بأخطاء واضحة (لو حابب `%x` اتطلب في إصدار جاي).
+- **بدون goroutines** (`go`)، `select`، `goto`، `fallthrough`، القنوات (`chan`)، الدوال المجهولة (`func(...) { ... }`)، `interface`، `iota`، والأصناف المembedدة — كلها برسالة خطأ بسطر:عمود.
+- **`defer`**: المعاملات بتتقيّم وقت خروج الدالة مش وقت جملة `defer` (فـ`defer fmt.Println(x)` بعد تغيير `x` بيطبع القيمة الأخيرة)، وبدون panic unwinding؛ و`defer` لازم يكون استدعاء دالة/طريقة مباشر.
+- **`error`**: `error` نص فارغ معناه `nil`؛ طباعة خطأ `nil` بـ`Println` بتطبع سطر فاضي مش `<nil>`، و`%s` في `Printf` مش بيقبل `error` (استخدم `%v`)، ومفيش أنواع أخطاء مخصصة (`errors.Is/As`).
+- **الخرائط**: `for range` على الخريطة في الـRust المولّد بيزور المفاتيح بترتيب مرتّب (حتمي)، بينما Go عشوائي، فلو الناتج بيعتمد على الترتيب رتّب المفاتيح في كود Go نفسه؛ ماينفعش `&m[k]` ولا زيادة `map index` إلا بـ`m[k] += v` (مدعومة).
+- **حرفيات `fmt`**: `Printf`/`Sprintf` بيقبلوا نص صيغة حرفيًا فقط؛ `%x %b %o %e %g` مرفوضة بأخطاء واضحة.
 - **الطباعة**: طباعة `struct` أو مؤشر مباشرة بـ`Println` مرفوضة (اطبع الحقول)، و`fmt.Print` مايضيفش مسافات تلقائيًا بين المعاملات.
-- **الخرائط**: ترتيب التكرار غير محدد (HashMap) زي Go؛ ماينفعش `&m[k]` ولا زيادة `map index` إلا بـ`m[k] += v` (مدعومة).
-- **المؤشرات**: `&x`/`*p` مدعومان بشكل مصغّر للـstruct receivers فقط تقريبًا (مفيش مؤشرات دالة ولا `nil` ولا `new(T)`).
-- **stdin/argv وI/O** وtime/errors/timeouts خارج النطاق؛ الـ`uint*` و`float32` بيتحولوا لـ`i64`/`f64`.
-- **الأعداد الصحيحة**: `int` → `i64` دايمًا حتى لو الكود معوّل على `int` 32-bit على منصات تانية.
+- **المكتبات**: `sort.Slice`، `bufio`، `time`، `net`، `json`، وقراءة ملفات خارج النطاق؛ `strconv.ParseInt`/`FormatInt` بيدعموا الأساس 0/2/8/10/16 فقط وكان لازم يكون حرفيًا، و`ParseInt` بيتجاهل الـbitSize ويرجع `i64` دايمًا.
+- **stdin/argv وI/O**: `os.Args` و`os.Exit` بس المدعومين من `os`؛ مفيش `os.Stdin`/`os.ReadFile` و`fmt.Scan`.
+- **المؤشرات**: `&x`/`*p` مدعومان بشكل مصغّر للـstruct receivers فقط تقريبًا (مفيش مؤشرات دالة ولا `nil` للمؤشرات ولا `new(T)`).
+- **الأعداد الصحيحة**: `int` → `i64` دايمًا حتى لو الكود معوّل على `int` 32-bit على منصات تانية، والـ`uint*` و`float32` بيتحولوا لـ`i64`/`f64`.
 - **`const` النصي** لازم يكون نص حرفي (أو مقارنة نصية constant)، و`for range` على النص مش مدعومة.
 - **توقيت التشغيل**: `continue` في حلقة بثلاثة أجزاء بيشغّل خطوة الـpost (تصحيح ناتج عن توليده كـ`while`)؛ بحيرات `fmt` الحرفية مع الجداول الكبيرة (`%10.3f`) مدعومة عرضًا لكن مفيش دعم لكل flags.
 
 ### اختبارات Go
 
-`fixtures_go/` فيه 11 fixture: `01_hello`، `02_arith`، `03_control`، `04_slices`، `05_maps`، `06_strings`، `07_switch`، `08_struct`، `09_funcs`، `10_fmt_math`، `11_consts`. و`tests/go.rs` بيترجم كل fixture لـRust ويصرّفه بـ`rustc` ويشغّله ويقارن stdout بالبايت مع `go run <file>` (مع `GOCACHE` مؤقت و`GO111MODULE=off`)؛ لو `go` مش موجود في PATH الاختبار بيتخطى برسالة واضحة. على CI (`ubuntu-latest`) الـGo موجود فالـ11 fixture بتتقارن كلها. كمان فيه اختبارات CLI (اكتشاف `.go`، `--lang go`، stdin، JSON diagnostics) وأدوات MCP (convert/check/verify).
+`fixtures_go/` فيه 16 fixture: `01_hello`، `02_arith`، `03_control`، `04_slices`، `05_maps`، `06_strings`، `07_switch`، `08_struct`، `09_funcs`، `10_fmt_math`، `11_consts`، `12_multireturn_error`، `13_defer`، `14_sort_strings`، `15_conversions`، `16_os`. و`tests/go.rs` بيترجم كل fixture لـRust ويصرّفه بـ`rustc` ويشغّله ويقارن stdout بالبايت مع `go run <file>` (مع `GOCACHE` مؤقت و`GO111MODULE=off`)؛ لو `go` مش موجود في PATH الاختبار بيتخطى برسالة واضحة. على CI (`ubuntu-latest`) الـGo موجود فالـ16 fixture بتتقارن كلها. كمان فيه اختبارات CLI (اكتشاف `.go`، `--lang go`، stdin، JSON diagnostics) وأدوات MCP (convert/check/verify).
 
 ## واجهة Python
 
@@ -242,6 +250,14 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.29.0
+
+- **Go: قيم رجوع متعددة و`error`**: `func f() (int, int)` و`func g() (int, error)` بقوا شغالين (`return a, b`، `return 0, nil`، `return 0, errors.New("msg")`، `a, b := f()`، `v, err := g()`، `_, err := g()`، `a, b = f()`، `return f()`)، و`error` بيتحوّل لـ`String` فالفاضي معناه `nil` مع `err == nil`/`err != nil` و`err.Error()` و`fmt.Println(err)`، و`strconv.Atoi`/`ParseInt`/`ParseFloat` رجّعوا `(قيمة, error)` زي Go.
+- **`defer`**: بيتنفّذ عند خروج الدالة بترتيب LIFO مع كل `return` وفي آخر الجسم.
+- **مكتبات إضافية**: `sort.Ints`/`sort.Strings`/`slices.Sort`/`slices.Contains`/`slices.Index`، `strings.LastIndex`/`TrimPrefix`/`TrimSuffix`/`ToTitle`، `strconv.FormatInt`/`ParseInt(s, base, 64)`، `math.Mod`/`math.Inf`، `copy`، `os.Args`/`os.Exit`، و`errors.New`/`fmt.Errorf`.
+- **تحويلات**: `[]byte(s)` و`string(bytes)` و`string(rune)` و`rune(n)`، وإنشاء الأخطاء، وترتيب مفاتيح الخرائط حتمي في الـRust المولّد (`range` بيزور المفاتيح المرتّبة).
+- **اختبارات**: 5 fixtures جديدة في `fixtures_go/` (`12_multireturn_error`، `13_defer`، `14_sort_strings`، `15_conversions`، `16_os` — الإجمالي 16) بتتقارن بالبايت مع `go run`، + `tests/go.rs` محدّث، وREADME وCargo.toml/Cargo.lock إلى 0.29.0.
 
 ## ما الجديد في v0.28.0
 
