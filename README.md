@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.20.0. التحويل يمر بثلاث مراحل:
+نسخة v0.21.0. التحويل يمر بثلاث مراحل:
 
 1. تحليل Python إلى شجرة الكود (AST) عبر lexer و parser خاصين بالأداة (بدون تبعيات خارجية)
 2. استنتاج الأنواع وبناء بيئة الرموز (دوال، أصناف، ثوابت الأصناف، وحدات مستوردة، حزم محلية)
@@ -95,14 +95,20 @@
 | `sys.argv/exit/stderr/version` | `std::env::args` و`std::process::exit` وكتابة على stderr (`sys.stderr.write` و`print(file=sys.stderr)`) وسلسلة إصدار `3.12.0` |
 | `os.getcwd/listdir/makedirs/remove/mkdir/rmdir/rename/getenv/cpu_count` و`os.environ.get` | دوال على `std::env`/`std::fs` (`makedirs` تدعم `exist_ok=True`) |
 | `os.path.join/split/exists/getsize/getmtime/basename/dirname/isabs/normpath/isfile/isdir/splitext/abspath/sep` | دوال مسارات على `std::path` |
-| `itertools.chain/product/combinations/accumulate/repeat/islice/groupby` | دمج، حاصل ضرب (عنصرين)، توائم/ثلاثيات مرتّبة، مجاميع تراكمية، تكرار، تقطيع، وتجميع متتاليات متساوية (بدون `key=`) |
-| `functools.reduce/partial/lru_cache` | تقليل بدالتين (lambda أو دالة)، ودالة من معاملين مثبّتة الأول، و`@lru_cache` (يعمل كاستدعاء عادي بدون تخزين مؤقت فعلي) |
-| `pathlib.Path` | `QPath`: `read_text/write_text/exists/is_file/is_dir/mkdir(exist_ok=)/unlink/resolve/glob/iterdir`، خصائص `name/suffix/stem/parent`، والدمج بـ `p / "file"` و`str(p)` |
-| `csv.reader/writer/DictReader/DictWriter` | قراءة الملف كله كقائمة صفوف (`list[list[str]]`) أو قواميس (`DictReader`) وكتابة صفوف أو قواميس بعلامات اقتباس قياسية |
+| `itertools.chain/product/combinations/accumulate/repeat/islice/groupby/count/cycle/zip_longest/takewhile/dropwhile/filterfalse/starmap/permutations/combinations_with_replacement` | دمج، حاصل ضرب (عنصرين)، توائم/ثلاثيات مرتّبة، مجاميع تراكمية، تكرار، تقطيع، تجميع متتاليات متساوية؛ وcount/cycle (بحد 10000 عنصر)، zip_longest(fillvalue=)، takewhile/dropwhile/filterfalse(ك)، starmap، وpermutations/combinations_with_replacement (r=1..3) |
+| `functools.reduce/partial/lru_cache/wraps` | تقليل بدالتين (lambda أو دالة)، ودالة من معاملين مثبّتة الأول، و`@lru_cache` (يعمل كاستدعاء عادي بدون تخزين مؤقت فعلي)، و`@wraps` بيتجاهل كـ passthrough |
+| `pathlib.Path` | `QPath`: `read_text/write_text/exists/is_file/is_dir/mkdir(exist_ok=)/unlink/resolve/glob/iterdir/with_suffix/with_name/relative_to/stat`، خصائص `name/suffix/stem/parent/parts` و`stat().st_size`، والدمج بـ `p / "file"` و`str(p)` |
+| `csv.reader/writer/DictReader/DictWriter` | قراءة الملف كله كقائمة صفوف (`list[list[str]]`) أو قواميس (`DictReader`) وكتابة صفوف أو قواميس بعلامات اقتباس قياسية، مع خيار `delimiter=";"` للقارئ والكاتب |
 | `time.sleep/time/monotonic/perf_counter` | `std::thread::sleep` و`SystemTime` كـ `f64` ثوانٍ |
-| `statistics.mean/median/stdev` | دوال على قوائم الأرقام تُرجع `f64` |
+| `statistics.mean/median/stdev/mode/variance` | دوال على قوائم الأرقام تُرجع `f64` (وmode للـ int/str/bool) |
 | `string.ascii_letters/digits/ascii_lowercase/ascii_uppercase/punctuation/whitespace/hexdigits/capwords` | نصوص ثابتة + `capwords` |
 | `dataclasses.dataclass` | decorator يتحول لصنف عادي مع `__init__` مولّد |
+| `heapq.heappush/heappop/heapify/nlargest/nsmallest` | قائمة عادية تُرتَّب عند كل عملية (heappop يحذف الأصغر) |
+| `bisect.bisect_left/bisect_right/insort` | بحث ثنائي وإدراج على قائمة مرتّبة |
+| `textwrap.wrap/fill` | لفّ الكلمات بعرض محدد (حتمي، مسافات مفردة) |
+| `operator.add/sub/mul/truediv` و`operator.itemgetter` | عمليات ثنائية، و`itemgetter` كـ `key=` لـ sorted/sort/min/max على التوبلات أو القوائم |
+| `io.StringIO` | `QStringIO` بـ `write/getvalue` (يتتبّع موضع الكتابة زي Python) |
+| `collections.Counter` + `+`/`-` و`collections.OrderedDict` | Counter arithmetic بيطرح القيم غير الموجبة زي Python، وOrderedDict يعمل كقاموس عادي من قائمة أزواج |
 
 ## القيود
 
@@ -119,6 +125,9 @@
 - `@lru_cache` مقبول كاستدعاء عادي (بدون تخزين مؤقت حقيقي).
 - `Path.glob` يدعم أنماطًا بسيطة (`*.txt`، `prefix*`، أو اسمًا حرفيًا) بدون `**`، والنتائج مرتّبة.
 - `json.dumps` يقبل `indent=` و`sort_keys=True` فقط ولا يقبل خيارات أخرى مثل `ensure_ascii`.
+- `itertools.count` و`cycle` بيتحولوا لقوائم بحد أقصى 10000 عنصر (بديل عن اللانهاية)، و`zip_longest` لازم ياخد `fillvalue=`، و`operator.itemgetter` مدعوم جوه `key=` مباشرةً فقط.
+- `statistics.variance` و`statistics.median` بيرجعوا `f64` دايمًا (Python ممكن ترجع `int` لما النتيجة صحيحة)، و`textwrap` لفّ كلمات بسيط بمسافات مفردة.
+- المكتبات الجديدة (`heapq`, `bisect`, `textwrap`, `operator`, `io`) مسجّلة داخليًا على نفس مسار argparse في جدول الرموز، فلو ظهر خطأ غير مدعوم فيها هيسمّي argparse.
 
 ## المشاريع المتعددة والـ CLI
 
@@ -335,11 +344,18 @@ curl -s -X POST http://127.0.0.1:8765/mcp \
 - try/except مبني على catch_unwind حول كتل try، فيلتقط ما يُرفع داخل الكتلة فقط ولا يلتقط abort.
 - match/case يدعم الأنماط الحرفية و`_` والتقاط متغير (لازم يكون آخر حالة) و`1 | 2` والحارس `if`؛ أنماط التسلسل/الأصناف/القاموس وأنماط `None` مرفوضة برسالة واضحة، ونوع النمط لازم يطابق نوع الموضوع.
 - الوسائط الافتراضية والـ `*args` في الدوال العلوية فقط (لا في طرق الأصناف)، وقيم الافتراضي حروف بسيطة (int/float/str/bool)، ونوع `*args` واحد يُستنتج من مواضع النداء.
-- غير معالَج بعد: big ints، async/await، decorators مخصصة (المدعوم: @staticmethod/@property/@dataclass/@lru_cache)، أنماط match المتقدمة. في طبقة IR لسه الدوال المحلية جوه الدوال و`with` بوضع غير حرفي على المسار القديم (`Legacy`)، وwith بعدة عناصر غير مدعومة في المحلل أصلًا.
+- غير معالَج بعد: big ints، async/await، decorators مخصصة (المدعوم: @staticmethod/@property/@dataclass/@lru_cache/@wraps)، أنماط match المتقدمة. الدوال المحلية جوه الدوال بقت مدعومة وبتطلع لدوال علوية على مسار IR، لكن بدون closures (ما تقدّرش تقرأ متغيرات الدالة الخارجية)، والأسماء لازم تكون فريدة، وممنوع تعريفها جوه if/for/while/try. `with` بوضع غير حرفي لسه على المسار القديم (`Legacy`)، وwith بعدة عناصر غير مدعومة في المحلل أصلًا.
 
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.21.0
+
+- **الدوال المحلية على IR**: `src/hoist.rs` بيطلّع `def` جوه الدوال والطرق لدوال علوية قبل جمع الأنواع، فبقت تمشي على مسار IR المكتوب الأنواع بدل `Legacy`. بدون closures (مرفوضة برسالة unknown variable)، أسماء فريدة، وممنوع تعريفها جوه بلوكات تحكم. fixture جديد `82_local_functions`.
+- **@wraps / @functools.wraps** passthrough في المحلل.
+- **stdlib جزء 2**: itertools (count/cycle بحد 10000، zip_longest(fillvalue=)، takewhile/dropwhile/filterfalse، starmap، permutations، combinations_with_replacement)، heapq (push/pop/heapify/nlargest/nsmallest)، bisect (left/right/insort)، textwrap (wrap/fill)، pathlib (with_suffix/with_name/relative_to/parts/stat().st_size)، csv (delimiter=)، io.StringIO (write/getvalue)، collections (OrderedDict، Counter + و-)، statistics (mode/variance)، operator (add/sub/mul/truediv وitemgetter في key=).
+- 9 fixtures جديدة (76–81 و83–85) بنفس بصمات Python، و`Cargo.toml` إلى 0.21.0.
 
 ## ما الجديد في v0.20.0
 

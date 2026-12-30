@@ -1,5 +1,19 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.21.0 — 2026-12-30
+
+- **الدوال المحلية على IR**: `src/hoist.rs` يرفع `def` جوه الدوال والطرق لأعلى الموديول قبل جمع الأنواع، فبقت تمشي على مسار IR بدل `Legacy` — بدون closures (مرفوضة)، أسماء فريدة، وممنوع التعريف جوه بلوكات تحكم؛ fixture `82_local_functions`.
+- **@wraps/@functools.wraps** passthrough، ومحلل الـdecorators بيقبل الأسماء النقطية.
+- **stdlib جزء 2** (fixtures 76–81 و83–85 + تحديث golden INDEX):
+  - itertools: count/cycle (بحد 10000 عنصر)، zip_longest(fillvalue=)، takewhile/dropwhile/filterfalse، starmap، permutations وcombinations_with_replacement (r=1..3).
+  - heapq: heappush/heappop/heapify/nlargest/nsmallest؛ bisect: bisect_left/bisect_right/insort.
+  - textwrap.wrap/fill؛ pathlib: with_suffix/with_name/relative_to/parts/stat().st_size.
+  - csv: delimiter= للكاتب والقارئ؛ io.StringIO: write/getvalue.
+  - collections: OrderedDict (كقاموس)، Counter + و- (بيطرح غير الموجب)؛ statistics: mode/variance.
+  - operator: add/sub/mul/truediv وitemgetter كـ key= في sorted/sort/min/max.
+- `src/stdlib2.rs` و`src/codegen/stdlib2.rs` (توجيه المكتبات الجديدة) و`src/codegen/runtime2.rs` (مساعدات runtime تُضاف فقط عند الاستخدام).
+- Cargo.toml/Cargo.lock إلى 0.21.0، README محدّث.
+
 ## v0.20.0 — 2026-12-30
 
 - **stdlib breadth (part 1)** مع 7 fixtures جديدة تقارن ناتجها مع Python:
