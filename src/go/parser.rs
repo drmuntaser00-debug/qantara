@@ -723,7 +723,11 @@ impl Parser {
         }
         self.no_struct = saved;
         let then_body = self.parse_block(line, col)?;
+        let save_pos = self.pos;
         self.skip_semis();
+        if !self.is_ident("else") {
+            self.pos = save_pos;
+        }
         let mut else_branch: Option<Box<Stmt>> = None;
         if self.is_ident("else") {
             self.bump();
