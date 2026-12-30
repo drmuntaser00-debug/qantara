@@ -1,0 +1,24 @@
+name: tmp-fix2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply fix and commit
+        run: |
+          set -e
+          git apply --whitespace=fix .tmp_patch/fix2.patch
+          rm -rf .tmp_patch
+          rm -f .github/workflows/tmp-fix2.yml
+          git config user.name "qantara-bot"
+          git config user.email "drmuntaser00@icloud.com"
+          git add -A
+          git commit -m "v0.27: fix do..while parse and getter/setter class merge"
+          git push origin HEAD:main
