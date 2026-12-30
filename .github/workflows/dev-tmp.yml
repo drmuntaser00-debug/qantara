@@ -34,6 +34,9 @@ jobs:
         run: |
           printf '%s' "$PATCH_B64" | base64 -d > /tmp/patch.py
           python3 /tmp/patch.py
+      - name: Apply patch file
+        if: hashFiles('.qpatch_dev.py') != ''
+        run: python3 .qpatch_dev.py
       - name: Test
         if: inputs.skip_tests != 'true'
         run: cargo test --quiet
@@ -42,6 +45,7 @@ jobs:
         env:
           MSG: ${{ inputs.commit_message }}
         run: |
+          rm -f .qpatch_dev.py
           git checkout -- .github/workflows
           git config user.name qantara-bot
           git config user.email qantara-bot@users.noreply.github.com
@@ -70,13 +74,13 @@ jobs:
           RC=$?
           END=$(date +%s)
           echo "exit=$RC seconds=$((END-START))" | tee /tmp/lenient.exit
-          tail -40 /tmp/lenient.stdout
-          tail -20 /tmp/lenient.stderr
+          tail -30 /tmp/lenient.stdout
+          tail -15 /tmp/lenient.stderr
       - name: Summarize
         if: inputs.archive_url != ''
         run: |
           python3 - <<'PY'
-          import json, collections, os
+          import json, collections, os, re
           out=[]
           path='/tmp/out-lenient/report.json'
           if not os.path.exists(path):
@@ -88,9 +92,7 @@ jobs:
               out.append('summary: '+json.dumps(s,ensure_ascii=False))
               st=collections.Counter(f.get('status') for f in files)
               out.append('statuses: '+json.dumps(st))
-              reasons=collections.Counter()
               msgs=collections.Counter()
-              import re
               for f in files:
                   if f.get('status')=='error':
                       for e in (f.get('reason') or '').replace('stubbed: ','').split('; '):
@@ -100,15 +102,11 @@ jobs:
                           k=re.sub(r'found .*$', lambda mm:'found '+re.sub(r'Str\(.*','Str(...)',mm.group(0))[:24], t)
                           msgs[k[:120]]+=1
               out.append('top messages:')
-              for r,c in msgs.most_common(30):
+              for r,c in msgs.most_common(25):
                   out.append(f'  {c}x  {r}')
-              first=collections.Counter()
-              for f in files:
-                  if f.get('status')=='error':
-                      first[(f.get('reason') or '')[:140]]+=1
               conv=[f for f in files if f.get('status')=='converted']
               out.append('converted files: '+str(len(conv)))
-              out.append('converted list (first 100): '+', '.join(f.get('path','') for f in conv[:100]))
+              out.append('converted list (first 120): '+', '.join(f.get('path','') for f in conv[:120]))
           open('/tmp/summary.txt','w').write('\n'.join(out))
           print('\n'.join(out))
           PY
@@ -123,7 +121,7 @@ jobs:
           END=$(date +%s)
           echo "cargo_exit=$RC seconds=$((END-START))" | tee /tmp/cargo_build.exit
           echo "errors=$(grep -c '^error' /tmp/cargo_build.log)"
-          head -80 /tmp/cargo_build.log
+          head -60 /tmp/cargo_build.log
       - name: Upload artifacts
         if: always() && inputs.archive_url != ''
         uses: actions/upload-artifact@v4
