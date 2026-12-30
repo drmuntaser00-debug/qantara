@@ -71,14 +71,12 @@ fn rename_kw_expr(e: &mut Expr) {
             for a in args { rename_kw_expr(a); }
             for (_, v) in kwargs { rename_kw_expr(v); }
         }
-        Expr::MethodCall { obj, name, args, kwargs } => {
-            *name = kw_rename(name);
+        Expr::MethodCall { obj, args, kwargs, .. } => {
             rename_kw_expr(obj);
             for a in args { rename_kw_expr(a); }
             for (_, v) in kwargs { rename_kw_expr(v); }
         }
-        Expr::Attr { obj, name } => {
-            *name = kw_rename(name);
+        Expr::Attr { obj, .. } => {
             rename_kw_expr(obj);
         }
         Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
@@ -124,9 +122,8 @@ fn rename_kw_stmts(stmts: &mut [Stmt]) {
                 for t in targets.iter_mut() { *t = kw_rename(t); }
                 rename_kw_expr(value);
             }
-            Stmt::AttrAssign { obj, attr, value } => {
+            Stmt::AttrAssign { obj, value, .. } => {
                 rename_kw_expr(obj);
-                *attr = kw_rename(attr);
                 rename_kw_expr(value);
             }
             Stmt::IndexAssign { obj, idx, value } => {
@@ -162,10 +159,7 @@ fn rename_kw_stmts(stmts: &mut [Stmt]) {
             Stmt::ClassDef { body, .. } => {
                 // rename method names inside classes (attr calls are renamed too)
                 for m in body.iter_mut() {
-                    if let Stmt::FuncDef { name, params, body, .. } = m {
-                        if *name != "__init__" {
-                            *name = kw_rename(name);
-                        }
+                    if let Stmt::FuncDef { params, body, .. } = m {
                         for p in params.iter_mut() { p.name = kw_rename(&p.name); }
                         rename_kw_stmts(body);
                     } else {
