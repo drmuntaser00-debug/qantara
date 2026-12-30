@@ -1,5 +1,11 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.30.0 (2026-12-30) — Python: توسيع QVal + stdlib جزء 3
+
+- **QVal breadth**: معاملات الدوال بتتحدد `QVal` لو call sites بتمرّر أكتر من نوع بدائي (`int/float/str/bool`)، والدوال بترجّع `QVal` لو الـreturn expressions مختلطة، والقوائم الحرفية المختلطة بقت `Vec<QVal>` مع `for` و`len()` والفهرسة و`append/remove/index/count/insert` و`in`، مع إبقاء أخطاء صريحة لاختلاط الأنواع غير البدائية. QVal بيشيل `Int/Float/Str/Bool` فقط.
+- **stdlib جزء 3**: `re.match/fullmatch/search` مع `re.IGNORECASE`/`re.I` (مطابقة ASCII) و`re.escape`، `textwrap.dedent`، `datetime.now()`، `date.replace(year=, month=, day=)`، `collections.namedtuple` (حقول، فهرسة، `_asdict`)، `@lru_cache` بميمو حقيقي (`HashMap` لمعاملات int/str/bool)، `itertools.product(repeat=)` و`pairwise`، و`math.dist/radians/degrees` و`log(x, base)`.
+- **اختبارات**: fixtures جديدة `88_qval_params`، `89_regex_flags`، `90_datetime3`، `91_lru_cache`، `92_itertools4`، `93_namedtuple` (الإجمالي 93 Python) مع بصمات `tests/golden/INDEX.md`، وREADME وCargo.toml/Cargo.lock إلى 0.30.0.
+
 ## v0.29.0 (2026-12-30) — Go: قيم رجوع متعددة وأخطاء وdefer ومكتبات موسّعة
 
 - **قيم رجوع متعددة**: `func f() (int, int)` و`func g() (int, error)` — الدالة بتتحوّل لدالة Rust بترجّع tuple `(i64, i64)` أو `(i64, String)`، و`return a, b` / `return 0, nil` / `return 0, errors.New("msg")` كلها شغالة، و`a, b := f()` و`v, err := g()` و`_, err := g()` و`a, b = f()` بتفكّك الـtuple، و`return f()` بتمرّر كل النتائج.

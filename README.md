@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.29.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.30.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
@@ -29,7 +29,7 @@
 | `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version |
 | `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo |
 | `fixtures_go/` | fixtures للـGo (16) |
-| `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (87) وللـJavaScript (22) وللـTypeScript (10) |
+| `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (93) وللـJavaScript (22) وللـTypeScript (10) |
 
 ## الواجهة الثالثة: Go
 
@@ -181,28 +181,28 @@ rustc out.rs -o out && ./out
 
 | Python | Rust المولّد |
 |---|---|
-| `math.*` | دوال وثوابت `f64`/`i64` القياسية |
+| `math.*` | دوال وثوابت `f64`/`i64` القياسية، و`dist` و`radians/degrees` و`log(x, base)` |
 | `random.*` | مولّد xorshift ببذرة ثابتة (نتائج حتمية، مش نفس تسلسل Python) |
-| `datetime` | `QDate`/`QDateTime`/`QTimeDelta` بحساب مدني UTC و`strftime` |
-| `collections` | `Counter`/`defaultdict`/`deque`/`OrderedDict` على HashMap/VecDeque |
+| `datetime` | `QDate`/`QDateTime`/`QTimeDelta` بحساب مدني UTC و`strftime`، و`datetime.now()`، و`date.replace(year=, month=, day=)` |
+| `collections` | `Counter`/`defaultdict`/`deque`/`OrderedDict` على HashMap/VecDeque، و`namedtuple` أساسي (حقول، فهرسة، `_asdict`) |
 | `json` | `QJson` مع `dumps(indent=, sort_keys=)` و`loads` وقراءة/كتابة ملفات |
-| `re` | محرك مبسط: حروف، `.`, `* + ?`, `[...]`, `\d \w \s`, `^ $`, `|`, مجموعات التقاط |
+| `re` | محرك مبسّط: حروف، `.`, `* + ?`, `[...]`, `\d \w \s`, `^ $`, `|`, مجموعات التقاط، و`match/search/fullmatch` مع `re.IGNORECASE` (ASCII)، و`re.escape` |
 | `hashlib`/`base64` | SHA-256 وMD5 وbase64 نقيّين بـRust داخل الكود المولّد |
 | `argparse` | قراءة `std::env::args` مع `--name`, `store_true`, `default=` |
 | `sys`/`os`/`os.path` | `std::env`/`std::fs`/`std::path` (`makedirs(exist_ok=)`, `getenv`, `cpu_count`, ...) |
-| `itertools` | chain/product/combinations/accumulate/islice/groupby/count/cycle/zip_longest/takewhile/dropwhile/filterfalse/starmap/permutations... |
-| `functools` | `reduce`, `partial`, `@lru_cache` (passthrough)، `@wraps` |
+| `itertools` | chain/product/combinations/accumulate/islice/groupby/count/cycle/zip_longest/takewhile/dropwhile/filterfalse/starmap/permutations/pairwise، و`product(repeat=)` |
+| `functools` | `reduce`, `partial`, `@lru_cache` (تخزين مؤقت حقيقي لمعاملات int/str/bool)، `@wraps` |
 | `pathlib` | `QPath`: `read_text/write_text/exists/mkdir/unlink/glob/iterdir/with_suffix/stat` والدمج بـ`/` |
 | `csv` | reader/writer/DictReader/DictWriter مع `delimiter=` |
 | `time`/`statistics`/`string` | `sleep`/`SystemTime`، mean/median/stdev/mode/variance، ثوابت string و`capwords` |
-| `heapq`/`bisect`/`textwrap`/`operator`/`io` | قائمة مرتّبة عند كل عملية، بحث ثنائي وإدراج، لف كلمات، عمليات ثنائية و`itemgetter`، `QStringIO` |
+| `heapq`/`bisect`/`textwrap`/`operator`/`io` | قائمة مرتّبة عند كل عملية، بحث ثنائي وإدراج، لف كلمات و`textwrap.dedent`، عمليات ثنائية و`itemgetter`، `QStringIO` |
 
 ## القيود
 
 - النطاق معلن: أي كود خارج الجداول يُرفض برسالة واضحة (أو بيتحول stub مع `--lenient` وتحذير `E010`).
 - قيم `dict`/قائمة/مجموعة لازم تكون من نوع واحد.
 - `random.seed(n)` تسلسل حتمي لكنه مختلف عن Mersenne Twister.
-- `@dataclass` بدون قيم افتراضية للحقول حاليًا، و`@lru_cache` بدون تخزين مؤقت حقيقي.
+- `@dataclass` بدون قيم افتراضية للحقول حاليًا.
 - `argparse` الحد الأدنى: arguments اختيارية بـ`--name` فقط.
 - الدوال المساعدة تُضمَّن حسب الاستخدام: برنامج `print(1)` يولّد حوالي 3.1KB بدل ~80KB.
 - `str.format` و`%` يحتاجان نص صيغة حرفيًا، والصيغ المدعومة `{}`/`{N}`/`{name}` و`:.Nf` و`:d` و`:s`.
@@ -250,6 +250,12 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.30.0
+
+- **توسيع QVal**: معاملات الدوال بتتحوّل لـ`QVal` لو مواضع الاستدعاء بتمرّر أنواع بدائية مختلفة، والدوال بترجّع `QVal` لو تعبيرات الرجوع مختلطة، والقوائم المختلطة من الأنواع البدائية بقت `Vec<QVal>` مع `for` عليها و`len()` والفهرسة وعمليات القوائم، مع الحفاظ على أخطاء صارمة لاختلاط الأنواع غير البدائية. QVal بيشيل `Int/Float/Str/Bool` بس.
+- **stdlib جزء 3**: `re.match/fullmatch/search` مع فلاج `re.IGNORECASE`/`re.I` (ASCII) و`re.escape`، `textwrap.dedent`، `datetime.now()` و`date.replace(year=, month=, day=)`، `collections.namedtuple` أساسي (حقول، فهرسة ثابتة وديناميكية، `_asdict`)، `@lru_cache` بميمو حقيقي عبر HashMap لمعاملات int/str/bool، `itertools.product(repeat=)` و`itertools.pairwise`، و`math.dist` و`math.radians/degrees` و`math.log(x, base)`.
+- **اختبارات**: 6 fixtures جديدة (88_qval_params، 89_regex_flags، 90_datetime3، 91_lru_cache، 92_itertools4، 93_namedtuple) — الإجمالي 93 Python + 22 JS + 10 TS + 16 Go — مع تحديث `tests/golden/INDEX.md`، وتحديث README وCHANGELOG وCargo.toml/Cargo.lock إلى 0.30.0.
 
 ## ما الجديد في v0.29.0
 
