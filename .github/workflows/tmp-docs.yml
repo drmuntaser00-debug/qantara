@@ -1,0 +1,25 @@
+name: tmp-docs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply docs patch and commit
+        run: |
+          set -e
+          base64 -d .tmp_patch/doc.b64 | gzip -d > /tmp/docs.patch
+          git apply --whitespace=fix /tmp/docs.patch
+          rm -rf .tmp_patch
+          rm -f .github/workflows/tmp-docs.yml
+          git config user.name "qantara-bot"
+          git config user.email "drmuntaser00@icloud.com"
+          git add -A
+          git commit -m "docs: v0.27.0 README, CHANGELOG and version bump"
+          git push origin HEAD:main
