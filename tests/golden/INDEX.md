@@ -100,3 +100,4 @@ package_demo c0ef1ca76c4c388d 18
 93_namedtuple 70d8afeb6b06a932 12
 94_v033_syntax 47ce9287e9ac7b09 28
 95_v038_syntax fc493d87043e2a14 61
+96_v041_syntax 095cdceaf5c025a9 37

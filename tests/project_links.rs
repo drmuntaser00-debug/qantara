@@ -151,18 +151,19 @@ fn python_project_reports_stub_links_for_constants_and_classes() {
     let report = fs::read_to_string(out.join("report.json")).unwrap();
     assert!(report.contains("\"symbol\": \"PI\""), "{}", report);
     assert!(
-        report.contains("constant linking is not supported yet"),
+        !report.contains("constant linking is not supported yet"),
         "{}",
         report
     );
     assert!(report.contains("\"symbol\": \"Box\""), "{}", report);
     assert!(
-        report.contains("class linking is not supported yet"),
+        !report.contains("class linking is not supported yet"),
         "{}",
         report
     );
     assert!(report.contains("\"symbol\": \"missing\""), "{}", report);
     assert!(report.contains("not found in module"), "{}", report);
+    assert!(report.contains("\"status\": \"linked\""), "{}", report);
     assert!(report.contains("\"status\": \"stub\""), "{}", report);
 }
 
