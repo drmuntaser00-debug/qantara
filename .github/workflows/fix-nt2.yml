@@ -1,0 +1,24 @@
+name: fix-nt2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply fix
+        run: python3 .qpatch/ntfix2.py
+      - name: Commit and push
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "qantara-bot@users.noreply.github.com"
+          rm -rf .qpatch
+          rm -f .github/workflows/fix-nt2.yml
+          git add -A
+          git commit -m "v0.30.0: fix namedtuple dynamic index match commas"
+          git push origin HEAD:main
