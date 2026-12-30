@@ -8,7 +8,8 @@ import (
 func main() {
 	i := 7
 	f := float64(i) / 2.0
-	fmt.Println(f, int(f), int(3.99))
+	c := 3.99
+	fmt.Println(f, int(f), int(c))
 	r := rune(65)
 	fmt.Println(string(r), string(rune(97)))
 	s := "Qantara"
@@ -21,8 +22,8 @@ func main() {
 	bs := []byte("h\u00e9llo")
 	fmt.Println(len(bs), string(bs[:1]))
 	sum := 0
-	for _, c := range []byte("abc") {
-		sum += int(c)
+	for _, b2 := range []byte("abc") {
+		sum += int(b2)
 	}
 	fmt.Println(sum)
 	nums := []int{1, 2, 3}
