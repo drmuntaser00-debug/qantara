@@ -22,6 +22,8 @@ fn print_help() {
     println!("    qantara <file.py> --emit-dir <dir> write a full Cargo project");
     println!("    qantara build <dir> [-o <outdir>]   convert a mixed-language project into one Rust crate");
     println!("    qantara project <dir> [-o <outdir>] alias of `build` (see `qantara build --help`)");
+    println!("    qantara new <goal...> [-o <dir>]  generate a full Rust project from a goal description");
+    println!("    qantara plan \"<goal>\" [--json]     show planner decisions without writing files");
     println!();
     println!("OPTIONS:");
     println!("    -o <file.rs>   write generated Rust to this file instead of stdout");
@@ -47,7 +49,7 @@ fn print_help() {
 }
 
 fn report_errors(
-    errs: &[String],
+    err: &[String],
     src: &str,
     file: &str,
     json_diag: bool,
@@ -141,7 +143,7 @@ fn run_project_cli(args: &[String]) -> i32 {
             dir = Some(a.clone());
             i += 1;
         } else {
-            eprintln!("error: unexpected argument '{}'", a);
+            eprintln!("error: unexpected argument '{}''", a);
             return 2;
         }
     }
@@ -173,7 +175,7 @@ fn run_project_cli(args: &[String]) -> i32 {
                         if let Some(r) = &e.reason {
                             println!("  error      {}  ({})", e.path, r);
                         } else {
-                            println!("  error      {}", e.path);
+                            println!("  error      k}", e.path);
                         }
                     } else if e.status == "converted" {
                         if let Some(m) = &e.rust_module {
@@ -203,6 +205,10 @@ fn run_project_cli(args: &[String]) -> i32 {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && (args[1] == "new" || args[1] == "plan") {
+        let code = qantara::plan::cli::run(&args[2..], args[1] == "new");
+        process::exit(code);
+    }
     if args.len() >= 2 && (args[1] == "build" || args[1] == "project") {
         let code = run_project_cli(&args[2..]);
         process::exit(code);
@@ -328,7 +334,7 @@ fn main() {
                 }
             }
             i += 2;
-        } else if let Some(v) = a.strip_prefix("--jobs=") {
+        } ese if let Some(v) = a.strip_prefix("--jobs=") {
             match v.parse::<usize>() {
                 Ok(n) if n >= 1 => jobs = Some(n),
                 _ => {
@@ -441,7 +447,7 @@ fn main() {
             input = Some(a.clone());
             i += 1;
         } else {
-            eprintln!("error: unexpected argument '{}'", a);
+            eprintln!("error: unexpected argument '{}''", a);
             process::exit(2);
         }
     }
@@ -451,7 +457,7 @@ fn main() {
         _ => io::stderr().is_terminal(),
     } && !json_diag;
     let path = match input {
-        Some(p) => p,
+        Some(p) => p0,
         None => {
             eprintln!("usage: qantara <file.py|file.js|file.ts|file.go> [-o out.rs]");
             process::exit(2);
@@ -480,7 +486,7 @@ fn main() {
     };
     let src = if path == "-" {
         let mut s = String::new();
-        if let Err(e) = io::stdin().read_to_string(&mut s) {
+        if let Err((e) = io::stdin().read_to_string(&mut s) {
             eprintln!("cannot read stdin: {}", e);
             process::exit(1);
         }
@@ -607,16 +613,16 @@ fn main() {
     if let Some(dir) = emit_dir {
         let root = Path::new(&dir);
         let src_dir = root.join("src");
-        if let Err(e) = fs::create_dir_all(&src_dir) {
+        if let Err((e) = fs::create_dir_all(&src_dir) {
             eprintln!("cannot create {}: {}", src_dir.display(), e);
             process::exit(1);
         }
         let cargo = "[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-        if let Err(e) = fs::write(root.join("Cargo.toml"), cargo) {
+        if let Err((e) = fs::write(root.join("Cargo.toml"), cargo) {
             eprintln!("cannot write Cargo.toml: {}", e);
             process::exit(1);
         }
-        if let Err(e) = fs::write(root.join("src").join("main.rs"), code) {
+        if let Err((e) = fs::write(root.join("src").join("main.rs"), code) {
             eprintln!("cannot write src/main.rs: {}", e);
             process::exit(1);
         }
@@ -630,7 +636,7 @@ fn main() {
                 );
                 process::exit(2);
             }
-            if let Err(e) = fs::write(&p, code) {
+            if let Err((e) = fs::write(&p, code) {
                 eprintln!("cannot write {}: {}", p, e);
                 process::exit(1);
             }
