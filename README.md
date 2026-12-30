@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.30.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.31.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
@@ -22,12 +22,13 @@
 | `src/codegen/` | توليد Rust: `mod` (`Gen`), `runtime`, `expr`, `stmt`, `func`, `builtins`, `lib_std`, `qval`, `ir_emit` |
 | `src/ir/` | التمثيل الوسيط المكتوب الأنواع: `mod`, `lower`, `opt` (المحسّن) |
 | `src/project.rs`, `src/project_v2.rs`, `src/symtab.rs`, `src/multierror.rs`, `src/cache.rs` | المشاريع متعددة الملفات، جدول الرموز، جمع الأخطاء، الكاش |
+| **`src/project_mode.rs`** | **وضع المشروع (v0.31.0)**: `qantara build <dir> -o <outdir>` — تحويل مجلد بلغات مختلطة لـcrate واحد + `report.json` |
 | `src/hoist.rs`, `src/raw.rs`, `src/stdlib2.rs` | الدوال المحلية على IR، بلوك Rust اليدوي، مكتبات إضافية |
 | **`src/js/`** | **واجهة JavaScript/TypeScript**: `ast.rs`, `lexer.rs`, `parser.rs`, `codegen.rs`, `js_emit.rs` (مسح الأنواع لـJavaScript), `runtime.txt`, `mod.rs` |
 | **`src/go/`** | **واجهة Go**: `ast.rs`, `lexer.rs` (فاصلة منقوطة تلقائية), `parser.rs`/`parser2.rs`, `codegen.rs`..`codegen4.rs` (Rust بأنواع حقيقية), `v29.rs` (قيم رجوع متعددة و`error` و`defer` وتحويلات), `mod.rs` |
 | `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
 | `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version |
-| `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo |
+| `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo و`tests/project.rs` لوضع المشروع |
 | `fixtures_go/` | fixtures للـGo (16) |
 | `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (93) وللـJavaScript (22) وللـTypeScript (10) |
 
@@ -214,6 +215,57 @@ rustc out.rs -o out && ./out
 - الملفات المحلية (`import helper`, `from helper import add`, `import pkg.mod`) تُقرأ وتُدمج في نفس ملف Rust الناتج بأسماء مثل `helper__add` أو `pkg__mod__sym`، وكود التهيئة العلوي للموديول قبل كود الملف الرئيسي.
 - `if __name__ == "__main__":` يُنفَّذ في الملف الرئيسي فقط، ويُلغى في الموديولات المستوردة.
 
+## وضع المشروع (لغات مختلطة)
+
+من v0.31.0 قنطرة تقدر تحوّل مجلد مشروع فيه لغات مختلفة (Python + JavaScript + TypeScript + Go) لـ**crate واحد** بـ Rust:
+
+    qantara build <dir> -o <outdir>
+    qantara project <dir> -o <outdir>     # نفس الأمر
+
+- كل ملف `.py` و`.js`/`.mjs` و`.ts`/`.mts` و`.go` بيتحوّل لـ module مستقل بـ Rust تحت `src/<lang>/<module>.rs` بنفس الواجهات الحالية (std فقط، بدون أي تبعيات)، ويتصدّر بـ `cargo build` عادي.
+- المجلدات المتجاهلة: `.git`، `node_modules`، `target`، `build`، `dist`، `__pycache__`، `.venv`، `venv`، `vendor`، `testdata`، `fixtures*`، وأي مجلد يبدأ بنقطة، ومجلد المخرجات لو كان جوه المشروع.
+- أسماء الـmodules آمنة ومتفرّدة: حروف صغيرة، أي حرف غير alnum بيتحوّل لـ`_`، الاسم اللي يبدأ برقم بياخد `m_`، كلمات Rust المحجوزة بتاخد `_m`، والتكرار بيتفادى بـ`_2`/`_3`.
+- `src/main.rs` بيعمل `mod` لكل لغة (مثلًا `mod py; mod js; mod go;`) وبينادي `__qantara_entry()` لكل module عنده نقطة دخول: Python لو فيه `if __name__ == "__main__"` أو نداء `main()` على المستوى الأعلى، Go لو فيه `func main`، وJS/TS دائمًا (الكود اللي على المستوى الأعلى بيتنفّذ بالترتيب) — وترتيب النداءات بترتيب مسار الملف الأصلي.
+- الأخطاء: افتراضيًا (strict) الملف اللي بيفشل بيتسجّل `error` في `report.json` والأمر بيخرج بكود 1 وباقي الـcrate بيتكتب؛ مع `--lenient` بيتكتب module بديل فيه `panic!` والـcrate بيتصدّر عادي.
+- الأوامر: `-o/--out <outdir>` (افتراضي `<dir>/qantara_out`)، `--lenient`، `--no-optimize`، `--max-errors N`، `-q/--quiet`.
+
+شكل الشجرة الناتجة:
+
+    out/
+      Cargo.toml
+      report.json
+      src/
+        main.rs
+        py/
+          mod.rs
+          hello.rs
+        js/
+          mod.rs
+          app.rs
+        go/
+          mod.rs
+          main.rs
+
+مثال `report.json` (مختصر):
+
+    {
+      "root": "myproj",
+      "files": [
+        { "path": "app.js", "lang": "js", "status": "converted", "rust_module": "js::app", "reason": null },
+        { "path": "hello.py", "lang": "py", "status": "converted", "rust_module": "py::hello", "reason": null },
+        { "path": "main.go", "lang": "go", "status": "converted", "rust_module": "go::main", "reason": null },
+        { "path": "web/index.html", "lang": "html", "status": "skipped", "rust_module": null, "reason": "unsupported language (.html)" },
+        { "path": "lib/calc.dart", "lang": "dart", "status": "skipped", "rust_module": null, "reason": "unsupported language (.dart)" }
+      ],
+      "summary": { "total": 5, "converted": 3, "skipped": 2, "error": 0, "by_lang": {"go": 1, "js": 1, "py": 1} }
+    }
+
+الحدود (v0.31):
+
+- **مفيش نداءات بين اللغات لسه**: كل module مستقل؛ لو ملف Python بيستورد ملف محلي فهو بيتدمج جواه زي الوضع العادي، لكن كود JS ما يقدرش ينادي دالة من module Python والعكس — ده جاي في الإصدار اللي بعده.
+- **ملفات اللغات غير المدعومة بتتخطّى**: `.dart`، `.html`/`.css`، `.java`، `.rb`، `.rs`، `.json`/`.yaml`/`.md` وغيرها بتتسجّل `skipped` بسبب واضح (مش error).
+- الملفات المدعومة بتاخد نفس نطاق الواجهة بتاعتها؛ أي حاجة خارج النطاق بترجع خطأ للملف (أو stub مع `--lenient`).
+
 ## التوسّع والأداء
 
 - **جدول الرموز الموحّد (`src/symtab.rs`)**: فهرسة واحدة لكل الموديولات المحلية (الدوال والأصناف والثوابت مع الموديول والسطر والتوقيع)، وحل الاستيرادات منها، وكشف الاستيراد الدائري والتعريف المكرر.
@@ -250,6 +302,12 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.31.0
+
+- **وضع المشروع (لغات مختلطة)**: `qantara build <dir> -o <outdir>` (و`qantara project <dir>`) يحوّل مجلد فيه Python وJavaScript/TypeScript وGo لـcrate واحد بـ Rust: `Cargo.toml` (edition 2021، بدون تبعيات) + `src/main.rs` بينادي نقطة دخول كل module بترتيب مسار الملف + `src/<lang>/<module>.rs` بأسماء modules آمنة ومتفرّدة + `report.json` بحالة كل ملف (`converted`/`skipped`/`error`) وأسباب التخطي وملخص بالأعداد.
+- **أخطاء الملفات**: strict افتراضيًا (الملف `error` + خروج بكود 1 وباقي الـcrate يتكتب)، و`--lenient` يعمل stub فيه `panic!` للملف الفاشل. الملفات غير المدعومة (`.dart`/`.html`/`.css`/`.json`/`.md`...) بتتسجّل `skipped` بسبب واضح مش error.
+- **اختبارات**: `tests/project.rs` (مشروع مختلط Python+JS+Go، التحقق من الشجرة و`report.json`، تصريف الـcrate بـ`cargo build` وتشغيله والتأكد من ترتيب المخرجات، strict/lenient، تنقية وتفريد أسماء الـmodules) + README (قسم «وضع المشروع (لغات مختلطة)») وCHANGELOG وCargo.toml/Cargo.lock إلى 0.31.0.
 
 ## ما الجديد في v0.30.0
 
