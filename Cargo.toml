@@ -1,6 +1,6 @@
 [package]
 name = "qantara"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2021"
 description = "Qantara: a Python to Rust source translator (declared subset)"
 

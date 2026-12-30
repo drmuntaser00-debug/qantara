@@ -63,6 +63,7 @@ impl Gen {
                     Ty::Str => Ok(format!("({}).chars().count() as i64", a)),
                     Ty::Tuple(ts) => Ok(format!("{}i64", ts.len())),
                     Ty::Json => Ok(format!("__qjson_len(&({}))", a)),
+                    Ty::QVal => Ok(format!("__qval_len(&({}))", a)),
                     _ => Ok(format!("({}.len() as i64)", a)),
                 }
             }
@@ -80,6 +81,7 @@ impl Gen {
                     Ty::Int => Ok(format!("format!(\"{{}}\", {})", a)),
                     Ty::Json => Ok(format!("__qjson_py(&({}))", a)),
                     Ty::Path => Ok(format!("({}).__str()", a)),
+                    Ty::QVal => Ok(format!("__qval_str(&({}))", a)),
                     _ => Ok(format!("__qrepr(&({}))", a)),
                 }
             }
@@ -99,6 +101,7 @@ impl Gen {
                     Ty::Float => Ok(format!("({} as i64)", a)),
                     Ty::Bool => Ok(format!("(if {} {{ 1i64 }} else {{ 0i64 }})", a)),
                     Ty::Json => Ok(format!("({}).__as_i64()", a)),
+                    Ty::QVal => Ok(format!("__qval_to_int(&({}))", a)),
                     _ => Ok(a),
                 }
             }
@@ -195,6 +198,7 @@ impl Gen {
                     )),
                     Ty::Bool => Ok(format!("(if {} {{ 1.0 }} else {{ 0.0 }})", a)),
                     Ty::Json => Ok(format!("({}).__as_f64()", a)),
+                    Ty::QVal => Ok(format!("__qval_to_float(&({}))", a)),
                     _ => Ok(format!("({} as f64)", a)),
                 }
             }
@@ -374,6 +378,9 @@ impl Gen {
                     return self.class_str_expr(&args[0], &cname);
                 }
                 let a = self.gen_expr(&args[0])?;
+                if t == Ty::QVal {
+                    return Ok(format!("__qval_repr(&({}))", a));
+                }
                 Ok(format!("__qrepr(&({}))", a))
             }
             "list" => {

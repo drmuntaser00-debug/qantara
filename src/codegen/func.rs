@@ -411,6 +411,7 @@ impl Gen {
         let saved_gen_buf = self.gen_buf.clone();
         let saved_gen_elem = self.gen_elem.clone();
         let saved_exc = std::mem::take(&mut self.exc_stack);
+        let saved_qval = self.qval.clone();
         self.cur_ret = mi.ret.clone();
         self.cur_class = Some(struct_class.to_string());
         self.cur_def_class = Some(owner_class.to_string());
@@ -444,6 +445,15 @@ impl Gen {
                 struct_class, emit_name
             ));
         }
+        let qv = super::qval::scan_qval_vars(
+            &mi.def.body,
+            &mi.def.params,
+            &self.env,
+            &self.funcs,
+            &self.classes,
+            &self.modules,
+        );
+        self.qval = qv;
         if let Some(body) = body_ir {
             for st in body {
                 if !self.try_lowered_stmt(st) {
@@ -471,6 +481,7 @@ impl Gen {
         self.gen_buf = saved_gen_buf;
         self.gen_elem = saved_gen_elem;
         self.exc_stack = saved_exc;
+        self.qval = saved_qval;
         self.line("}");
         Ok(())
     }
@@ -548,6 +559,7 @@ impl Gen {
         let saved_gen_buf = self.gen_buf.clone();
         let saved_gen_elem = self.gen_elem.clone();
         let saved_exc = self.exc_stack.clone();
+        let saved_qval = self.qval.clone();
         let err_before = self.errors.len();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_stmt(s)));
         let mut reason: Option<String> = None;
@@ -578,6 +590,7 @@ impl Gen {
         self.gen_buf = saved_gen_buf;
         self.gen_elem = saved_gen_elem;
         self.exc_stack = saved_exc;
+        self.qval = saved_qval;
         self.warnings.push(format!(
             "qantara could not translate function '{}': {} (emitted as a stub that panics at runtime)",
             name, reason
@@ -640,6 +653,7 @@ impl Gen {
         let saved_gen_buf = self.gen_buf.clone();
         let saved_gen_elem = self.gen_elem.clone();
         let saved_exc = self.exc_stack.clone();
+        let saved_qval = self.qval.clone();
         let err_before = self.errors.len();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.gen_one_method(struct_class, owner_class, emit_name, mi, body_ir)
@@ -672,6 +686,7 @@ impl Gen {
         self.gen_buf = saved_gen_buf;
         self.gen_elem = saved_gen_elem;
         self.exc_stack = saved_exc;
+        self.qval = saved_qval;
         self.warnings.push(format!(
             "qantara could not translate method '{}.{}': {} (emitted as a stub that panics at runtime)",
             struct_class, emit_name, reason

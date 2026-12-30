@@ -44,6 +44,7 @@ pub enum Ty {
     Str,
     Bool,
     Unit,
+    QVal,
     List(Box<Ty>),
     Dict(Box<Ty>, Box<Ty>),
     Set(Box<Ty>),
@@ -83,6 +84,7 @@ impl Ty {
             Ty::Str => "String".to_string(),
             Ty::Bool => "bool".to_string(),
             Ty::Unit => "()".to_string(),
+            Ty::QVal => "QVal".to_string(),
             Ty::List(t) => format!("Vec<{}>", t.rust()),
             Ty::Dict(k, v) => format!("HashMap<{}, {}>", k.rust(), v.rust()),
             Ty::Set(t) => format!("BTreeSet<{}>", t.rust()),
@@ -142,6 +144,7 @@ impl Ty {
                 | Ty::Json
                 | Ty::Match
                 | Ty::Path
+                | Ty::QVal
         ) || matches!(self, Ty::Tuple(ts) if ts.iter().any(|t| t.needs_clone()))
     }
 

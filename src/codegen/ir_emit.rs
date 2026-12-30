@@ -230,6 +230,9 @@ impl Gen {
                     return Err(format!("assignment to '{}' has no value", name));
                 }
                 let raw = self.gen_expr_ir(value)?;
+                if self.is_qval_target(name) {
+                    return self.qval_bind(name, &ty, raw);
+                }
                 let val = self.copy_val(&ty, raw);
                 if self.declared.contains(name) {
                     let old = self.env.get(name).cloned().unwrap_or(Ty::Int);
@@ -880,6 +883,9 @@ impl Gen {
                 UnOp::Neg => {
                     let t = self.ir_ty(inner)?;
                     let v = self.gen_expr_ir(inner)?;
+                    if t == Ty::QVal {
+                        return Ok(format!("__qval_neg(&({}))", v));
+                    }
                     match t {
                         Ty::Bool => Ok(format!("(-(({}) as i64))", v)),
                         Ty::Int => Ok(format!("__qneg({})", v)),
@@ -890,6 +896,12 @@ impl Gen {
             IrExprKind::Bin { op, l, r } => {
                 let lt = self.ir_ty(l)?;
                 let rt = self.ir_ty(r)?;
+                if lt == Ty::QVal || rt == Ty::QVal {
+                    let ast = e.to_ast().ok_or_else(|| {
+                        "internal IR: dynamic expression cannot be reconstructed".to_string()
+                    })?;
+                    return self.gen_expr(&ast);
+                }
                 let a = self.gen_expr_ir(l)?;
                 let b = self.gen_expr_ir(r)?;
                 match op {

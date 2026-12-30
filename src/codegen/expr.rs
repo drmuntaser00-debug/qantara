@@ -148,6 +148,10 @@ impl Gen {
             let c = self.gen_expr(e)?;
             return Ok(format!("({}).__str()", c));
         }
+        if t == Ty::QVal {
+            let code = self.gen_expr(e)?;
+            return Ok(format!("__qval_str(&({}))", code));
+        }
         let code = self.gen_expr(e)?;
         if t == Ty::Str {
             Ok(code)
@@ -173,6 +177,7 @@ impl Gen {
         }
         let code = self.gen_expr(e)?;
         match t {
+            Ty::QVal => Ok(format!("__qval_str(&({}))", code)),
             Ty::Str => Ok(format!("({}).clone()", code)),
             Ty::Bool => Ok(format!("String::from(__qb({}))", code)),
             Ty::Float => Ok(format!("__qf({})", code)),
@@ -368,6 +373,26 @@ impl Gen {
                 let rt = self.expr_ty(r)?;
                 let a = self.gen_expr(l)?;
                 let b = self.gen_expr(r)?;
+                if lt == Ty::QVal || rt == Ty::QVal {
+                    let helper = match op {
+                        BinOp::Add => "__qval_add",
+                        BinOp::Sub => "__qval_sub",
+                        BinOp::Mul => "__qval_mul",
+                        BinOp::Div => "__qval_div",
+                        BinOp::FloorDiv => "__qval_floordiv",
+                        BinOp::Mod => "__qval_mod",
+                        BinOp::Pow => "__qval_pow",
+                        _ => {
+                            return Err(
+                                "bitwise operators are not supported on dynamic values (QVal)"
+                                    .to_string(),
+                            )
+                        }
+                    };
+                    let ar = self.qval_ref(&lt, &a);
+                    let br = self.qval_ref(&rt, &b);
+                    return Ok(format!("{}({}, {})", helper, ar, br));
+                }
                 match op {
                     BinOp::Div => {
                         if lt == Ty::Path && rt == Ty::Str {
@@ -590,6 +615,9 @@ impl Gen {
                 UnOp::Neg => {
                     let t = self.expr_ty(e)?;
                     let v = self.gen_expr(e)?;
+                    if t == Ty::QVal {
+                        return Ok(format!("__qval_neg(&({}))", v));
+                    }
                     match t {
                         Ty::Bool => Ok(format!("(-(({}) as i64))", v)),
                         Ty::Int => Ok(format!("__qneg({})", v)),
@@ -691,6 +719,10 @@ impl Gen {
                             _ => return Err("tuple index must be an integer literal".to_string()),
                         };
                         Ok(format!("({}).{}", o, n))
+                    }
+                    Ty::QVal => {
+                        let i = self.gen_expr(idx)?;
+                        Ok(format!("__qval_index(&({}), {})", o, i))
                     }
                     Ty::Json => match it {
                         Ty::Str => {
@@ -943,6 +975,19 @@ impl Gen {
                 let rt = self.expr_ty(r)?;
                 let a = self.gen_expr(l)?;
                 let b = self.gen_expr(r)?;
+                if lt == Ty::QVal || rt == Ty::QVal {
+                    let ar = self.qval_ref(&lt, &a);
+                    let br = self.qval_ref(&rt, &b);
+                    return match op {
+                        CmpOp::Eq => Ok(format!("__qval_eq({}, {})", ar, br)),
+                        CmpOp::Ne => Ok(format!("(!__qval_eq({}, {}))", ar, br)),
+                        CmpOp::Lt => Ok(format!("__qval_lt({}, {})", ar, br)),
+                        CmpOp::Le => Ok(format!("__qval_le({}, {})", ar, br)),
+                        CmpOp::Gt => Ok(format!("__qval_gt({}, {})", ar, br)),
+                        CmpOp::Ge => Ok(format!("__qval_ge({}, {})", ar, br)),
+                        _ => Err("unsupported comparison on dynamic values (QVal)".to_string()),
+                    };
+                }
                 if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                     if let (Ty::Class(c1), Ty::Class(c2)) = (&lt, &rt) {
                         if c1 == c2 {
@@ -1435,6 +1480,7 @@ impl Gen {
                 Ty::Float => Ok(format!("{}.push_str(&__qf({}));", var, code)),
                 Ty::Int => Ok(format!("{}.push_str(&format!(\"{{}}\", {}));", var, code)),
                 Ty::Json => Ok(format!("{}.push_str(&__qjson_py(&({})));", var, code)),
+                Ty::QVal => Ok(format!("{}.push_str(&__qval_str(&({})));", var, code)),
                 _ => Ok(format!("{}.push_str(&__qrepr(&({})));", var, code)),
             },
             Some(sp) => {
@@ -1447,6 +1493,12 @@ impl Gen {
                     Ty::Float => format!("__qfmt_f(({}) as f64, {:?})", code, sp),
                     Ty::Str => format!("__qfmt_s(&({}), {:?})", code, sp),
                     Ty::Path => format!("__qfmt_s(&({}).__str(), {:?})", code, sp),
+                    Ty::QVal => {
+                        return Err(format!(
+                            "format spec '{}' is not supported on dynamic values (QVal)",
+                            sp
+                        ))
+                    }
                     _ => return Err(format!("unsupported format spec '{}'", sp)),
                 };
                 Ok(format!("{}.push_str(&{});", var, helper))

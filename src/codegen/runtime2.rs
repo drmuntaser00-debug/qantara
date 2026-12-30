@@ -341,14 +341,345 @@ fn __qstat_variance(v: &[f64]) -> f64 {
 }
 "##;
 
+const R_QVAL: &str = r##"
+#[derive(Clone, Debug)]
+enum QVal {
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Bool(bool),
+}
+fn qint(v: i64) -> QVal { QVal::Int(v) }
+fn qfloat(v: f64) -> QVal { QVal::Float(v) }
+fn qstr(v: &str) -> QVal { QVal::Str(v.to_string()) }
+fn qbool(v: bool) -> QVal { QVal::Bool(v) }
+
+fn __qval_typename(v: &QVal) -> &'static str {
+    match v {
+        QVal::Int(_) => "int",
+        QVal::Float(_) => "float",
+        QVal::Str(_) => "str",
+        QVal::Bool(_) => "bool",
+    }
+}
+fn __qval_fmt_float(x: f64) -> String {
+    if x.is_nan() { return "nan".to_string(); }
+    if x.is_infinite() { return if x > 0.0 { "inf".to_string() } else { "-inf".to_string() }; }
+    let s = format!("{}", x);
+    if s.contains('.') || s.contains('e') || s.contains('E') { s } else { format!("{}.0", s) }
+}
+fn __qval_repr_str(s: &str) -> String {
+    let mut out = String::from("'");
+    for c in s.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+    out
+}
+fn __qval_str(v: &QVal) -> String {
+    match v {
+        QVal::Int(i) => format!("{}", i),
+        QVal::Float(f) => __qval_fmt_float(*f),
+        QVal::Str(s) => s.clone(),
+        QVal::Bool(b) => if *b { "True".to_string() } else { "False".to_string() },
+    }
+}
+fn __qval_repr(v: &QVal) -> String {
+    match v {
+        QVal::Str(s) => __qval_repr_str(s),
+        _ => __qval_str(v),
+    }
+}
+fn __qval_truthy(v: &QVal) -> bool {
+    match v {
+        QVal::Int(i) => *i != 0,
+        QVal::Float(f) => *f != 0.0,
+        QVal::Str(s) => !s.is_empty(),
+        QVal::Bool(b) => *b,
+    }
+}
+fn __qval_float_of(v: &QVal) -> Option<f64> {
+    match v {
+        QVal::Int(i) => Some(*i as f64),
+        QVal::Float(f) => Some(*f),
+        QVal::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        QVal::Str(_) => None,
+    }
+}
+fn __qval_int_of(v: &QVal) -> Option<i64> {
+    match v {
+        QVal::Int(i) => Some(*i),
+        QVal::Bool(b) => Some(if *b { 1 } else { 0 }),
+        _ => None,
+    }
+}
+fn __qval_is_intlike(v: &QVal) -> bool {
+    matches!(v, QVal::Int(_) | QVal::Bool(_))
+}
+fn __qval_is_numeric(v: &QVal) -> bool {
+    matches!(v, QVal::Int(_) | QVal::Float(_) | QVal::Bool(_))
+}
+fn __qval_type_err(op: &str, a: &QVal, b: &QVal) -> ! {
+    __qraise("TypeError", format!("unsupported operand type(s) for {}: '{}' and '{}'", op, __qval_typename(a), __qval_typename(b)))
+}
+fn __qval_iadd(a: i64, b: i64) -> i64 {
+    match a.checked_add(b) { Some(v) => v, None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()) }
+}
+fn __qval_isub(a: i64, b: i64) -> i64 {
+    match a.checked_sub(b) { Some(v) => v, None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()) }
+}
+fn __qval_imul(a: i64, b: i64) -> i64 {
+    match a.checked_mul(b) { Some(v) => v, None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()) }
+}
+fn __qval_ifloordiv(a: i64, b: i64) -> i64 {
+    if b == 0 { __qraise("ZeroDivisionError", "integer division or modulo by zero".to_string()); }
+    let q = match a.checked_div(b) { Some(v) => v, None => __qraise("OverflowError", "integer division overflow".to_string()) };
+    let r = a.checked_rem(b).unwrap_or(0);
+    if r != 0 && ((r < 0) != (b < 0)) {
+        match q.checked_sub(1) { Some(v) => v, None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()) }
+    } else { q }
+}
+fn __qval_imod(a: i64, b: i64) -> i64 {
+    if b == 0 { __qraise("ZeroDivisionError", "integer division or modulo by zero".to_string()); }
+    let r = a.checked_rem(b).unwrap_or(0);
+    if r != 0 && ((r < 0) != (b < 0)) {
+        match r.checked_add(b) { Some(v) => v, None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()) }
+    } else { r }
+}
+fn __qval_add(a: &QVal, b: &QVal) -> QVal {
+    if let (QVal::Str(x), QVal::Str(y)) = (a, b) {
+        return QVal::Str(format!("{}{}", x, y));
+    }
+    if __qval_is_intlike(a) && __qval_is_intlike(b) {
+        return QVal::Int(__qval_iadd(__qval_int_of(a).unwrap(), __qval_int_of(b).unwrap()));
+    }
+    if __qval_is_numeric(a) && __qval_is_numeric(b) {
+        return QVal::Float(__qval_float_of(a).unwrap() + __qval_float_of(b).unwrap());
+    }
+    __qval_type_err("+", a, b)
+}
+fn __qval_sub(a: &QVal, b: &QVal) -> QVal {
+    if __qval_is_intlike(a) && __qval_is_intlike(b) {
+        return QVal::Int(__qval_isub(__qval_int_of(a).unwrap(), __qval_int_of(b).unwrap()));
+    }
+    if __qval_is_numeric(a) && __qval_is_numeric(b) {
+        return QVal::Float(__qval_float_of(a).unwrap() - __qval_float_of(b).unwrap());
+    }
+    __qval_type_err("-", a, b)
+}
+fn __qval_mul(a: &QVal, b: &QVal) -> QVal {
+    if let (QVal::Str(s), other) = (a, b) {
+        if let Some(n) = __qval_int_of(other) {
+            return QVal::Str(if n <= 0 { String::new() } else { s.repeat(n as usize) });
+        }
+    }
+    if let (other, QVal::Str(s)) = (a, b) {
+        if let Some(n) = __qval_int_of(other) {
+            return QVal::Str(if n <= 0 { String::new() } else { s.repeat(n as usize) });
+        }
+    }
+    if __qval_is_intlike(a) && __qval_is_intlike(b) {
+        return QVal::Int(__qval_imul(__qval_int_of(a).unwrap(), __qval_int_of(b).unwrap()));
+    }
+    if __qval_is_numeric(a) && __qval_is_numeric(b) {
+        return QVal::Float(__qval_float_of(a).unwrap() * __qval_float_of(b).unwrap());
+    }
+    __qval_type_err("*", a, b)
+}
+fn __qval_div(a: &QVal, b: &QVal) -> QVal {
+    if __qval_is_numeric(a) && __qval_is_numeric(b) {
+        let y = __qval_float_of(b).unwrap();
+        if y == 0.0 { __qraise("ZeroDivisionError", "division by zero".to_string()); }
+        return QVal::Float(__qval_float_of(a).unwrap() / y);
+    }
+    __qval_type_err("/", a, b)
+}
+fn __qval_floordiv(a: &QVal, b: &QVal) -> QVal {
+    if __qval_is_intlike(a) && __qval_is_intlike(b) {
+        return QVal::Int(__qval_ifloordiv(__qval_int_of(a).unwrap(), __qval_int_of(b).unwrap()));
+    }
+    if __qval_is_numeric(a) && __qval_is_numeric(b) {
+        let y = __qval_float_of(b).unwrap();
+        if y == 0.0 { __qraise("ZeroDivisionError", "float floor division by zero".to_string()); }
+        return QVal::Float((__qval_float_of(a).unwrap() / y).floor());
+    }
+    __qval_type_err("//", a, b)
+}
+fn __qval_mod(a: &QVal, b: &QVal) -> QVal {
+    if __qval_is_intlike(a) && __qval_is_intlike(b) {
+        return QVal::Int(__qval_imod(__qval_int_of(a).unwrap(), __qval_int_of(b).unwrap()));
+    }
+    if __qval_is_numeric(a) && __qval_is_numeric(b) {
+        let x = __qval_float_of(a).unwrap();
+        let y = __qval_float_of(b).unwrap();
+        if y == 0.0 { __qraise("ZeroDivisionError", "float modulo".to_string()); }
+        let r = x % y;
+        return QVal::Float(if r != 0.0 && ((r < 0.0) != (y < 0.0)) { r + y } else { r });
+    }
+    __qval_type_err("%", a, b)
+}
+fn __qval_pow(a: &QVal, b: &QVal) -> QVal {
+    if __qval_is_intlike(a) && __qval_is_intlike(b) {
+        let base = __qval_int_of(a).unwrap();
+        let exp = __qval_int_of(b).unwrap();
+        if exp < 0 {
+            return QVal::Float((base as f64).powf(exp as f64));
+        }
+        let mut result: i64 = 1;
+        let mut bb = base;
+        let mut e = exp;
+        while e > 0 {
+            if e % 2 == 1 {
+                result = __qval_imul(result, bb);
+            }
+            e /= 2;
+            if e > 0 {
+                bb = __qval_imul(bb, bb);
+            }
+        }
+        return QVal::Int(result);
+    }
+    if __qval_is_numeric(a) && __qval_is_numeric(b) {
+        return QVal::Float(__qval_float_of(a).unwrap().powf(__qval_float_of(b).unwrap()));
+    }
+    __qval_type_err("**", a, b)
+}
+fn __qval_neg(v: &QVal) -> QVal {
+    match v {
+        QVal::Int(i) => match i.checked_neg() {
+            Some(x) => QVal::Int(x),
+            None => __qraise("OverflowError", "integer overflow: result does not fit in i64".to_string()),
+        },
+        QVal::Float(f) => QVal::Float(-*f),
+        QVal::Bool(b) => QVal::Int(if *b { -1 } else { 0 }),
+        QVal::Str(_) => __qraise("TypeError", "bad operand type for unary -: 'str'".to_string()),
+    }
+}
+fn __qval_eq(a: &QVal, b: &QVal) -> bool {
+    match (a, b) {
+        (QVal::Str(x), QVal::Str(y)) => x == y,
+        (QVal::Int(x), QVal::Int(y)) => x == y,
+        (QVal::Bool(x), QVal::Bool(y)) => x == y,
+        (QVal::Int(x), QVal::Bool(y)) | (QVal::Bool(y), QVal::Int(x)) => *x == if *y { 1 } else { 0 },
+        (QVal::Float(x), QVal::Float(y)) => x == y,
+        (QVal::Float(x), QVal::Int(y)) | (QVal::Int(y), QVal::Float(x)) => *x == (*y as f64),
+        (QVal::Float(x), QVal::Bool(y)) | (QVal::Bool(y), QVal::Float(x)) => *x == if *y { 1.0 } else { 0.0 },
+        _ => false,
+    }
+}
+fn __qval_lt(a: &QVal, b: &QVal) -> bool {
+    match (a, b) {
+        (QVal::Str(x), QVal::Str(y)) => x < y,
+        _ => {
+            if let (Some(x), Some(y)) = (__qval_float_of(a), __qval_float_of(b)) {
+                x < y
+            } else {
+                __qraise("TypeError", format!("'<' not supported between instances of '{}' and '{}'", __qval_typename(a), __qval_typename(b)))
+            }
+        }
+    }
+}
+fn __qval_le(a: &QVal, b: &QVal) -> bool {
+    match (a, b) {
+        (QVal::Str(x), QVal::Str(y)) => x <= y,
+        _ => {
+            if let (Some(x), Some(y)) = (__qval_float_of(a), __qval_float_of(b)) {
+                x <= y
+            } else {
+                __qraise("TypeError", format!("'<=' not supported between instances of '{}' and '{}'", __qval_typename(a), __qval_typename(b)))
+            }
+        }
+    }
+}
+fn __qval_gt(a: &QVal, b: &QVal) -> bool {
+    match (a, b) {
+        (QVal::Str(x), QVal::Str(y)) => x > y,
+        _ => {
+            if let (Some(x), Some(y)) = (__qval_float_of(a), __qval_float_of(b)) {
+                x > y
+            } else {
+                __qraise("TypeError", format!("'>' not supported between instances of '{}' and '{}'", __qval_typename(a), __qval_typename(b)))
+            }
+        }
+    }
+}
+fn __qval_ge(a: &QVal, b: &QVal) -> bool {
+    match (a, b) {
+        (QVal::Str(x), QVal::Str(y)) => x >= y,
+        _ => {
+            if let (Some(x), Some(y)) = (__qval_float_of(a), __qval_float_of(b)) {
+                x >= y
+            } else {
+                __qraise("TypeError", format!("'>=' not supported between instances of '{}' and '{}'", __qval_typename(a), __qval_typename(b)))
+            }
+        }
+    }
+}
+fn __qval_len(v: &QVal) -> i64 {
+    match v {
+        QVal::Str(s) => s.chars().count() as i64,
+        _ => __qraise("TypeError", format!("object of type '{}' has no len()", __qval_typename(v))),
+    }
+}
+fn __qval_index(v: &QVal, i: i64) -> QVal {
+    match v {
+        QVal::Str(s) => {
+            let cs: Vec<char> = s.chars().collect();
+            let r = if i < 0 { cs.len() as i64 + i } else { i };
+            if r < 0 || r as usize >= cs.len() {
+                __qraise("IndexError", "string index out of range".to_string());
+            }
+            QVal::Str(cs[r as usize].to_string())
+        }
+        _ => __qraise("TypeError", format!("'{}' object is not subscriptable", __qval_typename(v))),
+    }
+}
+fn __qval_to_int(v: &QVal) -> i64 {
+    match v {
+        QVal::Int(i) => *i,
+        QVal::Bool(b) => if *b { 1 } else { 0 },
+        QVal::Float(f) => *f as i64,
+        QVal::Str(s) => s.trim().parse::<i64>().unwrap_or_else(|_| __qraise("ValueError", "invalid literal for int()".to_string())),
+    }
+}
+fn __qval_to_float(v: &QVal) -> f64 {
+    match v {
+        QVal::Int(i) => *i as f64,
+        QVal::Float(f) => *f,
+        QVal::Bool(b) => if *b { 1.0 } else { 0.0 },
+        QVal::Str(s) => s.trim().parse::<f64>().unwrap_or_else(|_| __qraise("ValueError", "could not convert string to float".to_string())),
+    }
+}
+impl QRepr for QVal { fn qrepr(&self) -> String { __qval_repr(self) } }
+impl QTruth for QVal { fn qtruthy(&self) -> bool { __qval_truthy(self) } }
+impl QIsNone for QVal { fn qis_none(&self) -> bool { false } }
+"##;
+
 pub(crate) fn extra_requirements(body: &str) -> String {
     let triggers = [
         "__qcount", "__qcycle", "__qzip_longest", "__qpermutations", "__qcwr", "__qnlargest",
         "__qbisect_", "__qtextwrap_", "__qmode", "__qstat_variance", "__qpath_", "__qcsv_",
         "QCsvWriterD", "QCsvDictWriterD", "QStringIO", "QStat",
     ];
-    if triggers.iter().any(|t| body.contains(t)) {
-        " QError __qraise QTruth QIsNone".to_string()
+    let uses_qval = body.contains("QVal")
+        || body.contains("__qval_")
+        || body.contains("qint(")
+        || body.contains("qfloat(")
+        || body.contains("qstr(")
+        || body.contains("qbool(");
+    if triggers.iter().any(|t| body.contains(t)) || uses_qval {
+        if uses_qval {
+            " QError __qraise QTruth QIsNone QRepr".to_string()
+        } else {
+            " QError __qraise QTruth QIsNone".to_string()
+        }
     } else {
         String::new()
     }
@@ -395,6 +726,16 @@ pub(crate) fn select_extra_helpers(body: &str) -> String {
         || body.contains("__qstat_variance")
     {
         out.push_str(R_MISC);
+        out.push('\n');
+    }
+    if body.contains("QVal")
+        || body.contains("__qval_")
+        || body.contains("qint(")
+        || body.contains("qfloat(")
+        || body.contains("qstr(")
+        || body.contains("qbool(")
+    {
+        out.push_str(R_QVAL);
         out.push('\n');
     }
     out

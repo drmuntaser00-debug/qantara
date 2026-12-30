@@ -1,6 +1,16 @@
 # سجل التغييرات — قنطرة (Qantara)
 
 
+## v0.23.0 (2026-12-30)
+
+بدل الرفض — الجزء الأول: الوضع الدينامي (QVal):
+
+- **`Ty::QVal` + enum `QVal`** في الـ runtime المولّد (`Int(i64) | Float(f64) | Str(String) | Bool(bool)`) مع مساعدات `qint/qfloat/qstr/qbool` للحساب بقواعد بايثون (ترقية int+float لـfloat، جمع النصوص، `//` و`%` و`**` بقواعد بايثون، رفع `TypeError` لعمليات غلط زي `int + str` و`ZeroDivisionError`)، والمقارنة (`__qval_eq/lt/le/gt/ge`)، و`__qval_truthy`، و`__qval_str/__qval_repr` للطباعة وf-strings، و`__qval_len` و`__qval_index` للنصوص، و`__qval_to_int/__qval_to_float`. الـ helpers بتتولّد وقت الاستخدام بس.
+- **ترقية تلقائية**: لو متغير محلي في دالة اتسندله أكتر من نوع أساسي (int/float/str/bool) — اللي كان بيطلّع خطأ «variable changes type» — بيتحوّل لـ`QVal` ويتولّد `let mut x: QVal = qint(1);` وباقي الإسنادات بتحوّل القيم بـ`qstr/qfloat/qbool`، وكل العمليات والمقارنات والشروط والطباعة وf-strings و`len()` والفهرسة على المتغير ده بتمر عبر مساعدات QVal. من غير أي flag (تلقائي).
+- **الثابت زي ما هو**: الخلط بين نوع أساسي ونوع تاني (زي list مع int/str) لسه بيطلّع خطأ «changes type» واضح، والبارامترات والقيم الراجعة من الدوال و`for` لسه مش QVal في النسخة الأولى.
+- **fixtures جديدة**: `86_qval_basic` (int ثم str ثم float ثم bool مع طباعة وعمليات ومقارنة) و`87_qval_mix` (ترقية int+float و`//` و`%` و`*` للنصوص وشروط if) + تحديث `tests/golden/INDEX.md` (87 fixture فردي)، واختبارات وحدة للماسح في `src/codegen/qval.rs`.
+- **توثيق**: قسم «الوضع الدينامي (QVal)» في README، وCargo.toml/Cargo.lock إلى 0.23.0.
+
 ## v0.22.0 (2026-12-30)
 
 بدل الرفض — الجزء الأول:

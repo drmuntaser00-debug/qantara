@@ -20,6 +20,9 @@ impl Gen {
                     return Err(format!("assignment to '{}' has no value", name));
                 }
                 let raw = self.gen_expr(value)?;
+                if self.is_qval_target(name) {
+                    return self.qval_bind(name, &ty, raw);
+                }
                 let val = self.copy_val(&ty, raw);
                 if self.declared.contains(name) {
                     let old = self.env.get(name).cloned().unwrap_or(Ty::Int);
@@ -1049,6 +1052,26 @@ impl Gen {
         vty: &Ty,
         raw_rhs: &str,
     ) -> Result<String, String> {
+        if *cur_ty == Ty::QVal || *vty == Ty::QVal {
+            let helper = match op {
+                BinOp::Add => "__qval_add",
+                BinOp::Sub => "__qval_sub",
+                BinOp::Mul => "__qval_mul",
+                BinOp::Div => "__qval_div",
+                BinOp::FloorDiv => "__qval_floordiv",
+                BinOp::Mod => "__qval_mod",
+                BinOp::Pow => "__qval_pow",
+                _ => {
+                    return Err(
+                        "augmented assignment operator is not supported on dynamic values (QVal)"
+                            .to_string(),
+                    )
+                }
+            };
+            let a = self.qval_ref(cur_ty, cur_code);
+            let b = self.qval_ref(vty, raw_rhs);
+            return Ok(format!("{}({}, {})", helper, a, b));
+        }
         let rhs = if *vty != *cur_ty
             && (cur_ty.numeric() || vty.numeric())
             && !(cur_ty.numeric() && vty.numeric())

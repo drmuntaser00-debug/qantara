@@ -153,6 +153,18 @@ pub fn infer_ty(
         Expr::Bin { op, l, r } => {
             let a = infer_ty(l, env, funcs, classes, modules)?;
             let b = infer_ty(r, env, funcs, classes, modules)?;
+            if a == Ty::QVal || b == Ty::QVal {
+                let ok_a = matches!(&a, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool);
+                let ok_b = matches!(&b, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool);
+                let ok_op = matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod | BinOp::Pow
+                );
+                if ok_a && ok_b && ok_op {
+                    return Ok(Ty::QVal);
+                }
+                return Err(format!("unsupported operation between {:?} and {:?}", a, b));
+            }
             match op {
                 BinOp::Div => {
                     if a == Ty::Path && (b == Ty::Str || b == Ty::Path) {
@@ -297,6 +309,14 @@ pub fn infer_ty(
             if a == Ty::Unit || b == Ty::Unit {
                 return Err("'and'/'or' operands have no value".to_string());
             }
+            if a == Ty::QVal || b == Ty::QVal {
+                let ok_a = matches!(&a, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool);
+                let ok_b = matches!(&b, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool);
+                if ok_a && ok_b {
+                    return Ok(Ty::QVal);
+                }
+                return Err(format!("'and'/'or' between {:?} and {:?} is not supported", a, b));
+            }
             if a == b {
                 Ok(a)
             } else {
@@ -314,7 +334,9 @@ pub fn infer_ty(
                     }
                 }
                 UnOp::Neg => {
-                    if t == Ty::Bool {
+                    if t == Ty::QVal {
+                        Ok(Ty::QVal)
+                    } else if t == Ty::Bool {
                         Ok(Ty::Int)
                     } else if t.numeric() {
                         Ok(t)
@@ -391,6 +413,14 @@ pub fn infer_ty(
             _ => {
                 let a = infer_ty(l, env, funcs, classes, modules)?;
                 let b = infer_ty(r, env, funcs, classes, modules)?;
+                if a == Ty::QVal || b == Ty::QVal {
+                    let ok_a = matches!(&a, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool);
+                    let ok_b = matches!(&b, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool);
+                    if ok_a && ok_b {
+                        return Ok(Ty::Bool);
+                    }
+                    return Err(format!("cannot compare {:?} and {:?}", a, b));
+                }
                 match op {
                     CmpOp::Eq | CmpOp::Ne => {
                         if a == b
@@ -590,6 +620,13 @@ pub fn infer_ty(
                     Ty::Str | Ty::Int => Ok(Ty::Json),
                     _ => Err("json index must be a string key or int index".to_string()),
                 },
+                Ty::QVal => {
+                    if i == Ty::Int {
+                        Ok(Ty::QVal)
+                    } else {
+                        Err("indexing a dynamic value needs an integer index".to_string())
+                    }
+                }
                 _ => Err("indexing a non-container value".to_string()),
             }
         }
@@ -1735,7 +1772,8 @@ pub(crate) fn call_ty(
                 | Ty::Set(_)
                 | Ty::Tuple(_)
                 | Ty::Deque(_)
-                | Ty::Json => Ok(Ty::Int),
+                | Ty::Json
+                | Ty::QVal => Ok(Ty::Int),
                 _ => Err("len() needs a list, string, dict, set, tuple or json value".to_string()),
             }
         }
@@ -1767,7 +1805,7 @@ pub(crate) fn call_ty(
                 return Ok(Ty::Int);
             }
             match t {
-                Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Json => Ok(Ty::Int),
+                Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Json | Ty::QVal => Ok(Ty::Int),
                 _ => Err("int() supports int, float, bool, str or json values".to_string()),
             }
         }
@@ -1860,7 +1898,7 @@ pub(crate) fn call_ty(
             need_args(name, args, 1)?;
             let t = infer_ty(&args[0], env, funcs, classes, modules)?;
             match t {
-                Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Json => Ok(Ty::Float),
+                Ty::Int | Ty::Float | Ty::Bool | Ty::Str | Ty::Json | Ty::QVal => Ok(Ty::Float),
                 _ => Err("float() supports int, float, bool, str or json values".to_string()),
             }
         }

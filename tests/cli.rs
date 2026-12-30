@@ -406,7 +406,7 @@ fn run_qantara(args: &[&str], stdin: &str) -> std::process::Output {
 
 #[test]
 fn semantic_errors_are_collected_with_line_column_and_codes() {
-    let src = "x = 1\ny = x + missing_name\ncount = 1\ncount = \"two\"\nz = unknown_fn(1)\n";
+    let src = "x = 1\ny = x + missing_name\ncount = [1]\ncount = \"two\"\nz = unknown_fn(1)\n";
     let out = run_qantara(&["--json-diagnostics", "-"], src);
     assert!(!out.status.success());
     let text = String::from_utf8_lossy(&out.stderr);

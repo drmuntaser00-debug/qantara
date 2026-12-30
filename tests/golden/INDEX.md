@@ -90,3 +90,5 @@ package_demo c0ef1ca76c4c388d 18
 83_collections2 fe8ace85cb405a0a 29
 84_stringio febd580ae1a2fc4e 23
 85_statistics2 e9b9508fdeeb62a5 14
+86_qval_basic ded66d7447c4de76 64
+87_qval_mix 1db6ce665fce0495 63

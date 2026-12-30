@@ -12,6 +12,7 @@ mod func;
 mod helpers;
 mod ir_emit;
 mod lib_std;
+mod qval;
 mod runtime;
 mod runtime2;
 mod stmt;
@@ -48,6 +49,7 @@ pub(crate) struct Gen {
     pub(crate) max_errors: usize,
     pub(crate) lenient: bool,
     pub(crate) warnings: Vec<String>,
+    pub(crate) qval: HashSet<String>,
 }
 
 pub(crate) fn stmt_has_try(s: &Stmt) -> bool {
@@ -203,6 +205,7 @@ pub fn generate_collect_full(
         max_errors,
         lenient,
         warnings: Vec::new(),
+        qval: HashSet::new(),
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -233,12 +236,16 @@ pub fn generate_collect_full(
         }
     }
     for s in stmts {
-        if let Stmt::FuncDef { name, .. } = s {
+        if let Stmt::FuncDef { name, params, body, .. } = s {
             if rust_fns.iter().any(|n| n == name) {
                 continue;
             }
+            let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+            let qv = qval::scan_qval_vars(body, &pnames, &HashMap::new(), &g.funcs, &g.classes, &g.modules);
+            g.qval = qv;
             if g.lenient {
                 g.lenient_top_func(s);
+                g.qval.clear();
                 continue;
             }
         }
@@ -247,8 +254,21 @@ pub fn generate_collect_full(
         }
         if let Stmt::FuncDef { .. } = s {
             g.try_stmt(s);
+            g.qval.clear();
         }
     }
+    let main_body: Vec<Stmt> = stmts
+        .iter()
+        .filter(|s| {
+            !matches!(
+                s,
+                Stmt::FuncDef { .. } | Stmt::ClassDef { .. } | Stmt::Import { .. } | Stmt::FromImport { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    let mq = qval::scan_qval_vars(&main_body, &[], &HashMap::new(), &g.funcs, &g.classes, &g.modules);
+    g.qval = mq;
     g.out.push_str("fn main() {\n");
     g.indent = 1;
     g.declared.clear();
