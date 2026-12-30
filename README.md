@@ -4,10 +4,10 @@
 
 ## الحالة
 
-نسخة v0.24.0. فيه **واجهتان أماميتان**:
+نسخة v0.25.0. فيه **واجهتان أماميتان**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
-2. **JavaScript (نطاق معلن) → Rust** (جديد في v0.24.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبin من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط.
+2. **JavaScript (نطاق معلن) → Rust** (من v0.24.0، وموسّعة في v0.25.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط.
 
 الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن تصريفه بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`. الاختيار بين الواجهتين تلقائي من الامتداد: `.js`/`.mjs` → JavaScript، وأي حاجة تانية (`.py`) → Python، ويمكن تجبر اللغة بـ `--lang js|py`.
 
@@ -15,18 +15,18 @@
 
 | المسار | المحتوى |
 |---|---|
-| `src/lib.rs` | نقاط الدخول العامة (`convert`, `check`, `convert_file`, `convert_js`, `check_js`)
-| `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` | تحليل Python (lexer/parser/AST)
-| `src/types/` | الأنواع الأساسية (`Ty`, `FuncSig`, ...), جمع البرنامج، استنتاج الأنواع، المكتبات القياسية، الأصناف
-| `src/codegen/` | توليد Rust: `mod` (`Gen`), `runtime`, `expr`, `stmt`, `func`, `builtins`, `lib_std`, `qval`, `ir_emit`
-| `src/ir/` | التمثيل الوسيط المكتوب الأنواع: `mod`, `lower`, `opt` (المحسّن)
-| `src/project.rs`, `src/project_v2.rs`, `src/symtab.rs`, `src/multierror.rs`, `src/cache.rs` | المشاريع متعددة الملفات، جدول الرموز، جمع الأخطاء، الكاش
-| `src/hoist.rs`, `src/raw.rs`, `src/stdlib2.rs`, `src/stdlib2.rs` | الدوال المحلية على IR، بلوك Rust اليدوي، مكتبات إضافية
-| **`src/js/`** | **واجهة JavaScript**: `ast.rs`, `lexer.rs`, `parser.rs`, `codegen.rs`, `runtime.txt`, `mod.rs`
-| `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON
-| `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version
-| `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript
-| `fixtures/` و`fixtures_js/` | fixtures للـPython (87) وللـJavaScript (10)
+| `src/lib.rs` | نقاط الدخول العامة (`convert`, `check`, `convert_file`, `convert_js`, `check_js`) |
+| `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` | تحليل Python (lexer/parser/AST) |
+| `src/types/` | الأنواع الأساسية (`Ty`, `FuncSig`, ...), جمع البرنامج، استنتاج الأنواع، المكتبات القياسية، الأصناف |
+| `src/codegen/` | توليد Rust: `mod` (`Gen`), `runtime`, `expr`, `stmt`, `func`, `builtins`, `lib_std`, `qval`, `ir_emit` |
+| `src/ir/` | التمثيل الوسيط المكتوب الأنواع: `mod`, `lower`, `opt` (المحسّن) |
+| `src/project.rs`, `src/project_v2.rs`, `src/symtab.rs`, `src/multierror.rs`, `src/cache.rs` | المشاريع متعددة الملفات، جدول الرموز، جمع الأخطاء، الكاش |
+| `src/hoist.rs`, `src/raw.rs`, `src/stdlib2.rs` | الدوال المحلية على IR، بلوك Rust اليدوي، مكتبات إضافية |
+| **`src/js/`** | **واجهة JavaScript**: `ast.rs`, `lexer.rs`, `parser.rs`, `codegen.rs`, `runtime.txt`, `mod.rs` |
+| `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
+| `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version |
+| `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript |
+| `fixtures/` و`fixtures_js/` | fixtures للـPython (87) وللـJavaScript (16) |
 
 ## الواجهة الثانية: JavaScript
 
@@ -49,20 +49,28 @@
         Num(f64),
         Str(String),
         Arr(Vec<JsVal>),
-        Obj(Vec<(String, JsVal)>),
+        Obj(Rc<RefCell<Vec<(String, JsVal)>>>),
+        Fn(Rc<JsClosure>),
     }
+
+الدوال والأسهم بقت قيم `JsVal::Fn` (جدول دوال مولّد `__js_dispatch` + `JsClosure { id, env }` بالمتغيرات الحرة الملتقطة)، والكائنات `Rc<RefCell<..>>` فـ`this` والإسناد على نفس الكائن شغالين.
 
 ### المدعوم في النطاق
 
 | المجال | المدعوم |
 |---|---|
-| المتغيرات | `let` / `const` / `var` (كلهم متغيرات Rust قابلة للإسناد)، إعادة الإسناد، `= += -= *= /= %=`، `++` و`--` (قبل وبعد) |
+| المتغيرات | `let` / `const` / `var` (كلهم متغيرات Rust قابلة للإسناد)، إعادة الإسناد، `= += -= *= /= %=`، `++` و`--` (قبل وبعد)، فك التسلسل الهدّام `const [a, b] = arr` و`const { x, y: z } = obj` |
 | القيم | أرقام (`f64` زي JavaScript بالظبط)، نصوص بعلامة `'` أو `"` أو backtick، `true/false`، `null`، `undefined`، `NaN`، `Infinity`، مصفوفات `[...]`، كائنات `{ key: value }` (maps بمفاتيح نصية) |
-| العمليات | `+ - * / % **`، المقارنات `== != === !== < <= > >=`، المنطقية `&& \|\| !` (بقصر الدائرة)، السالب الأحادي `-x` |
-| التحكم | `if / else if / else`، `while`، `for (init; cond; step)`، `for (const x of arr)`، `break` و`continue` |
-| الدوال | `function name(a, b) { ... }` مع `return` والاستدعاء الذاتي، ودوال السهم `const f = (a, b) => ...` أو `x => ...` (0–2 بارامتر، جسم تعبير أو بلوك) |
+| العمليات | `+ - * / % **`، المقارنات `== != === !== < <= > >=`، المنطقية `&& \|\| !` (بقصر الدائرة)، السالب الأحادي `-x`، ternary `a ? b : c` |
+| التحكم | `if / else if / else`، `while`، `for (init; cond; step)`، `for (const x of arr)`، `break` و`continue`، `switch/case/default` مع fallthrough صح |
+| الدوال وclosures | `function name(a, b) { ... }` مع `return` والاستدعاء الذاتي وباقي المعاملات `...rest`؛ دوال السهم `const f = (a, b) => ...` أو `x => ...`؛ الـclosure بيلتقط المتغيرات الخارجية وقت الإنشاء (`const f = x => x + offset`، `makeAdder(7)(3)`)؛ استدعاء قيمة دالة محفوظة في متغير |
+| دوال أعلى-رتبة | `arr.map/filter/reduce/forEach/find/findIndex/some/every/sort(compareFn)` بـarrow أو دالة مسمّاة |
+| الأصناف | `class` مع `constructor` وmethods وحقول `field = expr` و`new` و`this` و`static`، و`extends` (وراثة بسيطة بدمج الحقول والطرق والـconstructor) |
+| الأخطاء | `throw "msg"` و`throw new Error("msg")` (كمان `TypeError`/`RangeError`)، و`try/catch/finally` بـ`return` جوه `try`/`catch` شغال |
+| تفكيك/spread | `[...arr, x]`، `{...obj, k: v}`، `f(...args)`، `...rest` في الدوال والأسهم |
+| JSON | `JSON.stringify` (كائنات/مصفوفات/نصوص/أرقام/bool/null) و`JSON.parse` (recursive descent) |
 | الطباعة | `console.log(...)` بعدة وسائط — نفس شكل Node: `true/false`، `undefined`، `[ 1, 2 ]`، `{ a: 1 }`، `[ 'a', 'b' ]` |
-| النصوص | `length`، الفهرسة `s[i]`، `toUpperCase`، `toLowerCase`، `trim`، `slice`، `substring`، `indexOf`، `includes`، `startsWith`، `endsWith`، `split`، `repeat`، `charAt`، `charCodeAt`، `concat`، `replace` |
+| النصوص | `length`، الفهرسة `s[i]`، `toUpperCase`، `toLowerCase`، `trim`، `trimStart`، `trimEnd`، `slice`، `substring`، `indexOf`، `includes`، `startsWith`، `endsWith`، `split`، `repeat`، `charAt`، `charCodeAt`، `concat`، `replace` |
 | المصفوفات | `length`، الفهرسة والإسناد `a[i] = v`، `push`، `pop`، `shift`، `unshift`، `join`، `indexOf`، `includes`، `slice`، `reverse`، `sort`، `concat`، `for..of` |
 | الكائنات | `obj.key` و`obj["key"]` قراءة وإسناد، `hasOwnProperty` |
 | الدوال المدمجة | `Math.floor/ceil/round/abs/sqrt/pow/min/max/trunc/sign` و`Math.PI/E/LN2/LN10/SQRT2`، `parseInt`، `parseFloat`، `Number`، `String`، `Boolean`، `isNaN`، `isFinite`، `Array.isArray` |
@@ -87,21 +95,22 @@
     { name: 'Mona', score: 14 }
     big
 
-يتولّد منه `fn main` فيه `let mut __v_nums: JsVal = JsVal::Arr(vec![...]);`، وحلقات `for` بتتحول لـ`loop` بليبلات عشان `continue` يكمّل الـstep، والدوال بتتحول لـ`fn __f_<name>(__args: &[JsVal]) -> JsVal` — فالاستدعاء قبل التعريف (hoisting) شغال، والاستدعاء بعدد وسائط أقل أو أكتر شغال (`undefined` للناقص).
+يتولّد منه `fn main` فيه `let mut __v_nums: JsVal = JsVal::Arr(vec![...]);`، وحلقات `for` بتتحول لـ`loop` بليبلات عشان `continue` يكمّل الـstep، والدوال بتتحول لـ`fn __f_<id>(__env, __args) -> JsVal` مربوطة بجدول، والـclosures بـ`__make_fn(id, env)` — فالاستدعاء قبل التعريف (hoisting) شغال، والاستدعاء بعدد وسائط أقل أو أكتر شغال (`undefined` للناقص).
 
 ### القيود (خارج النطاق)
 
-- `class` و`new` و`this` و`switch` و`try/catch` و`throw` و`do` و`typeof` و`instanceof` و`delete` و`import/export` و`async/await` و`yield` — بترجع خطأ واضح بسطر:عمود.
-- مفيش `function` كتعبير (`let f = function() {}`) ولا دوال سهم جوه تعبير (زي `map(x => ...)`) — دوال السهم بتتحول لدوال عليا بس لما تتسند لـ`const/let` في جملة.
-- مفيش closures ولا `map/filter/reduce/forEach` (بتاخد callbacks).
-- مفيش `for...in` ولا bitwise (`& | ^ << >>`) ولا ternary `? :` ولا فك تسلسل `const {a, b} = obj` ولا spread.
-- الكائنات والـprototypes مش مدعومين (كائنات = maps بمفاتيح نصية بترتيب الإدخال)، و`===` على المصفوفات والكائنات بيقارن بالقيمة مش بالمرجع.
+- مفيش getters/setters ولا `super` ولا `instanceof`/`typeof`/`delete`/`do`/`for..in`/bitwise ولا `import/export`/`async/await`/`yield` — بترجع خطأ واضح بسطر:عمود.
+- مفيش `function` كتعبير (`let f = function() {}`).
+- الـclosures بتلتقط القيم بالنسخ وقت الإنشاء، فإسناد لمتغير خارجي جوه closure مش بيظهر برّه (القراءة شغالة).
+- الوراثة المتعددة بكود مستقل، والـconstructor الابن لازم ياخد نفس أسماء بارامترات الأب لو بيستخدمها، ومفيش تفكيك بارامترات.
+- الكائنات والـprototypes مش مدعومين (كائنات = maps بمفاتيح نصية بترتيب الإدخال)، و`===` على المصفوفات بيقارن بالقيمة مش بالمرجع؛ والكائنات بتتقارن بالمرجع.
 - الأنواع كلها ديناميكية (`JsVal`) فالأداء أبطأ من Python→Rust اللي بيطلع أنواع ثابتة (i64/String/Vec) — الأولوية هنا للتطابق مع ناتج Node مش للسرعة.
-- مفيش Date ولا Math.random ولا RegExp ولا JSON ولا I/O — المخرجات حتمية.
+- مفيش Date ولا Math.random ولا RegExp ولا I/O — المخرجات حتمية.
+- `console.log` بيطبع المصفوفات بأكثر من 6 عناصر في سطر واحد بينما Node بيكسرها أسطر (الفروقات دي في اختباراتنا بتتجنب).
 
 ### اختبارات JavaScript
 
-`tests/js.rs` بيترجم كل ملفات `fixtures_js/*.js` لـRust ويصرّفها بـ`rustc` ويشغّلها ويقارن stdout بالبايت مع `node <file>`. لو `node` مش موجود في PATH الاختبار بيتخطّى برسالة واضحة بدل ما يفشل. على CI (`ubuntu-latest`) الـNode موجود، فالمقارنة بتشتغل كاملة.
+`tests/js.rs` بيترجم كل ملفات `fixtures_js/*.js` (16 fixture) لـRust ويصرّفها بـ`rustc` ويشغّلها ويقارن stdout بالبايت مع `node <file>`. لو `node` مش موجود في PATH الاختبار بيتخطى برسالة واضحة بدل ما يفشل. على CI (`ubuntu-latest`) الـNode موجود، فالمقارنة بتشتغل كاملة.
 
 ## واجهة Python
 
@@ -139,7 +148,7 @@ rustc out.rs -o out && ./out
 | الدوال المدمجة | `len/str/int/float/bool/abs/sum/min/max/sorted/map/filter/enumerate/zip/any/all/round/isinstance/chr/ord/repr/range/list/set` مع `key=` و`sum(xs, start)` و`round(x, n)` |
 | f-strings | `{expr}`, `{{ }}`, ومواصفات مصغّرة `{:<10}` `{:>10}` `{:^10}` `{:05d}` `{:x}` `{:b}` `{:,.2f}` |
 | نصوص متعددة الأسطر | `"""..."""` و`'''...'''`، واستمرار بشرطة خلفية، واستمرار ضمني داخل `()` و`[]` و`{}` |
-| match/case | أنماط حرفية، `_`، التقاط متغير كآخر حالة، OR `case 1 | 2:`، حارس `case _ if cond:` |
+| match/case | أنماط حرفية، `_`، التقاط متغير كآخر حالة، OR `case 1 \| 2:`، حارس `case _ if cond:` |
 | tuples/lists/sets/dicts | فهرسة وسالبة، إسناد، slicing `x[a:b:c]`، `append/pop/remove/extend/insert/sort/index/count/clear/copy/reverse`، `add/remove/union/intersection/difference`، `keys/values/items/get/update/pop/setdefault`، `defaultdict`، `deque` |
 | نصوص | `upper/lower/replace/split/join/strip/splitlines/startswith/endswith/count/find/isdigit/isalpha/isalnum/isspace/title/capitalize/zfill/center/ljust/rjust/format/encode/decode`، `%` formatting، والجمع والتكرار والفهرسة والـslicing |
 | comprehensions/lambda | `[x*2 for x in xs]` مع `if`، وlambda مع `sorted(key=)`/`map`/`filter`/`reduce` |
@@ -223,8 +232,16 @@ rustc out.rs -o out && ./out
 
 AGPL-3.0 (راجع ملف LICENSE).
 
+## ما الجديد في v0.25.0
+
+- **JavaScript: closures ودوال أعلى-رتبة** — دوال السهم بقت قيم `JsVal::Fn` بجدول دوال وenv ملتقط، و`map/filter/reduce/forEach/find/findIndex/some/every/sort(compareFn)` شغالين، و`const f = x => x + offset` و`makeAdder(7)(3)`.
+- **أصناف**: `class` مع `constructor` وmethods وحقول و`new` و`this` و`static` و`extends` بسيط، والكائنات `Rc<RefCell<..>>`.
+- **تحكم**: `switch/case/default` بـfallthrough، ternary، `throw`/`try/catch/finally` مع `return` جواها.
+- **تفكيك وspread وrest وJSON**: `const [a, b] = arr`، `const { x, y: z } = obj`، `[...arr, x]`، `{...obj, k: v}`، `f(...args)`، `...rest`، `JSON.stringify/parse`.
+- **اختبارات**: 6 fixtures جديدة (`11`..`16`) — الإجمالي 16 fixture + تحديث `tests/js.rs`، وCargo.toml/Cargo.lock إلى 0.25.0.
+
 ## ما الجديد في v0.24.0
 
-- **الواجهة الثانية: JavaScript (نطاق معلن) → Rust** — قسم كامل فوق: الـlexer/parser/codegen في `src/js/`، runtime `JsVal` ديناميكي يطابق Node في الطباعة والحساب، `--lang js|py` واكتشاف تلقائي من `.js`/`.mjs`، تشخيصات `line:col`، ودعم `.js` في أدوات MCP، و10 fixtures في `fixtures_js/` + `tests/js.rs` يقارن stdout مع `node`، وCargo.toml/Cargo.lock إلى 0.24.0.
+- **الواجهة الثانية: JavaScript (نطاق معلن) → Rust** — قسم كامل فوق: الـlexer/parser/codegen في `src/js/`، runtime `JsVal` ديناميكي يطابق Node في الطباعة والحساب، `--lang js|py` واكتشاف تلقائي من `.js`/`.mjs`، تشخيصات `line:col`، ودعم `.js` في أدوات MCP، و10 fixtures في `fixtures_js/` + `tests/js.rs` يقارن stdout مع `node`.
 
 سجل التغييرات الكامل لكل الإصدارات في `CHANGELOG.md`، وتفاصيل كل إصدار أقدم في وسمه على GitHub (Tags/Releases).
