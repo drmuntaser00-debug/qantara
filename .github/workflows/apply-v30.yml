@@ -14,9 +14,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Apply patch
         run: |
-          rm -f /tmp/v30.patch
-          for f in .qpatch/fd*; do cat "$f"; echo; done > /tmp/v30.patch
-          git apply --ignore-whitespace --recount --whitespace=nowarn /tmp/v30.patch
+          for f in .qpatch/fd*; do
+            echo "APPLY $f"
+            if ! git apply --ignore-whitespace --recount --whitespace=nowarn "$f"; then
+              echo "FAILED $f"
+              git apply --check -v --ignore-whitespace --recount "$f" || true
+              exit 1
+            fi
+          done
       - name: Build
         run: cargo build --release
       - name: Test
