@@ -1,0 +1,46 @@
+name: apply-v41-delta-tmp
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    if: github.repository == 'drmuntaser00-debug/qantara'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Apply delta chunks and commit
+        run: |
+          set -e
+          git config user.name 'qantara-bot'
+          git config user.email 'drmuntaser00@icloud.com'
+          python3 - <<'PY'
+          import lzma, subprocess, os
+          chunks = [
+              ('.q41_d1.b64', 'v0.41: project linking — constants and classes + hoist capture order + while walrus'),
+              ('.q41_d2.b64', 'v0.41: tests — v041, traces harness + golden fixtures'),
+              ('.q41_d3.b64', 'v0.41: docs and version — README, CHANGELOG, Cargo 0.41.0'),
+          ]
+          for fn, msg in chunks:
+              data = lzma.open(fn, 'rb').read()
+              pf = '/tmp/' + fn + '.patch'
+              open(pf, 'wb').write(data)
+              subprocess.run(['git', 'apply', '--check', pf], check=True)
+              subprocess.run(['git', 'apply', pf], check=True)
+              subprocess.run(['git', 'add', '-A'], check=True)
+              subprocess.run(['git', 'commit', '-m', msg], check=True)
+          for fn in ['.q41_d1.b64','.q41_d2.b64','.q41_d3.b64']:
+              if os.path.exists(fn):
+                  subprocess.run(['git','rm','-f',fn], check=True)
+          subprocess.run(['git','rm','-f','.github/workflows/apply-v41-delta-tmp.yml'], check=True)
+          subprocess.run(['git','commit','-m','v0.41: remove temp delta files'], check=True)
+          subprocess.run(['git','push','origin','main'], check=True)
+          PY
