@@ -528,23 +528,78 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
         }
         if c.is_ascii_digit() {
             let start = i;
+            if c == '0'
+                && i + 1 < chars.len()
+                && matches!(chars[i + 1], 'x' | 'X' | 'o' | 'O' | 'b' | 'B')
+            {
+                let kind = chars[i + 1].to_ascii_lowercase();
+                let radix = match kind {
+                    'x' => 16,
+                    'o' => 8,
+                    _ => 2,
+                };
+                i += 2;
+                let digit_start = i;
+                while i < chars.len() {
+                    let d = chars[i];
+                    let ok = match kind {
+                        'x' => d.is_ascii_hexdigit(),
+                        'o' => ('0'..='7').contains(&d),
+                        _ => d == '0' || d == '1',
+                    };
+                    if ok || d == '_' {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let text: String = chars[start..i].iter().collect();
+                let digits: String = chars[digit_start..i]
+                    .iter()
+                    .filter(|c| **c != '_')
+                    .collect();
+                if digits.is_empty() {
+                    return Err(format!("line {}:{}: bad number {}", ln, col, text));
+                }
+                let v = i64::from_str_radix(&digits, radix)
+                    .map_err(|_| format!("line {}:{}: bad number {}", ln, col, text))?;
+                out.push(Token::Int(v));
+                out_spans.push((ln, col));
+                continue;
+            }
             let mut has_dot = false;
-            while i < chars.len() {
-                let d = chars[i];
-                if d.is_ascii_digit() {
+            while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                i += 1;
+            }
+            if i < chars.len()
+                && chars[i] == '.'
+                && !has_dot
+                && i + 1 < chars.len()
+                && chars[i + 1].is_ascii_digit()
+            {
+                has_dot = true;
+                i += 1;
+                while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
                     i += 1;
-                } else if d == '.'
-                    && !has_dot
-                    && i + 1 < chars.len()
-                    && chars[i + 1].is_ascii_digit()
-                {
-                    has_dot = true;
-                    i += 1;
-                } else {
-                    break;
                 }
             }
-            let text: String = chars[start..i].iter().collect();
+            if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+                let mut j = i + 1;
+                if j < chars.len() && (chars[j] == '+' || chars[j] == '-') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j].is_ascii_digit() {
+                    has_dot = true;
+                    i = j;
+                    while i < chars.len() && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
+            }
+            let text: String = chars[start..i]
+                .iter()
+                .filter(|c| **c != '_')
+                .collect();
             if has_dot {
                 let v: f64 = text
                     .parse()

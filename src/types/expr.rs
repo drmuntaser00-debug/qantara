@@ -554,7 +554,7 @@ pub fn infer_ty(
                 })?
             };
             let mut lenv = env.clone();
-            lenv.insert(var.clone(), elem_ty);
+            bind_comp_vars(&mut lenv, var, &elem_ty)?;
             if let Some(c) = cond {
                 let ct = infer_ty(c, &lenv, funcs, classes, modules)?;
                 if ct == Ty::Unit {
@@ -1749,6 +1749,35 @@ pub(crate) fn method_call_ty(
     }
 }
 
+fn bind_comp_vars(lenv: &mut HashMap<String, Ty>, vars_s: &str, et: &Ty) -> Result<(), String> {
+    let vars: Vec<&str> = vars_s
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if vars.is_empty() {
+        return Err("comprehension needs a loop variable".to_string());
+    }
+    if vars.len() == 1 {
+        lenv.insert(vars[0].to_string(), et.clone());
+        return Ok(());
+    }
+    match et {
+        Ty::Tuple(ts) if ts.len() == vars.len() => {
+            for (v, t) in vars.iter().zip(ts.iter()) {
+                lenv.insert((*v).to_string(), t.clone());
+            }
+            Ok(())
+        }
+        Ty::Tuple(ts) => Err(format!(
+            "comprehension unpacks {} names from a {}-tuple",
+            vars.len(),
+            ts.len()
+        )),
+        _ => Err("comprehension tuple unpacking needs a tuple element".to_string()),
+    }
+}
+
 pub(crate) fn call_ty(
     name: &str,
     args: &[Expr],
@@ -1758,6 +1787,81 @@ pub(crate) fn call_ty(
     classes: &HashMap<String, ClassInfo>,
     modules: &ModuleEnv,
 ) -> Result<Ty, String> {
+    if name == "__qantara_ifexp" {
+        if !kwargs.is_empty() || args.len() != 3 {
+            return Err("conditional expression form is invalid".to_string());
+        }
+        let ct = infer_ty(&args[0], env, funcs, classes, modules)?;
+        if ct == Ty::Unit {
+            return Err("conditional expression condition has no value".to_string());
+        }
+        let a = infer_ty(&args[1], env, funcs, classes, modules)?;
+        let b = infer_ty(&args[2], env, funcs, classes, modules)?;
+        if a == Ty::Unit || b == Ty::Unit {
+            return Err("conditional expression branch has no value".to_string());
+        }
+        if a == b {
+            return Ok(a);
+        }
+        if a == Ty::QVal || b == Ty::QVal {
+            return Ok(Ty::QVal);
+        }
+        return Err(format!(
+            "conditional expression branches have different types: {:?} and {:?}",
+            a, b
+        ));
+    }
+    if name == "__qantara_dictcomp" || name == "__qantara_setcomp" {
+        if !kwargs.is_empty() {
+            return Err("comprehension form is invalid".to_string());
+        }
+        let is_dict = name == "__qantara_dictcomp";
+        let need = if is_dict { 5 } else { 4 };
+        if args.len() != need {
+            return Err("comprehension form is invalid".to_string());
+        }
+        let vars_s = match &args[3] {
+            Expr::Str(s) if is_dict => s.clone(),
+            _ => String::new(),
+        };
+        let (vars_s, iter_e, cond_e, elem_a, elem_b) = if is_dict {
+            (
+                vars_s,
+                &args[2],
+                &args[4],
+                Some(&args[0]),
+                Some(&args[1]),
+            )
+        } else {
+            let vs = match &args[2] {
+                Expr::Str(s) => s.clone(),
+                _ => return Err("comprehension variables form is invalid".to_string()),
+            };
+            (vs, &args[1], &args[3], Some(&args[0]), None)
+        };
+        let ity = infer_ty(iter_e, env, funcs, classes, modules)?;
+        let et = elem_type_of_iter(&ity)
+            .ok_or_else(|| "comprehension needs an iterable".to_string())?;
+        let mut lenv = env.clone();
+        bind_comp_vars(&mut lenv, &vars_s, &et)?;
+        let ct = infer_ty(cond_e, &lenv, funcs, classes, modules)?;
+        if ct == Ty::Unit {
+            return Err("comprehension condition has no value".to_string());
+        }
+        if is_dict {
+            let kt = infer_ty(elem_a.unwrap(), &lenv, funcs, classes, modules)?;
+            let vt = infer_ty(elem_b.unwrap(), &lenv, funcs, classes, modules)?;
+            if kt == Ty::Unit || vt == Ty::Unit {
+                return Err("comprehension expression has no value".to_string());
+            }
+            return Ok(Ty::Dict(Box::new(kt), Box::new(vt)));
+        }
+        let out = infer_ty(elem_a.unwrap(), &lenv, funcs, classes, modules)?;
+        if out == Ty::Unit {
+            return Err("comprehension expression has no value".to_string());
+        }
+        return Ok(Ty::Set(Box::new(out)));
+    }
     if let Some(Ty::Partial(fname, bound)) = env.get(name) {
         let fname = fname.clone();
         let bound = *bound;

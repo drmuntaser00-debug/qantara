@@ -544,17 +544,43 @@ impl Parser {
                         _ => Err("@lru_cache must be followed by a def".to_string()),
                     };
                 }
-                if dec != "staticmethod" && dec != "property" && dec != "dataclass" {
+                if dec != "staticmethod"
+                    && dec != "property"
+                    && dec != "classmethod"
+                    && dec != "dataclass"
+                {
+                    if self.lenient {
+                        if self.at(&Token::LParen) {
+                            self.skip_balanced_parens()?;
+                        }
+                        if self.at(&Token::Newline) {
+                            self.next();
+                        }
+                        eprintln!(
+                            "line {}: warning[E010]: decorator @{} ignored in lenient mode",
+                            self.cur_line(),
+                            dec
+                        );
+                        let inner = self.parse_stmt_inner()?;
+                        return match inner {
+                            Stmt::FuncDef { .. } | Stmt::ClassDef { .. } => Ok(inner),
+                            _ => Err(format!("decorator @{} must be followed by a def or class", dec)),
+                        };
+                    }
                     return Err(format!(
-                        "decorator @{} is not supported (supported: @staticmethod, @property, @dataclass, @lru_cache)",
+                        "decorator @{} is not supported (supported: @staticmethod, @property, @classmethod, @dataclass, @lru_cache)",
                         dec
                     ));
                 }
                 if self.at(&Token::LParen) {
-                    return Err(format!(
-                        "decorator @{} with arguments is not supported",
-                        dec
-                    ));
+                    if dec == "dataclass" {
+                        self.skip_balanced_parens()?;
+                    } else {
+                        return Err(format!(
+                            "decorator @{} with arguments is not supported",
+                            dec
+                        ));
+                    }
                 }
                 if self.at(&Token::Newline) {
                     self.next();
@@ -573,6 +599,20 @@ impl Parser {
                 } else {
                     match inner {
                         Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => {
+                            if dec == "classmethod" {
+                                let mut params = params;
+                                if !params.is_empty() {
+                                    params.remove(0);
+                                }
+                                return Ok(Stmt::FuncDef {
+                                    name,
+                                    params,
+                                    body,
+                                    is_static: true,
+                                    is_property: false,
+                                    is_lru_cache: false,
+                                });
+                            }
                             if is_static || is_property || is_lru_cache {
                                 return Err(format!("multiple decorators are not supported (@{})", dec));
                             }
@@ -1001,35 +1041,92 @@ impl Parser {
             }
             Token::KwWith => {
                 self.next();
-                let path = self.parse_expr()?;
-                self.expect(&Token::KwAs)?;
-                let as_name = self.expect_name()?;
+                let mut items: Vec<(Expr, Option<String>)> = Vec::new();
+                loop {
+                    let e = self.parse_expr()?;
+                    let as_name = if self.at(&Token::KwAs) {
+                        self.next();
+                        Some(self.expect_name()?)
+                    } else {
+                        None
+                    };
+                    items.push((e, as_name));
+                    if self.at(&Token::Comma) {
+                        self.next();
+                        if self.at(&Token::Colon) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
-                match path {
-                    Expr::Call { name, args, kwargs } if name == "open" => {
-                        if kwargs.is_empty() && (args.len() == 1 || args.len() == 2) {
-                            let path_expr = args[0].clone();
-                            let mode = if args.len() == 2 {
-                                Some(args[1].clone())
-                            } else {
-                                None
-                            };
-                            Ok(Stmt::With {
-                                path: path_expr,
-                                mode,
-                                as_name,
-                                body,
-                            })
-                        } else {
-                            Err("open() takes a path and an optional mode".to_string())
+                if items.len() == 1 && items[0].1.is_some() {
+                    let open_parts = match &items[0].0 {
+                        Expr::Call { name, args, kwargs }
+                            if name == "open"
+                                && kwargs.is_empty()
+                                && (args.len() == 1 || args.len() == 2) =>
+                        {
+                            Some((
+                                args[0].clone(),
+                                if args.len() == 2 {
+                                    Some(args[1].clone())
+                                } else {
+                                    None
+                                },
+                            ))
                         }
+                        _ => None,
+                    };
+                    if let Some((path_expr, mode)) = open_parts {
+                        let as_name = items.remove(0).1.unwrap();
+                        return Ok(Stmt::With {
+                            path: path_expr,
+                            mode,
+                            as_name,
+                            body,
+                        });
                     }
-                    _ => Err("with statement only supports 'with open(...) as name:'".to_string()),
+                }
+                eprintln!(
+                    "line {}: warning[E010]: generic 'with' lowered without context-manager __enter__/__exit__ semantics",
+                    self.cur_line()
+                );
+                let mut wrapped: Vec<Stmt> = Vec::new();
+                for (expr, as_name) in items {
+                    match as_name {
+                        Some(n) => wrapped.push(Stmt::Assign { name: n, value: expr }),
+                        None => wrapped.push(Stmt::ExprStmt(expr)),
+                    }
+                }
+                wrapped.extend(body);
+                Ok(Stmt::If {
+                    cond: Expr::Bool(true),
+                    body: wrapped,
+                    orelse: Vec::new(),
+                })
+            }
+            Token::KwGlobal => {
+                self.next();
+                let mut names = vec![self.expect_name()?];
+                while self.at(&Token::Comma) {
+                    self.next();
+                    names.push(self.expect_name()?);
+                }
+                self.expect(&Token::Newline)?;
+                if self.lenient {
+                    eprintln!(
+                        "line {}: warning[E010]: 'global {}' accepted without module-global semantics",
+                        self.cur_line(),
+                        names.join(", ")
+                    );
+                    Ok(Stmt::Pass)
+                } else {
+                    Err("global is not supported: pass values as arguments or return them".to_string())
                 }
             }
-            Token::KwGlobal => Err("global is not supported: pass values as arguments or return them"
-                .to_string()),
             Token::KwNonlocal => Err(
                 "nonlocal is not supported: pass values as arguments or return them".to_string(),
             ),
@@ -1156,7 +1253,19 @@ impl Parser {
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_or()
+        let body = self.parse_or()?;
+        if self.at(&Token::KwIf) {
+            self.next();
+            let cond = self.parse_or()?;
+            self.expect(&Token::KwElse)?;
+            let orelse = self.parse_expr()?;
+            return Ok(Expr::Call {
+                name: "__qantara_ifexp".to_string(),
+                args: vec![cond, body, orelse],
+                kwargs: Vec::new(),
+            });
+        }
+        Ok(body)
     }
 
     fn parse_or(&mut self) -> Result<Expr, String> {
@@ -1373,7 +1482,11 @@ impl Parser {
                     break;
                 }
             }
-            args.push(self.parse_expr()?);
+            let mut a = self.parse_expr()?;
+            if self.at(&Token::KwFor) {
+                a = self.parse_comp(a)?;
+            }
+            args.push(a);
             if self.at(&Token::Comma) {
                 self.next();
             } else {
@@ -1517,6 +1630,66 @@ impl Parser {
         Ok(Expr::FStr(merged))
     }
 
+    fn skip_balanced_parens(&mut self) -> Result<(), String> {
+        self.expect(&Token::LParen)?;
+        let mut depth = 1usize;
+        while depth > 0 {
+            match self.peek() {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::Eof => break,
+                _ => {}
+            }
+            self.next();
+        }
+        Ok(())
+    }
+
+    fn parse_comp_var_list(&mut self) -> Result<String, String> {
+        let mut vars = vec![self.expect_name()?];
+        while self.at(&Token::Comma) {
+            self.next();
+            vars.push(self.expect_name()?);
+        }
+        Ok(vars.join(","))
+    }
+
+    fn parse_comp_cond(&mut self) -> Result<Option<Box<Expr>>, String> {
+        let mut cond: Option<Expr> = None;
+        while self.at(&Token::KwIf) {
+            self.next();
+            let c = self.parse_or()?;
+            cond = Some(match cond {
+                None => c,
+                Some(prev) => Expr::BoolOp {
+                    op: BoolOp::And,
+                    l: Box::new(prev),
+                    r: Box::new(c),
+                },
+            });
+        }
+        Ok(cond.map(Box::new))
+    }
+
+    fn parse_comp_tail(&mut self) -> Result<(String, Expr, Option<Box<Expr>>), String> {
+        self.expect(&Token::KwFor)?;
+        let var = self.parse_comp_var_list()?;
+        self.expect(&Token::KwIn)?;
+        let iter = self.parse_or()?;
+        let cond = self.parse_comp_cond()?;
+        Ok((var, iter, cond))
+    }
+
+    fn parse_comp(&mut self, elem: Expr) -> Result<Expr, String> {
+        let (var, iter, cond) = self.parse_comp_tail()?;
+        Ok(Expr::ListComp {
+            elem: Box::new(elem),
+            var,
+            iter: Box::new(iter),
+            cond,
+        })
+    }
+
     fn parse_atom(&mut self) -> Result<Expr, String> {
         match self.peek().clone() {
             Token::Int(n) => {
@@ -1581,7 +1754,9 @@ impl Parser {
                 }
                 let first = self.parse_expr()?;
                 if self.at(&Token::KwFor) {
-                    return Err("generator expressions are not supported".to_string());
+                    let lc = self.parse_comp(first)?;
+                    self.expect(&Token::RParen)?;
+                    return Ok(lc);
                 }
                 if self.at(&Token::Comma) {
                     let mut items = vec![first];
@@ -1607,28 +1782,9 @@ impl Parser {
                 }
                 let first = self.parse_expr()?;
                 if self.at(&Token::KwFor) {
-                    self.next();
-                    let var = self.expect_name()?;
-                    if self.at(&Token::Comma) {
-                        return Err(
-                            "tuple unpacking in a comprehension is not supported yet".to_string()
-                        );
-                    }
-                    self.expect(&Token::KwIn)?;
-                    let iter = self.parse_expr()?;
-                    let cond = if self.at(&Token::KwIf) {
-                        self.next();
-                        Some(Box::new(self.parse_expr()?))
-                    } else {
-                        None
-                    };
+                    let lc = self.parse_comp(first)?;
                     self.expect(&Token::RBracket)?;
-                    return Ok(Expr::ListComp {
-                        elem: Box::new(first),
-                        var,
-                        iter: Box::new(iter),
-                        cond,
-                    });
+                    return Ok(lc);
                 }
                 let mut items = vec![first];
                 while self.at(&Token::Comma) {
@@ -1652,6 +1808,21 @@ impl Parser {
                     let mut pairs = Vec::new();
                     self.next();
                     let v = self.parse_expr()?;
+                    if self.at(&Token::KwFor) {
+                        let (var, iter, cond) = self.parse_comp_tail()?;
+                        self.expect(&Token::RBrace)?;
+                        return Ok(Expr::Call {
+                            name: "__qantara_dictcomp".to_string(),
+                            args: vec![
+                                first,
+                                v,
+                                iter,
+                                Expr::Str(var),
+                                cond.map(|c| *c).unwrap_or(Expr::Bool(true)),
+                            ],
+                            kwargs: Vec::new(),
+                        });
+                    }
                     pairs.push((first, v));
                     while self.at(&Token::Comma) {
                         self.next();
@@ -1665,6 +1836,19 @@ impl Parser {
                     }
                     self.expect(&Token::RBrace)?;
                     Ok(Expr::Dict(pairs))
+                } else if self.at(&Token::KwFor) {
+                    let (var, iter, cond) = self.parse_comp_tail()?;
+                    self.expect(&Token::RBrace)?;
+                    Ok(Expr::Call {
+                        name: "__qantara_setcomp".to_string(),
+                        args: vec![
+                            first,
+                            iter,
+                            Expr::Str(var),
+                            cond.map(|c| *c).unwrap_or(Expr::Bool(true)),
+                        ],
+                        kwargs: Vec::new(),
+                    })
                 } else {
                     let mut items = vec![first];
                     while self.at(&Token::Comma) {

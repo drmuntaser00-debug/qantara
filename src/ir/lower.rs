@@ -57,6 +57,11 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn lower_expr(&self, e: &Expr) -> IrExpr {
+        if let Expr::Call { name, .. } = e {
+            if name.starts_with("__qantara_") {
+                return self.fallback(e);
+            }
+        }
         if let Expr::Lambda { params, body } = e {
             let inner = self.lower_expr(body);
             return IrExpr {

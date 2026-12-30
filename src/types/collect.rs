@@ -333,10 +333,24 @@ impl<'a> Scan<'a> {
                     self.walk_expr(iter, env);
                 }
                 let mut lenv = env.clone();
-                if is_range {
-                    lenv.insert(var.clone(), Ty::Int);
-                } else if let Some(t) = self.ty(iter, env).and_then(|x| elem_type_of_iter(&x)) {
-                    lenv.insert(var.clone(), t);
+                let et = if is_range {
+                    Some(Ty::Int)
+                } else {
+                    self.ty(iter, env).and_then(|x| elem_type_of_iter(&x))
+                };
+                if let Some(t) = et {
+                    let vars: Vec<&str> = var
+                        .split(',')
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if vars.len() == 1 {
+                        lenv.insert(vars[0].to_string(), t);
+                    } else if let Ty::Tuple(ts) = &t {
+                        for (v, ty) in vars.iter().zip(ts.iter()) {
+                            lenv.insert((*v).to_string(), ty.clone());
+                        }
+                    }
                 }
                 self.walk_expr(elem, &lenv);
                 if let Some(c) = cond {
