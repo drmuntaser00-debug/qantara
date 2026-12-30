@@ -237,7 +237,7 @@ fn rejects_out_of_scope_code() {
     assert!(qantara::convert("import numpy\n").is_err());
     assert!(qantara::convert("x = lambda: 1\n").is_err());
     assert!(qantara::convert("x = yield 1\n").is_err());
-    assert!(qantara::convert("try:\n    x = 1\nfinally:\n    y = 2\n").is_err());
+    assert!(qantara::convert("try:\n    x = 1\nfinally:\n    y = 2\n").is_ok());
 }
 
 #[test]

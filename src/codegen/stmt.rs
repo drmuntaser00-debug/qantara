@@ -693,9 +693,6 @@ impl Gen {
                 Ok(())
             }
             Stmt::Try { body, handlers, orelse, finally } => {
-                if handlers.is_empty() && !finally.is_empty() {
-                    return Err("try/finally without except is not supported".to_string());
-                }
                 self.check_try_body(body, &HashSet::new())?;
                 for h in handlers {
                     self.check_try_body(&h.body, &HashSet::new())?;
