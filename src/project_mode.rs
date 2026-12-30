@@ -296,6 +296,109 @@ fn source_has_entry(src: &str, lang: Lang) -> bool {
     }
 }
 
+fn python_hint_calls(source: &str) -> String {
+    let mut calls: Vec<String> = Vec::new();
+    for line in source.lines() {
+        if !line.starts_with("def ") {
+            continue;
+        }
+        let rest = &line[4..];
+        let open = match rest.find('(') {
+            Some(o) => o,
+            None => continue,
+        };
+        let name = rest[..open].trim();
+        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let close = match rest.rfind(')') {
+            Some(c) => c,
+            None => continue,
+        };
+        if close <= open {
+            continue;
+        }
+        let inside = &rest[open + 1..close];
+        let mut parts: Vec<String> = Vec::new();
+        let mut depth = 0i32;
+        let mut cur = String::new();
+        for ch in inside.chars() {
+            match ch {
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    parts.push(cur.clone());
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        if !cur.trim().is_empty() {
+            parts.push(cur);
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let mut lits: Vec<String> = Vec::new();
+        let mut ok = true;
+        let mut any = false;
+        for part in parts {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            if p.starts_with('*') || p.starts_with('/') {
+                ok = false;
+                break;
+            }
+            let colon = match p.find(':') {
+                Some(c) => c,
+                None => {
+                    ok = false;
+                    break;
+                }
+            };
+            let after = p[colon + 1..].trim();
+            let annot = after.split('=').next().unwrap_or(after).trim();
+            let lit = match annot {
+                "int" => "0",
+                "float" => "0.0",
+                "str" => "\"\"",
+                "bool" => "False",
+                "list" | "List" => "[0]",
+                _ => {
+                    ok = false;
+                    break;
+                }
+            };
+            any = true;
+            lits.push(lit.to_string());
+        }
+        if ok && any && !lits.is_empty() {
+            calls.push(format!("    {}({})", name, lits.join(", ")));
+        }
+    }
+    if calls.is_empty() {
+        return source.to_string();
+    }
+    let mut out = source.to_string();
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str("\nif False:\n");
+    for c in calls {
+        out.push_str(&c);
+        out.push('\n');
+    }
+    out
+}
+
 fn stub_module(rel: &str, reason: &str) -> String {
     let first = reason.lines().next().unwrap_or("conversion failed");
     let msg = if first.is_empty() {
@@ -429,6 +532,14 @@ fn render_report(
         s.push_str(&format!(
             "      \"to_file\": \"{}\",\n",
             json_escape(&l.to_file)
+        ));
+        s.push_str(&format!(
+            "      \"from_lang\": \"{}\",\n",
+            json_escape(&l.from_lang)
+        ));
+        s.push_str(&format!(
+            "      \"to_lang\": \"{}\",\n",
+            json_escape(&l.to_lang)
         ));
         s.push_str(&format!(
             "      \"symbol\": \"{}\",\n",
@@ -588,6 +699,9 @@ pub fn build_project(
         let mut fopts = opts.clone();
         fopts.standalone = true;
         let mut conv_src = j.source.clone();
+        if j.lang == Lang::Py {
+            conv_src = python_hint_calls(&conv_src);
+        }
         let is_js = j.lang == Lang::Js || j.lang == Lang::Ts;
         if is_js {
             conv_src = crate::project_links::js_clean_source(&j.source);
@@ -618,6 +732,22 @@ pub fn build_project(
     // sibling module are linked to the real Rust functions in that module.
     let mut links: Vec<crate::project_links::LinkEntry> = Vec::new();
     let mut py_deps: HashMap<String, Vec<String>> = HashMap::new();
+    let js_targets: Vec<crate::project_links::JsCrossTarget> = {
+        let idxs: Vec<usize> = (0..jobs.len())
+            .filter(|&i| jobs[i].lang == Lang::Js || jobs[i].lang == Lang::Ts)
+            .collect();
+        let inputs: Vec<crate::project_links::JsFileInput> = idxs
+            .iter()
+            .map(|&i| crate::project_links::JsFileInput {
+                rel: jobs[i].rel.clone(),
+                full: jobs[i].full.clone(),
+                lang: jobs[i].lang.dir().to_string(),
+                source: jobs[i].source.clone(),
+                rust: jobs[i].rust.clone(),
+            })
+            .collect();
+        crate::project_links::build_js_targets(&inputs)
+    };
     {
         let py_idx: Vec<usize> = (0..jobs.len())
             .filter(|&i| jobs[i].lang == Lang::Py)
@@ -632,7 +762,7 @@ pub fn build_project(
                 rust: jobs[i].rust.clone(),
             })
             .collect();
-        let plans = crate::project_links::plan_python(&inputs);
+        let plans = crate::project_links::plan_python(&inputs, &js_targets);
         for (k, &ji) in py_idx.iter().enumerate() {
             let plan = &plans[k];
             for w in &plan.warnings {
@@ -643,7 +773,8 @@ pub fn build_project(
             if let Some(new_src) = &plan.new_source {
                 let mut fopts = opts.clone();
                 fopts.standalone = true;
-                match crate::convert_file_opts(new_src, &jobs[ji].abs, &fopts) {
+                let hinted = python_hint_calls(new_src);
+                match crate::convert_file_opts(&hinted, &jobs[ji].abs, &fopts) {
                     Ok(rust) => {
                         jobs[ji].rust = Some(rust);
                         jobs[ji].status = "converted".to_string();
@@ -672,6 +803,22 @@ pub fn build_project(
         }
     }
 
+    let py_targets: Vec<crate::project_links::PyCrossTarget> = {
+        let idxs: Vec<usize> = (0..jobs.len())
+            .filter(|&i| jobs[i].lang == Lang::Py)
+            .collect();
+        let inputs: Vec<crate::project_links::PyFileInput> = idxs
+            .iter()
+            .map(|&i| crate::project_links::PyFileInput {
+                rel: jobs[i].rel.clone(),
+                abs: jobs[i].abs.clone(),
+                full: jobs[i].full.clone(),
+                source: jobs[i].source.clone(),
+                rust: jobs[i].rust.clone(),
+            })
+            .collect();
+        crate::project_links::build_py_targets(&inputs)
+    };
     // Go: link functions across files of the same package (v0.36.0).
     {
         let go_idx: Vec<usize> = (0..jobs.len())
@@ -686,7 +833,7 @@ pub fn build_project(
                 rust: jobs[i].rust.clone(),
             })
             .collect();
-        let plans = crate::project_links::plan_go(&inputs);
+        let plans = crate::project_links::plan_go(&inputs, &py_targets);
         for (k, &ji) in go_idx.iter().enumerate() {
             let plan = &plans[k];
             for w in &plan.warnings {
@@ -738,7 +885,7 @@ pub fn build_project(
                 rust: jobs[i].rust.clone(),
             })
             .collect();
-        let plans = crate::project_links::plan_js(&inputs);
+        let plans = crate::project_links::plan_js(&inputs, &py_targets);
         for (k, &ji) in js_idx.iter().enumerate() {
             let plan = &plans[k];
             for w in &plan.warnings {
@@ -775,7 +922,19 @@ pub fn build_project(
                 .cloned()
                 .filter(|&i| jobs[i].lang == lang && jobs[i].rust.is_some())
                 .collect();
+            if idxs.is_empty() {
+                continue;
+            }
             if idxs.len() < 2 {
+                let ji = idxs[0];
+                if let Some(k) = js_idx.iter().position(|&x| x == ji) {
+                    if let Some(rust) = jobs[ji].rust.take() {
+                        match crate::project_links::js_apply_rewrites_single(&rust, &plans[k].rewrites) {
+                            Some(newr) => jobs[ji].rust = Some(newr),
+                            None => jobs[ji].rust = Some(rust),
+                        }
+                    }
+                }
                 continue;
             }
             let mut prefix: Option<String> = None;
@@ -821,6 +980,40 @@ pub fn build_project(
             }
             if any {
                 js_rt.insert(ld.to_string(), rt);
+            }
+        }
+        let mut needed: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for l in &links {
+            if l.from_lang == "py"
+                && l.status == "linked"
+                && (l.to_lang == "js" || l.to_lang == "ts")
+            {
+                let e = needed.entry(l.to_file.clone()).or_default();
+                if !e.contains(&l.symbol) {
+                    e.push(l.symbol.clone());
+                }
+            }
+        }
+        for (rel, syms) in needed {
+            if let Some(ji) = jobs.iter().position(|j| j.rel == rel) {
+                if let Some(rust) = jobs[ji].rust.take() {
+                    let mut newr = rust;
+                    if let Some(target) = js_targets.iter().find(|t| t.rel == rel) {
+                        for sym in syms {
+                            if let Some(f) = target.funcs.get(&sym) {
+                                if f.linkable {
+                                    newr.push_str(&crate::project_links::js_adapter_code(
+                                        &sym,
+                                        f.fn_id,
+                                        &f.params,
+                                        f.ret,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    jobs[ji].rust = Some(newr);
+                }
             }
         }
     }

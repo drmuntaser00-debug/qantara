@@ -33,6 +33,8 @@ pub struct LinkEntry {
     /// `linked` or `stub`.
     pub status: String,
     pub reason: Option<String>,
+    pub from_lang: String,
+    pub to_lang: String,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +300,816 @@ fn stub_body_for_ret(ret: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Prim {
+    Int,
+    Float,
+    Str,
+    Bool,
+}
+
+impl Prim {
+    pub fn rust(self) -> &'static str {
+        match self {
+            Prim::Int => "i64",
+            Prim::Float => "f64",
+            Prim::Str => "String",
+            Prim::Bool => "bool",
+        }
+    }
+    pub fn py_annot(self) -> &'static str {
+        match self {
+            Prim::Int => "int",
+            Prim::Float => "float",
+            Prim::Str => "str",
+            Prim::Bool => "bool",
+        }
+    }
+    pub fn go_type(self) -> &'static str {
+        match self {
+            Prim::Int => "int",
+            Prim::Float => "float64",
+            Prim::Str => "string",
+            Prim::Bool => "bool",
+        }
+    }
+    pub fn py_zero(self) -> &'static str {
+        match self {
+            Prim::Int => "0",
+            Prim::Float => "0.0",
+            Prim::Str => "\"\"",
+            Prim::Bool => "False",
+        }
+    }
+    pub fn from_rust(s: &str) -> Option<Prim> {
+        match s.trim() {
+            "i64" => Some(Prim::Int),
+            "f64" => Some(Prim::Float),
+            "String" | "&str" | "&'static str" => Some(Prim::Str),
+            "bool" => Some(Prim::Bool),
+            _ => None,
+        }
+    }
+}
+
+fn go_zero_for_prim(p: Prim) -> &'static str {
+    match p {
+        Prim::Int => "0",
+        Prim::Float => "0.0",
+        Prim::Str => "\"\"",
+        Prim::Bool => "false",
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CrossFn {
+    pub rust_name: String,
+    pub params: Vec<Prim>,
+    pub ret: Prim,
+    pub linkable: bool,
+    pub why: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PyCrossTarget {
+    pub rel: String,
+    pub full: String,
+    pub funcs: HashMap<String, CrossFn>,
+    pub classes: HashSet<String>,
+    pub consts: HashSet<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct JsCrossFn {
+    pub fn_id: usize,
+    pub params: Vec<Prim>,
+    pub ret: Prim,
+    pub linkable: bool,
+    pub why: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct JsCrossTarget {
+    pub rel: String,
+    pub full: String,
+    pub lang: String,
+    pub funcs: HashMap<String, JsCrossFn>,
+}
+
+#[derive(Clone, Debug)]
+struct RustSig {
+    params: Vec<Option<Prim>>,
+    ret: Option<Prim>,
+    is_stub: bool,
+}
+
+fn parse_rust_fn_sigs(rust: &str) -> HashMap<String, RustSig> {
+    let lines: Vec<&str> = rust.split_inclusive('\n').collect();
+    let mut out = HashMap::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let tt = lines[i].trim_start();
+        let rest = if let Some(r) = tt.strip_prefix("pub fn ") {
+            r
+        } else if let Some(r) = tt.strip_prefix("fn ") {
+            r
+        } else {
+            i += 1;
+            continue;
+        };
+        let open = match rest.find('(') {
+            Some(x) => x,
+            None => {
+                i += 1;
+                continue;
+            }
+        };
+        let name = rest[..open].trim().to_string();
+        if name.starts_with("__q") || name.starts_with("__f_") {
+            i += 1;
+            continue;
+        }
+        let close = match find_matching_paren(rest, open) {
+            Some(c) => c,
+            None => {
+                i += 1;
+                continue;
+            }
+        };
+        let inside = &rest[open + 1..close];
+        let mut depth = 0i32;
+        let mut cur = String::new();
+        let mut parts: Vec<String> = Vec::new();
+        for ch in inside.chars() {
+            match ch {
+                '<' | '(' | '[' => {
+                    depth += 1;
+                    cur.push(ch);
+                }
+                '>' | ')' | ']' => {
+                    depth -= 1;
+                    cur.push(ch);
+                }
+                ',' if depth == 0 => {
+                    parts.push(cur.clone());
+                    cur.clear();
+                }
+                _ => cur.push(ch),
+            }
+        }
+        if !cur.trim().is_empty() {
+            parts.push(cur);
+        }
+        let mut params = Vec::new();
+        for part in parts {
+            let p = part.trim();
+            if p.is_empty() {
+                continue;
+            }
+            let p = p.strip_prefix("mut ").unwrap_or(p).trim();
+            if p == "self" || p == "&self" || p == "&mut self" {
+                continue;
+            }
+            let ty = match p.find(':') {
+                Some(idx) => p[idx + 1..].trim(),
+                None => p,
+            };
+            params.push(Prim::from_rust(ty));
+        }
+        let after = rest[close + 1..].trim();
+        let ret = if let Some(r) = after.strip_prefix("->") {
+            let r = r.trim();
+            let r = r.split('{').next().unwrap_or("").trim();
+            Prim::from_rust(r)
+        } else {
+            None
+        };
+        let mut depth_b = 0i32;
+        let mut started = false;
+        let mut body = String::new();
+        let mut j = i;
+        while j < lines.len() {
+            body.push_str(lines[j]);
+            for ch in lines[j].chars() {
+                if ch == '{' {
+                    depth_b += 1;
+                    started = true;
+                } else if ch == '}' {
+                    depth_b -= 1;
+                }
+            }
+            j += 1;
+            if started && depth_b <= 0 {
+                break;
+            }
+        }
+        let is_stub = body.contains("NotImplementedError: qantara could not translate function");
+        out.insert(
+            name,
+            RustSig {
+                params,
+                ret,
+                is_stub,
+            },
+        );
+        i = j.max(i + 1);
+    }
+    out
+}
+
+pub fn build_py_targets(inputs: &[PyFileInput]) -> Vec<PyCrossTarget> {
+    let mut out = Vec::new();
+    for inp in inputs {
+        let rust = match &inp.rust {
+            Some(r) => r,
+            None => continue,
+        };
+        let sigs = parse_rust_fn_sigs(rust);
+        let mut t = PyCrossTarget {
+            rel: inp.rel.clone(),
+            full: inp.full.clone(),
+            funcs: HashMap::new(),
+            classes: HashSet::new(),
+            consts: HashSet::new(),
+        };
+        if let Some(ast) = parse_py_ast(&inp.source) {
+            for s in &ast {
+                match s {
+                    Stmt::FuncDef { name, params, .. } => {
+                        let rust_name = rust_ident_for(name);
+                        let simple = params
+                            .iter()
+                            .all(|p| p.default.is_none() && !p.vararg && !p.varkw && !p.kwonly);
+                        let mut linkable = false;
+                        let mut why: Option<String> = None;
+                        let mut cparams: Vec<Prim> = Vec::new();
+                        let mut cret = Prim::Int;
+                        match sigs.get(&rust_name) {
+                            Some(sig) => {
+                                if sig.is_stub {
+                                    why = Some("target function is a translator stub".to_string());
+                                } else if !simple {
+                                    why = Some(
+                                        "function has defaults or *args/**kwargs".to_string(),
+                                    );
+                                } else {
+                                    let mut ok = sig.ret.is_some();
+                                    let mut ps = Vec::new();
+                                    for p in &sig.params {
+                                        match p {
+                                            Some(pt) => ps.push(*pt),
+                                            None => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        if let Some(rt) = sig.ret {
+                                            cparams = ps;
+                                            cret = rt;
+                                            linkable = true;
+                                        }
+                                    }
+                                }
+                                if !linkable && why.is_none() {
+                                    why = Some(
+                                        "cross-language non-primitive signature".to_string(),
+                                    );
+                                }
+                            }
+                            None => {
+                                why = Some("target function did not convert".to_string());
+                            }
+                        }
+                        t.funcs.insert(
+                            name.clone(),
+                            CrossFn {
+                                rust_name,
+                                params: cparams,
+                                ret: cret,
+                                linkable,
+                                why,
+                            },
+                        );
+                    }
+                    Stmt::ClassDef { name, .. } => {
+                        t.classes.insert(name.clone());
+                    }
+                    Stmt::Assign { name, .. } | Stmt::AnnAssign { name, .. } => {
+                        t.consts.insert(name.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
+fn normalize_rel_path(from_rel: &str, spec: &str) -> String {
+    let mut base: Vec<String> = from_rel.split('/').map(|s| s.to_string()).collect();
+    base.pop();
+    for part in spec.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                base.pop();
+            }
+            p => base.push(p.to_string()),
+        }
+    }
+    base.join("/")
+}
+
+fn py_cross_rel_candidates(from_rel: &str, module: &str) -> Vec<String> {
+    let mut bases: Vec<Vec<String>> = Vec::new();
+    if module.starts_with('.') {
+        let dots = module.chars().take_while(|c| *c == '.').count();
+        let rest = &module[dots..];
+        let mut base = py_file_dir(from_rel);
+        let up = dots - 1;
+        if up <= base.len() {
+            base.truncate(base.len() - up);
+            if !rest.is_empty() {
+                for p in rest.split('.') {
+                    base.push(p.to_string());
+                }
+            }
+            bases.push(base);
+        }
+    } else {
+        bases.push(module.split('.').map(|s| s.to_string()).collect());
+        let mut b = py_file_dir(from_rel);
+        for p in module.split('.') {
+            b.push(p.to_string());
+        }
+        if !b.is_empty() {
+            bases.push(b);
+        }
+    }
+    let mut out = Vec::new();
+    for b in bases {
+        let joined = b.join("/");
+        for ext in [".js", ".mjs", ".ts", ".mts"] {
+            out.push(format!("{}{}", joined, ext));
+        }
+    }
+    out
+}
+
+fn find_js_target_for_py_import<'a>(
+    js_targets: &'a [JsCrossTarget],
+    from_rel: &str,
+    module: &str,
+) -> Option<&'a JsCrossTarget> {
+    let cands = py_cross_rel_candidates(from_rel, module);
+    for c in cands {
+        if let Some(t) = js_targets.iter().find(|t| t.rel == c) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn find_py_target_for_js_import<'a>(
+    py_targets: &'a [PyCrossTarget],
+    from_rel: &str,
+    spec: &str,
+) -> Option<&'a PyCrossTarget> {
+    if !(spec.starts_with("./") || spec.starts_with("../")) {
+        return None;
+    }
+    let base = normalize_rel_path(from_rel, spec);
+    if let Some(t) = py_targets.iter().find(|t| t.rel == base) {
+        return Some(t);
+    }
+    if !base.ends_with(".py") {
+        let mut c = base.clone();
+        c.push_str(".py");
+        if let Some(t) = py_targets.iter().find(|t| t.rel == c) {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn strip_python_import_lines(src: &str, modules: &HashSet<String>) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    let mut depth = 0i32;
+    for line in src.split_inclusive('\n') {
+        if skipping {
+            for ch in line.chars() {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                }
+            }
+            if depth <= 0 && !line.trim_end().ends_with('\\') {
+                skipping = false;
+            }
+            continue;
+        }
+        let t = line.trim_start();
+        let mut matched = false;
+        if t.starts_with("from ") {
+            let rest = &t[5..];
+            let modtok = rest.split_whitespace().next().unwrap_or("");
+            if modules.contains(modtok) {
+                matched = true;
+            }
+        } else if t.starts_with("import ") {
+            let rest = &t[7..];
+            let modtok = rest
+                .split(|c: char| c == ',' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
+            if modules.contains(modtok) {
+                matched = true;
+            }
+        }
+        if matched {
+            let mut opened = 0i32;
+            for ch in line.chars() {
+                if ch == '(' {
+                    opened += 1;
+                } else if ch == ')' {
+                    opened -= 1;
+                }
+            }
+            if opened > 0 || line.trim_end().ends_with('\\') {
+                depth = opened;
+                skipping = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn parse_go_python_annotations(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in src.lines() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("// qantara:python") {
+            let r = rest.trim();
+            if let Some(q1) = r.find(|c| c == '"' || c == '\'') {
+                let q = r.as_bytes()[q1] as char;
+                let after = &r[q1 + 1..];
+                if let Some(q2) = after.find(q) {
+                    let p = after[..q2].trim();
+                    if !p.is_empty() {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn js_find_fn_body(src: &str, name: &str) -> Option<(Vec<String>, String)> {
+    let needle = format!("function {}", name);
+    let mut from = 0usize;
+    while let Some(pos) = src[from..].find(&needle) {
+        let at = from + pos;
+        let after = &src[at + needle.len()..];
+        let next_ok = after
+            .chars()
+            .next()
+            .map(|c| c == '(' || c.is_whitespace())
+            .unwrap_or(false);
+        let prev_ok = at == 0 || {
+            let ch = src[..at].chars().last().unwrap();
+            !(ch.is_alphanumeric() || ch == '_')
+        };
+        if next_ok && prev_ok {
+            let rest = after.trim_start();
+            if !rest.starts_with('(') {
+                from = at + needle.len();
+                continue;
+            }
+            let open = at + needle.len() + (after.len() - rest.len());
+            let bytes = src.as_bytes();
+            let mut depth = 0i32;
+            let mut close = None;
+            for k in open..bytes.len() {
+                match bytes[k] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(k);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close?;
+            let params_s = &src[open + 1..close];
+            let mut params = Vec::new();
+            let mut bad = false;
+            for part in params_s.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    continue;
+                }
+                let pname = p.split(':').next().unwrap_or(p).trim();
+                if p.contains('=')
+                    || p.starts_with('.')
+                    || pname.is_empty()
+                    || !pname
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    bad = true;
+                    break;
+                }
+                params.push(pname.to_string());
+            }
+            if bad {
+                return None;
+            }
+            let mut k = close + 1;
+            while k < bytes.len() && bytes[k] != b'{' {
+                k += 1;
+            }
+            if k >= bytes.len() {
+                return None;
+            }
+            let bopen = k;
+            let mut d = 0i32;
+            let mut bend = None;
+            for kk in bopen..bytes.len() {
+                match bytes[kk] {
+                    b'{' => d += 1,
+                    b'}' => {
+                        d -= 1;
+                        if d == 0 {
+                            bend = Some(kk);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let bend = bend?;
+            return Some((params, src[bopen + 1..bend].to_string()));
+        }
+        from = at + needle.len();
+    }
+    None
+}
+
+fn js_infer_prim_expr(expr: &str, params: &[(String, Prim)]) -> Option<Prim> {
+    let e = expr.trim().trim_end_matches(';').trim();
+    if e.is_empty() {
+        return None;
+    }
+    if e == "true" || e == "false" {
+        return Some(Prim::Bool);
+    }
+    if e.starts_with('\'') || e.starts_with('"') || e.starts_with('`') {
+        return Some(Prim::Str);
+    }
+    let clean: String = e.chars().filter(|c| *c != '_').collect();
+    if clean.parse::<i64>().is_ok() {
+        return Some(Prim::Int);
+    }
+    if clean.parse::<f64>().is_ok()
+        && (clean.contains('.') || clean.contains('e') || clean.contains('E'))
+    {
+        return Some(Prim::Float);
+    }
+    if e.contains("==")
+        || e.contains("!=")
+        || e.contains("<=")
+        || e.contains(">=")
+        || e.contains(" < ")
+        || e.contains(" > ")
+        || e.starts_with('!')
+    {
+        return Some(Prim::Bool);
+    }
+    if e.contains(".toUpperCase(")
+        || e.contains(".toLowerCase(")
+        || e.contains(".trim(")
+        || e.contains(".trimStart(")
+        || e.contains(".trimEnd(")
+        || e.contains(".slice(")
+        || e.contains(".substring(")
+        || e.contains(".replace(")
+        || e.contains(".split(")
+        || e.contains(".join(")
+        || e.contains(".charAt(")
+        || e.contains(".repeat(")
+        || e.contains(".padStart(")
+        || e.contains(".padEnd(")
+        || e.contains(".toString(")
+    {
+        return Some(Prim::Str);
+    }
+    if e.contains(".length") {
+        return Some(Prim::Int);
+    }
+    if e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if let Some((_, t)) = params.iter().find(|(n, _)| n.as_str() == e) {
+            return Some(*t);
+        }
+        return None;
+    }
+    let ops = ['+', '-', '*', '/', '%'];
+    let mut depth = 0i32;
+    let mut chosen: Option<char> = None;
+    for (idx, ch) in e.chars().enumerate() {
+        match ch {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            c if depth == 0 && ops.contains(&c) => {
+                if idx == 0 {
+                    continue;
+                }
+                if chosen.is_none() {
+                    chosen = Some(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(op) = chosen {
+        if op == '/' {
+            return Some(Prim::Float);
+        }
+        if e.contains('.') || e.contains("Math.random") {
+            return Some(Prim::Float);
+        }
+        if op == '+' {
+            if e.contains('"')
+                || e.contains('\'')
+                || e.contains(".toUpperCase(")
+                || e.contains(".toLowerCase(")
+                || e.contains(".trim(")
+            {
+                return Some(Prim::Str);
+            }
+            for (n, t) in params {
+                if *t == Prim::Str && e.contains(n.as_str()) {
+                    return Some(Prim::Str);
+                }
+            }
+        }
+        return Some(Prim::Int);
+    }
+    if e.starts_with("Math.floor(")
+        || e.starts_with("Math.ceil(")
+        || e.starts_with("Math.round(")
+        || e.starts_with("Math.trunc(")
+        || e.starts_with("Math.abs(")
+        || e.starts_with("parseInt(")
+    {
+        return Some(Prim::Int);
+    }
+    if e.starts_with("Math.") || e.starts_with("parseFloat(") || e.starts_with("Number(") {
+        return Some(Prim::Float);
+    }
+    if e.starts_with("String(") {
+        return Some(Prim::Str);
+    }
+    if e.starts_with("Boolean(") {
+        return Some(Prim::Bool);
+    }
+    None
+}
+
+fn infer_js_fn_sig(src: &str, name: &str) -> Option<(Vec<Prim>, Prim)> {
+    let (param_names, body) = js_find_fn_body(src, name)?;
+    let mut ptypes: Vec<Prim> = Vec::new();
+    for p in &param_names {
+        let pt = if body.contains(&format!("{}.toUpperCase(", p))
+            || body.contains(&format!("{}.toLowerCase(", p))
+            || body.contains(&format!("{}.trim(", p))
+            || body.contains(&format!("{}.length", p))
+            || body.contains(&format!("{}.split(", p))
+            || body.contains(&format!("{}.replace(", p))
+            || body.contains(&format!("\" + {}", p))
+            || body.contains(&format!("{} + \"", p))
+            || body.contains(&format!("' + {}", p))
+            || body.contains(&format!("{} + '", p))
+            || body.contains(&format!("{}.toString(", p))
+        {
+            Prim::Str
+        } else if body.contains(&format!("{} /", p)) || body.contains(&format!("{} * 0.", p)) {
+            Prim::Float
+        } else {
+            Prim::Int
+        };
+        ptypes.push(pt);
+    }
+    let pairs: Vec<(String, Prim)> = param_names
+        .iter()
+        .cloned()
+        .zip(ptypes.iter().cloned())
+        .collect();
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    let mut ret: Option<Prim> = None;
+    while i + 6 <= bytes.len() {
+        if &bytes[i..i + 6] == b"return" {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let mut j = i + 6;
+                while j < bytes.len() && (bytes[j] as char).is_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                let mut depth = 0i32;
+                let mut in_str: Option<u8> = None;
+                while j < bytes.len() {
+                    let c = bytes[j];
+                    if let Some(q) = in_str {
+                        if c == q && (j == 0 || bytes[j - 1] != b'\\') {
+                            in_str = None;
+                        }
+                    } else if c == b'\'' || c == b'"' || c == b'`' {
+                        in_str = Some(c);
+                    } else if c == b'(' || c == b'[' || c == b'{' {
+                        depth += 1;
+                    } else if c == b')' || c == b']' || c == b'}' {
+                        depth -= 1;
+                    } else if (c == b';' || c == b'\n') && depth == 0 {
+                        break;
+                    }
+                    j += 1;
+                }
+                if body.is_char_boundary(start) && body.is_char_boundary(j) {
+                    let expr = &body[start..j];
+                    ret = js_infer_prim_expr(expr, &pairs);
+                }
+                if ret.is_some() {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    match ret {
+        Some(rt) => Some((ptypes, rt)),
+        None => None,
+    }
+}
+
+pub fn build_js_targets(inputs: &[JsFileInput]) -> Vec<JsCrossTarget> {
+    let mut out = Vec::new();
+    for inp in inputs {
+        let rust = match &inp.rust {
+            Some(r) => r,
+            None => continue,
+        };
+        let ids = parse_js_fn_ids(rust);
+        let mut funcs = HashMap::new();
+        for (name, id) in ids {
+            match infer_js_fn_sig(&inp.source, &name) {
+                Some((params, ret)) => {
+                    funcs.insert(
+                        name,
+                        JsCrossFn {
+                            fn_id: id,
+                            params,
+                            ret,
+                            linkable: true,
+                            why: None,
+                        },
+                    );
+                }
+                None => {
+                    funcs.insert(
+                        name,
+                        JsCrossFn {
+                            fn_id: id,
+                            params: Vec::new(),
+                            ret: Prim::Int,
+                            linkable: false,
+                            why: Some("cross-language non-primitive signature".to_string()),
+                        },
+                    );
+                }
+            }
+        }
+        out.push(JsCrossTarget {
+            rel: inp.rel.clone(),
+            full: inp.full.clone(),
+            lang: inp.lang.clone(),
+            funcs,
+        });
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 struct PyFn {
     py_name: String,
@@ -436,10 +1248,12 @@ fn stub_link(plan: &mut PyFilePlan, from: &str, to: &str, symbol: &str, why: &st
         symbol: symbol.to_string(),
         status: "stub".to_string(),
         reason: Some(why.to_string()),
+        from_lang: "py".to_string(),
+        to_lang: "py".to_string(),
     });
 }
 
-pub fn plan_python(inputs: &[PyFileInput]) -> Vec<PyFilePlan> {
+pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<PyFilePlan> {
     let mods = build_modules(inputs);
     let mut plans: Vec<PyFilePlan> = Vec::new();
     for inp in inputs {
@@ -472,13 +1286,153 @@ pub fn plan_python(inputs: &[PyFileInput]) -> Vec<PyFilePlan> {
         let mut stubs_src = String::new();
         let mut direct_done: HashSet<String> = HashSet::new();
         let mut attr_done: HashSet<String> = HashSet::new();
+        let mut cross_strip: HashSet<String> = HashSet::new();
         for s in &ast {
             match s {
                 Stmt::FromImport { module, names } => {
                     if !module.starts_with('.') && is_std_module(module) {
                         continue;
                     }
-                    match resolve_py_module(&inp.rel, module, &mods) {
+                    let py_resolution = resolve_py_module(&inp.rel, module, &mods);
+                    let js_target = find_js_target_for_py_import(js_targets, &inp.rel, module);
+                    if py_resolution.is_some() && js_target.is_some() {
+                        let jt = js_target.unwrap();
+                        for (n, _al) in names {
+                            let why = "ambiguous cross-language import";
+                            plan.warnings.push(format!(
+                                "{}: link {} -> {}: {} not linked ({})",
+                                inp.rel, inp.rel, jt.rel, n, why
+                            ));
+                            plan.links.push(LinkEntry {
+                                from_file: inp.rel.clone(),
+                                to_file: jt.rel.clone(),
+                                symbol: n.clone(),
+                                status: "stub".to_string(),
+                                reason: Some(why.to_string()),
+                                from_lang: "py".to_string(),
+                                to_lang: jt.lang.clone(),
+                            });
+                        }
+                        continue;
+                    }
+                    if py_resolution.is_none() {
+                        if let Some(jt) = js_target {
+                            for (n, al) in names {
+                                let local = al.clone().unwrap_or_else(|| n.clone());
+                                if own.contains(&local) {
+                                    let why = "shadowed by a local definition";
+                                    plan.warnings.push(format!(
+                                        "{}: link {} -> {}: {} not linked ({})",
+                                        inp.rel, inp.rel, jt.rel, n, why
+                                    ));
+                                    plan.links.push(LinkEntry {
+                                        from_file: inp.rel.clone(),
+                                        to_file: jt.rel.clone(),
+                                        symbol: n.clone(),
+                                        status: "stub".to_string(),
+                                        reason: Some(why.to_string()),
+                                        from_lang: "py".to_string(),
+                                        to_lang: jt.lang.clone(),
+                                    });
+                                    continue;
+                                }
+                                if direct_done.contains(&local) {
+                                    continue;
+                                }
+                                if let Some(f) = jt.funcs.get(n) {
+                                    if f.linkable {
+                                        let mut ps = String::new();
+                                        for (i, pt) in f.params.iter().enumerate() {
+                                            if i > 0 {
+                                                ps.push_str(", ");
+                                            }
+                                            ps.push_str(&format!("__a{}: {}", i, pt.py_annot()));
+                                        }
+                                        stubs_src.push_str(&format!(
+                                            "\n\ndef {}({}) -> {}:\n    return {}\n",
+                                            local,
+                                            ps,
+                                            f.ret.py_annot(),
+                                            f.ret.py_zero()
+                                        ));
+                                        let local_rust = rust_ident_for(&local);
+                                        plan.delete_fns.push(local_rust.clone());
+                                        plan.call_rewrites.push((
+                                            local_rust.clone(),
+                                            format!(
+                                                "crate::{}::{}",
+                                                jt.full,
+                                                js_adapter_name(n)
+                                            ),
+                                        ));
+                                        direct_done.insert(local.clone());
+                                        plan.links.push(LinkEntry {
+                                            from_file: inp.rel.clone(),
+                                            to_file: jt.rel.clone(),
+                                            symbol: n.clone(),
+                                            status: "linked".to_string(),
+                                            reason: None,
+                                            from_lang: "py".to_string(),
+                                            to_lang: jt.lang.clone(),
+                                        });
+                                    } else {
+                                        let why = f
+                                            .why
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                "cross-language non-primitive signature"
+                                                    .to_string()
+                                            });
+                                        plan.warnings.push(format!(
+                                            "{}: link {} -> {}: {} not linked ({})",
+                                            inp.rel, inp.rel, jt.rel, n, why
+                                        ));
+                                        plan.links.push(LinkEntry {
+                                            from_file: inp.rel.clone(),
+                                            to_file: jt.rel.clone(),
+                                            symbol: n.clone(),
+                                            status: "stub".to_string(),
+                                            reason: Some(why),
+                                            from_lang: "py".to_string(),
+                                            to_lang: jt.lang.clone(),
+                                        });
+                                        stubs_src.push_str(&format!(
+                                            "\n\ndef {}(*__args):\n    return 0\n",
+                                            local
+                                        ));
+                                        let local_rust = rust_ident_for(&local);
+                                        plan.delete_fns.push(local_rust);
+                                        direct_done.insert(local.clone());
+                                    }
+                                } else {
+                                    let why = format!("symbol '{}' not found in module", n);
+                                    plan.warnings.push(format!(
+                                        "{}: link {} -> {}: {} not linked ({})",
+                                        inp.rel, inp.rel, jt.rel, n, why
+                                    ));
+                                    plan.links.push(LinkEntry {
+                                        from_file: inp.rel.clone(),
+                                        to_file: jt.rel.clone(),
+                                        symbol: n.clone(),
+                                        status: "stub".to_string(),
+                                        reason: Some(why),
+                                        from_lang: "py".to_string(),
+                                        to_lang: jt.lang.clone(),
+                                    });
+                                    stubs_src.push_str(&format!(
+                                        "\n\ndef {}(*__args):\n    return 0\n",
+                                        local
+                                    ));
+                                    let local_rust = rust_ident_for(&local);
+                                    plan.delete_fns.push(local_rust);
+                                    direct_done.insert(local.clone());
+                                }
+                            }
+                            cross_strip.insert(module.clone());
+                            continue;
+                        }
+                    }
+                    match py_resolution {
                         None => {
                             if module.starts_with('.') {
                                 for (n, al) in names {
@@ -543,6 +1497,8 @@ pub fn plan_python(inputs: &[PyFileInput]) -> Vec<PyFilePlan> {
                                             symbol: n.clone(),
                                             status: "linked".to_string(),
                                             reason: None,
+                                            from_lang: "py".to_string(),
+                                            to_lang: "py".to_string(),
                                         });
                                     } else {
                                         let why = f
@@ -680,6 +1636,8 @@ pub fn plan_python(inputs: &[PyFileInput]) -> Vec<PyFilePlan> {
                                         symbol: format!("{}.{}", binding, f.py_name),
                                         status: "linked".to_string(),
                                         reason: None,
+                                        from_lang: "py".to_string(),
+                                        to_lang: "py".to_string(),
                                     });
                                 }
                             }
@@ -699,8 +1657,12 @@ pub fn plan_python(inputs: &[PyFileInput]) -> Vec<PyFilePlan> {
                 _ => {}
             }
         }
-        if !stubs_src.is_empty() {
-            let mut src = inp.source.clone();
+        if !stubs_src.is_empty() || !cross_strip.is_empty() {
+            let mut src = if cross_strip.is_empty() {
+                inp.source.clone()
+            } else {
+                strip_python_import_lines(&inp.source, &cross_strip)
+            };
             if !src.ends_with('\n') {
                 src.push('\n');
             }
@@ -888,6 +1850,24 @@ fn go_stub_link(plan: &mut GoFilePlan, from: &str, to: &str, symbol: &str, why: 
         symbol: symbol.to_string(),
         status: "stub".to_string(),
         reason: Some(why.to_string()),
+        from_lang: "go".to_string(),
+        to_lang: "go".to_string(),
+    });
+}
+
+fn go_stub_link_cross(plan: &mut GoFilePlan, from: &str, to: &str, symbol: &str, why: &str) {
+    plan.warnings.push(format!(
+        "{}: link {} -> {}: {} not linked ({})",
+        from, from, to, symbol, why
+    ));
+    plan.links.push(LinkEntry {
+        from_file: from.to_string(),
+        to_file: to.to_string(),
+        symbol: symbol.to_string(),
+        status: "stub".to_string(),
+        reason: Some(why.to_string()),
+        from_lang: "go".to_string(),
+        to_lang: "py".to_string(),
     });
 }
 
@@ -984,7 +1964,7 @@ fn go_uses_name(src: &str, name: &str) -> bool {
     false
 }
 
-pub fn plan_go(inputs: &[GoFileInput]) -> Vec<GoFilePlan> {
+pub fn plan_go(inputs: &[GoFileInput], py_targets: &[PyCrossTarget]) -> Vec<GoFilePlan> {
     struct GInfo {
         rel: String,
         full: String,
@@ -1071,7 +2051,79 @@ pub fn plan_go(inputs: &[GoFileInput]) -> Vec<GoFilePlan> {
                 symbol: f.name.clone(),
                 status: "linked".to_string(),
                 reason: None,
+                from_lang: "go".to_string(),
+                to_lang: "go".to_string(),
             });
+        }
+        let mut added: HashSet<String> = seen.clone();
+        for f in own.iter() {
+            added.insert(f.clone());
+        }
+        for ann in parse_go_python_annotations(&inp.source) {
+            let rel = normalize_rel_path(&inp.rel, &ann);
+            let target = match py_targets.iter().find(|t| t.rel == rel) {
+                Some(t) => t,
+                None => {
+                    go_stub_link_cross(
+                        &mut plan,
+                        &inp.rel,
+                        &rel,
+                        &ann,
+                        "python module not found in project",
+                    );
+                    continue;
+                }
+            };
+            let mut fnames: Vec<&String> = target.funcs.keys().collect();
+            fnames.sort();
+            for fname in fnames {
+                let cf = match target.funcs.get(fname) {
+                    Some(x) => x,
+                    None => continue,
+                };
+                if added.contains(fname) {
+                    continue;
+                }
+                added.insert(fname.clone());
+                if cf.linkable {
+                    let mut params = String::new();
+                    for (i, pt) in cf.params.iter().enumerate() {
+                        if i > 0 {
+                            params.push_str(", ");
+                        }
+                        params.push_str(&format!("p{} {}", i, pt.go_type()));
+                    }
+                    stubs.push_str("\nfunc ");
+                    stubs.push_str(fname);
+                    stubs.push('(');
+                    stubs.push_str(&params);
+                    stubs.push_str(") ");
+                    stubs.push_str(cf.ret.go_type());
+                    stubs.push_str(" {\n    return ");
+                    stubs.push_str(go_zero_for_prim(cf.ret));
+                    stubs.push_str("\n}\n");
+                    plan.delete_fns.push(fname.clone());
+                    plan.call_rewrites.push((
+                        fname.clone(),
+                        format!("crate::{}::{}", target.full, cf.rust_name),
+                    ));
+                    plan.links.push(LinkEntry {
+                        from_file: inp.rel.clone(),
+                        to_file: target.rel.clone(),
+                        symbol: fname.clone(),
+                        status: "linked".to_string(),
+                        reason: None,
+                        from_lang: "go".to_string(),
+                        to_lang: "py".to_string(),
+                    });
+                } else {
+                    let why = cf
+                        .why
+                        .clone()
+                        .unwrap_or_else(|| "cross-language non-primitive signature".to_string());
+                    go_stub_link_cross(&mut plan, &inp.rel, &target.rel, fname, &why);
+                }
+            }
         }
         if !stubs.is_empty() {
             let mut src = inp.source.clone();
@@ -1111,10 +2163,138 @@ pub struct JsFileInput {
 }
 
 #[derive(Clone, Debug)]
+pub struct JsPyCrossCall {
+    pub py_full: String,
+    pub py_rust_name: String,
+    pub symbol: String,
+    pub params: Vec<Prim>,
+    pub ret: Prim,
+}
+
+#[derive(Clone, Debug)]
 pub struct JsRewrite {
     pub marker: String,
     pub target_full: String,
     pub target_id: usize,
+    pub cross_py: Option<JsPyCrossCall>,
+}
+
+pub fn js_adapter_name(name: &str) -> String {
+    let mut s = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            s.push(ch);
+        } else {
+            s.push('_');
+        }
+    }
+    if s.is_empty() || s.as_bytes()[0].is_ascii_digit() {
+        s.insert_str(0, "f_");
+    }
+    format!("__qantara_from_py_{}", s)
+}
+
+pub fn js_adapter_code(fn_name: &str, fn_id: usize, params: &[Prim], ret: Prim) -> String {
+    let mut out = String::new();
+    out.push_str("\npub fn ");
+    out.push_str(&js_adapter_name(fn_name));
+    out.push('(');
+    for (i, pt) in params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("__a{}: {}", i, pt.rust()));
+    }
+    out.push_str(") -> ");
+    out.push_str(ret.rust());
+    out.push_str(" {\n    let __r = __f_");
+    out.push_str(&fn_id.to_string());
+    out.push_str("(&[], &[");
+    for (i, pt) in params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        match pt {
+            Prim::Int => out.push_str(&format!("JsVal::Num(__a{} as f64)", i)),
+            Prim::Float => out.push_str(&format!("JsVal::Num(__a{})", i)),
+            Prim::Str => out.push_str(&format!("JsVal::Str(__a{})", i)),
+            Prim::Bool => out.push_str(&format!("JsVal::Bool(__a{})", i)),
+        }
+    }
+    out.push_str("]);\n    match __r {\n");
+    match ret {
+        Prim::Int => out.push_str(
+            "        JsVal::Num(__n) if __n.is_finite() && __n.fract() == 0.0 => __n as i64,\n",
+        ),
+        Prim::Float => out.push_str("        JsVal::Num(__n) => __n,\n"),
+        Prim::Str => out.push_str("        JsVal::Str(__s) => __s,\n"),
+        Prim::Bool => out.push_str("        JsVal::Bool(__b) => __b,\n"),
+    }
+    out.push_str(&format!(
+        "        __v => {{ eprintln!(\"qantara cross-language call: {}: expected {} result, got {{}}\", js_typeof(&__v)); panic!(\"qantara cross-language call: {}: wrong return type\"); }}\n",
+        fn_name,
+        ret.rust(),
+        fn_name
+    ));
+    out.push_str("    }\n}\n");
+    out
+}
+
+fn js_cross_py_forwarder(sid: usize, call: &JsPyCrossCall) -> String {
+    let mut f = String::new();
+    f.push_str(&format!(
+        "pub fn __f_{}(__env: &[(String, EnvEntry)], __args: &[JsVal]) -> JsVal {{\n",
+        sid
+    ));
+    for (i, pt) in call.params.iter().enumerate() {
+        f.push_str(&format!("    let __q_a{}: {} = match __args.get({}) {{\n", i, pt.rust(), i));
+        match pt {
+            Prim::Int => {
+                f.push_str("        Some(JsVal::Num(__n)) if __n.is_finite() && __n.fract() == 0.0 && *__n >= -9223372036854775808.0 && *__n < 9223372036854775808.0 => *__n as i64,\n");
+            }
+            Prim::Float => {
+                f.push_str("        Some(JsVal::Num(__n)) => *__n,\n");
+            }
+            Prim::Str => {
+                f.push_str("        Some(JsVal::Str(__s)) => __s.clone(),\n");
+            }
+            Prim::Bool => {
+                f.push_str("        Some(JsVal::Bool(__b)) => *__b,\n");
+            }
+        }
+        f.push_str(&format!(
+            "        Some(__v) => {{ eprintln!(\"qantara cross-language call: {}: expected {} argument {}, got {{}}\", js_typeof(__v)); panic!(\"qantara cross-language call: {}: wrong argument type\"); }}\n",
+            call.symbol,
+            pt.rust(),
+            i,
+            call.symbol
+        ));
+        f.push_str(&format!(
+            "        None => {{ eprintln!(\"qantara cross-language call: {}: missing argument {}\"); panic!(\"qantara cross-language call: {}: missing argument\"); }}\n",
+            call.symbol,
+            i,
+            call.symbol
+        ));
+        f.push_str("    };\n");
+    }
+    let mut arglist = Vec::new();
+    for i in 0..call.params.len() {
+        arglist.push(format!("__q_a{}", i));
+    }
+    f.push_str(&format!(
+        "    let __q_r = crate::{}::{}({});\n",
+        call.py_full,
+        call.py_rust_name,
+        arglist.join(", ")
+    ));
+    match call.ret {
+        Prim::Int => f.push_str("    JsVal::Num(__q_r as f64)\n"),
+        Prim::Float => f.push_str("    JsVal::Num(__q_r)\n"),
+        Prim::Str => f.push_str("    JsVal::Str(__q_r)\n"),
+        Prim::Bool => f.push_str("    JsVal::Bool(__q_r)\n"),
+    }
+    f.push_str("}\n");
+    f
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1545,6 +2725,63 @@ fn js_replace_stub_block(code: &str, marker: &str, forwarder: &str) -> Option<St
 
 /// Rewrite a converted JS/TS module to use the shared runtime and forward
 /// imported stub functions to their real targets.
+fn js_rewrite_one(cur: &str, rw: &JsRewrite) -> Option<String> {
+    let quoted = format!("\"{}\"", rw.marker);
+    let mut stub_id: Option<usize> = None;
+    {
+        let lines: Vec<&str> = cur.split_inclusive('\n').collect();
+        let mut i = 0usize;
+        while i < lines.len() {
+            if lines[i].starts_with("fn __f_") || lines[i].starts_with("pub fn __f_") {
+                let open = match lines[i].find("__f_") {
+                    Some(p) => p + 4,
+                    None => break,
+                };
+                let digits: String = lines[i][open..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                let mut j = i;
+                let mut has = false;
+                while j < lines.len() {
+                    if lines[j].contains(&quoted) {
+                        has = true;
+                    }
+                    let t = lines[j].trim_end_matches(|c| c == '\n' || c == '\r');
+                    if t == "}" {
+                        break;
+                    }
+                    j += 1;
+                }
+                if has {
+                    if let Ok(id) = digits.parse::<usize>() {
+                        stub_id = Some(id);
+                    }
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    let sid = stub_id?;
+    let forwarder = match &rw.cross_py {
+        Some(call) => js_cross_py_forwarder(sid, call),
+        None => format!(
+            "pub fn __f_{}(__env: &[(String, EnvEntry)], __args: &[JsVal]) -> JsVal {{\n    {}::__f_{}(__env, __args)\n}}\n",
+            sid, rw.target_full, rw.target_id
+        ),
+    };
+    js_replace_stub_block(cur, &quoted, &forwarder)
+}
+
+pub fn js_apply_rewrites_single(rust: &str, rewrites: &[JsRewrite]) -> Option<String> {
+    let mut cur = rust.to_string();
+    for rw in rewrites {
+        cur = js_rewrite_one(&cur, rw)?;
+    }
+    Some(cur)
+}
+
 pub fn js_rewrite_module(rust: &str, rewrites: &[JsRewrite]) -> Option<String> {
     let (header, suffix) = js_split_module(rust)?;
     let mut out = String::with_capacity(rust.len() + 128);
@@ -1562,49 +2799,7 @@ pub fn js_rewrite_module(rust: &str, rewrites: &[JsRewrite]) -> Option<String> {
         "pub fn __qantara_entry() {\n    js_set_dispatch(__js_dispatch);\n",
     );
     for rw in rewrites {
-        let quoted = format!("\"{}\"", rw.marker);
-        let mut stub_id: Option<usize> = None;
-        {
-            let lines: Vec<&str> = cur.split_inclusive('\n').collect();
-            let mut i = 0usize;
-            while i < lines.len() {
-                if lines[i].starts_with("fn __f_") || lines[i].starts_with("pub fn __f_") {
-                    let open = match lines[i].find("__f_") {
-                        Some(p) => p + 4,
-                        None => break,
-                    };
-                    let digits: String = lines[i][open..]
-                        .chars()
-                        .take_while(|c| c.is_ascii_digit())
-                        .collect();
-                    let mut j = i;
-                    let mut has = false;
-                    while j < lines.len() {
-                        if lines[j].contains(&quoted) {
-                            has = true;
-                        }
-                        let t = lines[j].trim_end_matches(|c| c == '\n' || c == '\r');
-                        if t == "}" {
-                            break;
-                        }
-                        j += 1;
-                    }
-                    if has {
-                        if let Ok(id) = digits.parse::<usize>() {
-                            stub_id = Some(id);
-                        }
-                        break;
-                    }
-                }
-                i += 1;
-            }
-        }
-        let sid = stub_id?;
-        let forwarder = format!(
-            "pub fn __f_{}(__env: &[(String, EnvEntry)], __args: &[JsVal]) -> JsVal {{\n    {}::__f_{}(__env, __args)\n}}\n",
-            sid, rw.target_full, rw.target_id
-        );
-        cur = js_replace_stub_block(&cur, &quoted, &forwarder)?;
+        cur = js_rewrite_one(&cur, rw)?;
     }
     Some(cur)
 }
@@ -1643,7 +2838,7 @@ fn js_find_target(inputs: &[JsFileInput], from_rel: &str, spec: &str, lang: &str
     None
 }
 
-pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
+pub fn plan_js(inputs: &[JsFileInput], py_targets: &[PyCrossTarget]) -> Vec<JsFilePlan> {
     let mut tables: HashMap<usize, HashMap<String, (usize, bool)>> = HashMap::new();
     let mut prefixes: HashMap<String, Option<String>> = HashMap::new();
     let mut lang_ok: HashMap<String, bool> = HashMap::new();
@@ -1690,18 +2885,148 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
             plans.push(plan);
             continue;
         }
-        let share = *lang_ok.get(&inp.lang).unwrap_or(&false);
-        if !share {
-            let why = "shared JS runtime is not available for this project".to_string();
-            let _ = i;
-            js_stub_link(&mut plan, &inp.rel, &inp.rel, "*", &why);
-            plans.push(plan);
-            continue;
-        }
+        let share = *lang_ok.get(&inp.lang).unwrap_or(&true);
         let mut stubs = String::new();
         let mut rewrites: Vec<JsRewrite> = Vec::new();
         let mut marker_n = 0usize;
         for imp in &imports {
+            let py_target = find_py_target_for_js_import(py_targets, &inp.rel, &imp.spec);
+            if py_target.is_some() || imp.spec.ends_with(".py") {
+                match py_target {
+                    None => {
+                        js_stub_link(
+                            &mut plan,
+                            &inp.rel,
+                            &imp.spec,
+                            &imp.spec,
+                            "module not found in project",
+                            &inp.lang,
+                            "py",
+                        );
+                        continue;
+                    }
+                    Some(target) => {
+                        if let Some(ns) = &imp.ns_local {
+                            js_stub_link(
+                                &mut plan,
+                                &inp.rel,
+                                &target.rel,
+                                ns,
+                                "namespace import (require/import *) is not linked yet",
+                                &inp.lang,
+                                "py",
+                            );
+                        }
+                        if let Some(def) = &imp.default_local {
+                            js_stub_link(
+                                &mut plan,
+                                &inp.rel,
+                                &target.rel,
+                                def,
+                                "default export is not linked yet",
+                                &inp.lang,
+                                "py",
+                            );
+                        }
+                        for (imported, local) in &imp.names {
+                            if js_local_defined(&stripped, local) {
+                                js_stub_link(
+                                    &mut plan,
+                                    &inp.rel,
+                                    &target.rel,
+                                    local,
+                                    "shadowed by a local definition",
+                                    &inp.lang,
+                                    "py",
+                                );
+                                continue;
+                            }
+                            match target.funcs.get(imported) {
+                                Some(f) => {
+                                    if f.linkable {
+                                        let marker = format!("__QANTARA_LINK_{}__", marker_n);
+                                        marker_n += 1;
+                                        let mut ps = String::new();
+                                        for ai in 0..f.params.len() {
+                                            if ai > 0 {
+                                                ps.push_str(", ");
+                                            }
+                                            ps.push_str(&format!("__a{}", ai));
+                                        }
+                                        stubs.push_str("\nfunction ");
+                                        stubs.push_str(local);
+                                        stubs.push('(');
+                                        stubs.push_str(&ps);
+                                        stubs.push_str(") {\n  return \"");
+                                        stubs.push_str(&marker);
+                                        stubs.push_str("\";\n}\n");
+                                        rewrites.push(JsRewrite {
+                                            marker,
+                                            target_full: String::new(),
+                                            target_id: 0,
+                                            cross_py: Some(JsPyCrossCall {
+                                                py_full: target.full.clone(),
+                                                py_rust_name: f.rust_name.clone(),
+                                                symbol: imported.clone(),
+                                                params: f.params.clone(),
+                                                ret: f.ret,
+                                            }),
+                                        });
+                                        plan.links.push(LinkEntry {
+                                            from_file: inp.rel.clone(),
+                                            to_file: target.rel.clone(),
+                                            symbol: imported.clone(),
+                                            status: "linked".to_string(),
+                                            reason: None,
+                                            from_lang: inp.lang.clone(),
+                                            to_lang: "py".to_string(),
+                                        });
+                                    } else {
+                                        let why = f.why.clone().unwrap_or_else(|| {
+                                            "cross-language non-primitive signature".to_string()
+                                        });
+                                        js_stub_link(
+                                            &mut plan,
+                                            &inp.rel,
+                                            &target.rel,
+                                            imported,
+                                            &why,
+                                            &inp.lang,
+                                            "py",
+                                        );
+                                    }
+                                }
+                                None => {
+                                    let why =
+                                        format!("symbol '{}' not found in python module", imported);
+                                    js_stub_link(
+                                        &mut plan,
+                                        &inp.rel,
+                                        &target.rel,
+                                        imported,
+                                        &why,
+                                        &inp.lang,
+                                        "py",
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if !share {
+                js_stub_link(
+                    &mut plan,
+                    &inp.rel,
+                    &imp.spec,
+                    &imp.spec,
+                    "shared JS runtime is not available for this project",
+                    &inp.lang,
+                    &inp.lang,
+                );
+                continue;
+            }
             let target_idx = js_find_target(inputs, &inp.rel, &imp.spec, &inp.lang);
             let target = match target_idx {
                 Some(t) => t,
@@ -1712,6 +3037,8 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                         &imp.spec,
                         &imp.spec,
                         "module not found in project",
+                        &inp.lang,
+                        &inp.lang,
                     );
                     continue;
                 }
@@ -1723,6 +3050,8 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                     &inputs[target].rel,
                     ns,
                     "namespace import (require/import *) is not linked yet",
+                    &inp.lang,
+                    &inp.lang,
                 );
             }
             if let Some(def) = &imp.default_local {
@@ -1732,6 +3061,8 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                     &inputs[target].rel,
                     def,
                     "default export is not linked yet",
+                    &inp.lang,
+                    &inp.lang,
                 );
             }
             let table = match tables.get(&target) {
@@ -1743,6 +3074,8 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                         &inputs[target].rel,
                         &imp.spec,
                         "target module did not convert",
+                        &inp.lang,
+                        &inp.lang,
                     );
                     continue;
                 }
@@ -1755,6 +3088,8 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                         &inputs[target].rel,
                         local,
                         "shadowed by a local definition",
+                        &inp.lang,
+                        &inp.lang,
                     );
                     continue;
                 }
@@ -1767,6 +3102,8 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                                 &inputs[target].rel,
                                 imported,
                                 "function captures top-level variables",
+                                &inp.lang,
+                                &inp.lang,
                             );
                             continue;
                         }
@@ -1781,6 +3118,7 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                             marker,
                             target_full: format!("crate::{}", inputs[target].full),
                             target_id: *id,
+                            cross_py: None,
                         });
                         plan.links.push(LinkEntry {
                             from_file: inp.rel.clone(),
@@ -1788,6 +3126,8 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                             symbol: imported.clone(),
                             status: "linked".to_string(),
                             reason: None,
+                            from_lang: inp.lang.clone(),
+                            to_lang: inp.lang.clone(),
                         });
                     }
                     None => {
@@ -1795,7 +3135,15 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
                             "function '{}' is not exported by a top-level declaration",
                             imported
                         );
-                        js_stub_link(&mut plan, &inp.rel, &inputs[target].rel, imported, &why);
+                        js_stub_link(
+                            &mut plan,
+                            &inp.rel,
+                            &inputs[target].rel,
+                            imported,
+                            &why,
+                            &inp.lang,
+                            &inp.lang,
+                        );
                     }
                 }
             }
@@ -1808,17 +3156,20 @@ pub fn plan_js(inputs: &[JsFileInput]) -> Vec<JsFilePlan> {
         plan.new_source = Some(new_src);
         plan.rewrites = rewrites;
         plans.push(plan);
+        let _ = i;
     }
     plans
 }
 
-fn plan0(p: &mut JsFilePlan) -> JsFilePlan {
-    let mut x = JsFilePlan::default();
-    x.rel = p.rel.clone();
-    x
-}
-
-fn js_stub_link(plan: &mut JsFilePlan, from: &str, to: &str, symbol: &str, why: &str) {
+fn js_stub_link(
+    plan: &mut JsFilePlan,
+    from: &str,
+    to: &str,
+    symbol: &str,
+    why: &str,
+    from_lang: &str,
+    to_lang: &str,
+) {
     plan.warnings.push(format!(
         "{}: link {} -> {}: {} not linked ({})",
         from, from, to, symbol, why
@@ -1829,5 +3180,7 @@ fn js_stub_link(plan: &mut JsFilePlan, from: &str, to: &str, symbol: &str, why: 
         symbol: symbol.to_string(),
         status: "stub".to_string(),
         reason: Some(why.to_string()),
+        from_lang: from_lang.to_string(),
+        to_lang: to_lang.to_string(),
     });
 }
