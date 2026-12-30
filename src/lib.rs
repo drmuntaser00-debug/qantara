@@ -16,6 +16,7 @@ pub mod plan;
 pub mod project;
 pub mod project_v2;
 pub mod project_mode;
+pub mod project_links;
 pub mod raw;
 pub mod repair;
 pub mod stdlib2;
