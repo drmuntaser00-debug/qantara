@@ -16,10 +16,14 @@ jobs:
           python3 - <<'PY'
           p = 'tests/ts.rs'
           s = open(p).read()
-          old1 = r'''assert!(reply4.contains("\\"compiled\\":true"), "got: {}", reply4);'''
-          new1 = r'''assert!(reply4.contains("\\\\\\"compiled\\\\\\":true"), "got: {}", reply4);'''
-          old2 = r'''assert!(reply4.contains("\\"output_match\\":true"), "got: {}", reply4);'''
-          new2 = r'''assert!(reply4.contains("\\\\\\"output_match\\\\\\":true"), "got: {}", reply4);'''
+          bs = chr(92)
+          q = chr(34)
+          old1 = 'assert!(reply4.contains(' + q + bs + q + 'compiled' + bs + q + ':true' + q + '), "got: {}", reply4);'
+          new1 = 'assert!(reply4.contains(' + q + bs*3 + q + 'compiled' + bs*3 + q + ':true' + q + '), "got: {}", reply4);'
+          old2 = 'assert!(reply4.contains(' + q + bs + q + 'output_match' + bs + q + ':true' + q + '), "got: {}", reply4);'
+          new2 = 'assert!(reply4.contains(' + q + bs*3 + q + 'output_match' + bs*3 + q + ':true' + q + '), "got: {}", reply4);'
+          assert old1 in s, 'old1 not found'
+          assert old2 in s, 'old2 not found'
           s = s.replace(old1, new1).replace(old2, new2)
           open(p, 'w').write(s)
           PY
