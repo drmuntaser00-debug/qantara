@@ -5,6 +5,7 @@ pub mod diag;
 pub mod hoist;
 pub mod http;
 pub mod ir;
+pub mod js;
 pub mod json;
 pub mod lexer;
 pub mod mcp;
@@ -77,6 +78,16 @@ pub fn convert(source: &str) -> Result<String, String> {
     convert_file(source, Path::new("main.py"))
 }
 
+/// Translate JavaScript source (declared subset) to Rust source.
+pub fn convert_js(source: &str) -> Result<String, String> {
+    js::convert(source)
+}
+
+/// Validate JavaScript syntax only (lexer + parser); nothing is generated.
+pub fn check_js(source: &str) -> Result<(), String> {
+    js::check(source)
+}
+
 /// Validate syntax only (lexer + parser); nothing is generated.
 pub fn check(source: &str) -> Result<(), String> {
     let (toks, lines) = lexer::tokenize_with_lines(source)?;
@@ -114,6 +125,9 @@ pub fn convert_file_opts(
     path: &Path,
     opts: &Options,
 ) -> Result<String, Vec<String>> {
+    if crate::js::is_js_path(path) {
+        return crate::js::convert_opts(source, &path.display().to_string());
+    }
     let raw = raw::extract(source).map_err(|e| vec![e])?;
     let stmts = project_v2::convert_project_opts(&raw.source, path, opts)?;
     codegen::generate_collect_full(
