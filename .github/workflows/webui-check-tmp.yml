@@ -1,0 +1,212 @@
+name: webui-check-tmp
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download qantara v0.38.0 binary
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/qantara https://github.com/drmuntaser00-debug/qantara/releases/download/v0.38.0/qantara-linux-x86_64
+          chmod +x /tmp/qantara
+          /tmp/qantara --version
+
+      - name: Generate web_ui project
+        run: |
+          set -euo pipefail
+          cd /tmp
+          /tmp/qantara new "web ui dashboard with sidebar" \
+            --set 'primary=#FF6347' --set 'accent=#1E90FF' --set 'theme=dark' \
+            --set 'sidebar=true' --set 'sidebar_items=home,tasks,settings' \
+            --set 'font_size=14' --out /tmp/webui
+          echo "--- files (without target/) ---"
+          find /tmp/webui -type f -not -path '*/target/*' | sort
+          echo "--- plan.json ---"
+          cat /tmp/webui/plan.json
+
+      - name: Build release
+        run: |
+          set -euo pipefail
+          cd /tmp/webui
+          cargo build --release
+          ls -la target/release
+
+      - name: Run server and check routes
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/out
+          CRATE=$(python3 -c "import json;print(json.load(open('/tmp/webui/plan.json'))['crate_name'])")
+          echo "crate=$CRATE"
+          cd /tmp/webui
+          ./target/release/"$CRATE" --addr 127.0.0.1:8080 --file /tmp/webui/items.tsv > /tmp/server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          started=0
+          for i in $(seq 1 50); do
+            if curl -s -o /dev/null http://127.0.0.1:8080/; then started=1; break; fi
+            sleep 0.2
+          done
+          if [ "$started" != "1" ]; then
+            echo "server did not start"
+            cat /tmp/server.log || true
+            exit 1
+          fi
+          echo "--- server log ---"
+          cat /tmp/server.log
+
+          BASE=http://127.0.0.1:8080
+          : > /tmp/out/check_raw.txt
+          get() {
+            local path="$1" file="$2"
+            local code
+            code=$(curl -s -o "/tmp/out/$file" -w '%{http_code}' "$BASE$path" || echo "000")
+            echo "$path $code" >> /tmp/out/check_raw.txt
+          }
+          get / index.html
+          get /page/tasks page_tasks.html
+          get /page/settings page_settings.html
+          get /page/home page_home.html
+          get /static/app.css app.css
+          get /nonexistent notfound.html
+          cat /tmp/out/check_raw.txt
+
+          CRATE="$CRATE" python3 - <<'PY'
+          import os, re, sys
+
+          crate = os.environ["CRATE"]
+          statuses = {}
+          for line in open("/tmp/out/check_raw.txt"):
+              line = line.strip()
+              if not line:
+                  continue
+              path, code = line.rsplit(" ", 1)
+              statuses[path] = code
+
+          def read(name):
+              return open("/tmp/out/" + name, encoding="utf-8").read()
+
+          index = read("index.html")
+          tasks = read("page_tasks.html")
+          settings = read("page_settings.html")
+          home = read("page_home.html")
+          css = read("app.css")
+
+          expected_status = {
+              "/": "200",
+              "/page/tasks": "200",
+              "/page/settings": "200",
+              "/page/home": "200",
+              "/static/app.css": "200",
+              "/nonexistent": "404",
+          }
+
+          results = []
+          def check(cond, label):
+              results.append(("PASS " if cond else "FAIL ") + label)
+
+          for path, want in expected_status.items():
+              got = statuses.get(path, "MISSING")
+              results.append(("PASS " if got == want else "FAIL ") + f"status GET {path} = {got} (expected {want})")
+
+          for slug, label in (("home", "home"), ("tasks", "tasks"), ("settings", "settings")):
+              check(f'href="/page/{slug}"' in index and f">{label}</a>" in index, f"index sidebar has {label} item")
+          check('<nav class="sidebar">' in index, "index has sidebar nav")
+          check("#FF6347" in index, "index contains primary #FF6347")
+          check("#1E90FF" in index, "index contains accent #1E90FF")
+          check("#12141A" in index, "index contains dark background #12141A")
+          check("--font-size: 14px" in index, "index contains font size 14px")
+          check("dark /" in index, "index shows dark theme mode")
+
+          check(f"<title>home - {crate}</title>" in index, "index title matches home")
+          check(f"<title>tasks - {crate}</title>" in tasks and "<h1>tasks</h1>" in tasks, "tasks page title/heading matches")
+          check(f"<title>settings - {crate}</title>" in settings and "<h1>settings</h1>" in settings, "settings page title/heading matches")
+          check(f"<title>home - {crate}</title>" in home and "<h1>home</h1>" in home, "home page title/heading matches")
+          check('class="nav-item active" href="/page/tasks"' in tasks, "tasks page marks active nav item")
+
+          check(":root" in css, "app.css has :root variables")
+          check("--primary: #FF6347" in css, "app.css primary is #FF6347")
+          check("--accent: #1E90FF" in css, "app.css accent is #1E90FF")
+          check("--background: #12141A" in css, "app.css dark background is #12141A")
+          check("--font-size: 14px" in css, "app.css font size is 14px")
+
+          header = [
+              "qantara web_ui runtime check",
+              f"crate: {crate}",
+              "generated: qantara new \"web ui dashboard with sidebar\" --set primary=#FF6347 accent=#1E90FF theme=dark sidebar=true sidebar_items=home,tasks,settings font_size=14",
+          ]
+          with open("/tmp/out/webui_check.txt", "w", encoding="utf-8") as f:
+              for line in header:
+                  f.write(line + "\n")
+              for line in results:
+                  f.write(line + "\n")
+              fails = sum(1 for r in results if r.startswith("FAIL"))
+              f.write(f"summary: {len(results) - fails} passed, {fails} failed\n")
+
+          def body_of(html):
+              m = re.search(r"<body>(.*)</body>", html, re.S)
+              return m.group(1) if m else html
+
+          preview = (
+              "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+              "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+              f"<title>Qantara web_ui preview - {crate}</title>"
+              f"<style>{css}</style>"
+              "<style>.preview-label{padding:6px 12px;font:12px monospace;background:rgba(127,127,127,.2)}"
+              ".preview-sep{height:12px;background:rgba(127,127,127,.35)}"
+              ".shell{min-height:auto}</style></head><body>"
+              "<div class=\"preview-label\">GET / (home)</div>"
+              + body_of(index) +
+              "<div class=\"preview-sep\"></div>"
+              "<div class=\"preview-label\">GET /page/tasks (tasks)</div>"
+              + body_of(tasks) +
+              "</body></html>\n"
+          )
+          open("/tmp/out/webui_preview.html", "w", encoding="utf-8").write(preview)
+
+          print("\n".join(results))
+          print(f"TOTAL: {len(results)} checks, {fails} failed")
+          sys.exit(1 if fails else 0)
+          PY
+
+      - name: Screenshot preview (if headless browser available)
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ ! -f /tmp/out/webui_preview.html ]; then echo "no preview html"; exit 0; fi
+          CHROME=""
+          for c in google-chrome google-chrome-stable chromium chromium-browser; do
+            if command -v "$c" >/dev/null 2>&1; then CHROME="$c"; break; fi
+          done
+          if [ -z "$CHROME" ]; then
+            echo "NO_BROWSER headless browser not available; screenshot skipped" | tee -a /tmp/out/webui_check.txt
+            exit 0
+          fi
+          "$CHROME" --version || true
+          if timeout 90 "$CHROME" --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
+              --window-size=1280,1150 --screenshot=/tmp/out/webui_preview.png \
+              file:///tmp/out/webui_preview.html; then
+            echo "PASS screenshot webui_preview.png captured with $CHROME" | tee -a /tmp/out/webui_check.txt
+          else
+            echo "FAIL screenshot capture failed with $CHROME" | tee -a /tmp/out/webui_check.txt
+          fi
+          ls -la /tmp/out
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webui-results
+          path: |
+            /tmp/out/index.html
+            /tmp/out/app.css
+            /tmp/out/webui_check.txt
+            /tmp/out/webui_preview.html
+            /tmp/out/webui_preview.png
+          if-no-files-found: warn
