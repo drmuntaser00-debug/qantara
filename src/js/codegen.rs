@@ -746,13 +746,13 @@ impl Lower {
                 }
                 continue;
             }
-            if m.name == "constructor" {
+            if m.name == "constructor" && m.accessor == Accessor::None {
                 own_ctor = Some(m.clone());
                 continue;
             }
             let mut found = false;
             for im in shape.inst_methods.iter_mut() {
-                if im.name == m.name {
+                if im.name == m.name && im.accessor == m.accessor {
                     *im = m.clone();
                     found = true;
                     break;

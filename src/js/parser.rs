@@ -1164,12 +1164,8 @@ impl Parser {
     fn parse_do(&mut self) -> Result<JsStmt, String> {
         self.bump();
         let body = stmt_to_body(self.parse_stmt()?);
-        if let Tok::Ident(ref s) = self.kind() {
-            if s == "while" {
-                self.bump();
-            } else {
-                return self.fail("expected 'while' after do body");
-            }
+        if self.at(&Tok::KwWhile) {
+            self.bump();
         } else {
             return self.fail("expected 'while' after do body");
         }
