@@ -594,8 +594,7 @@ fn tests_rs(plan: &Plan) -> String {
             seen.push(line.to_string());
         }
         out.push_str(line);
-        out.push('
-');
+        out.push('\n');
     }
     out
 }
