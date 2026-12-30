@@ -4,4 +4,88 @@
 
 - **closures ودوال أعلى-رتبة**: دوال السهم بقت قيم `JsVal::Fn` (جدول دوال مولّد `__js_dispatch` + `JsClosure { id, env }` بالمتغيرات الحرة الملتقطة)، و`map/filter/reduce/forEach/find/findIndex/some/every/sort(compareFn)` بتاخد arrow أو دالة مسمّاة، و`const f = x => x + offset` و`makeAdder(7)(3)` شغالين.
 - **الأصناف**: `class` مع `constructor` وmethods وحقول أصناف `field = expr` و`new` و`this` و`static`، و`extends` (وراثة بسيطة بدمج الحقول والطرق وتنفيذ جسم الأب قبل الابن في الـconstructor)؛ الكائنات بقت `Rc<RefCell<..>>` فـ`this.count += n` جوه method بيعمل على نفس الكائن.
-- **تحكم موسّع**: `switch/case/default` مع fallthrough صح و`break` جواه، وternary `a ? b : c`، و`throw` للحروف و`throw new Error(
+- **تحكم موسّع**: `switch/case/default` مع fallthrough صح و`break` جواه، وternary `a ? b : c`، و`throw` للحروف و`throw new Error("...")`، و`try/catch/finally` بـunwinding وmarker payload — `return` جوه `try`/`catch` شغال و`finally` بتتنفّذ حتى مع `throw`.
+- **تفكيك وspread**: `const [a, b] = arr` و`const { x, y: z } = obj` (تسهيل في الـparser)، وspread في المصفوفات والكائنات والاستدعاءات `[...arr, x]`، `{...obj, k: v}`، `f(...args)`، وباقي المعاملات `...rest` في الدوال والأسهم.
+- **JSON**: `JSON.stringify` (كائنات/مصفوفات/نصوص/أرقام/bool/null، يتخطى `undefined` في الكائنات ويطلّع `null` في المصفوفات، تهريب نصي صح) و`JSON.parse` (recursive descent مع escapes وsurrogates وthrows `SyntaxError` على الرديء).
+- **lexer/parser**: توكنات `...` و`?`، و`new/this/class/extends/switch/case/throw/try/catch/finally` بقت تدعم بدل ما ترفض؛ الدالة/الـmethod بالـ`get`/`set` لسه مرفوضة.
+- **اختبارات**: 6 fixtures جديدة في `fixtures_js/` — `11_closures_map`، `12_class_this`، `13_switch_ternary`، `14_destructure_spread`، `15_try_catch`، `16_json` (الإجمالي 16) — كلها بتتقارن بـ`node` بالبايت، مع اختبار `js_v025_supports_new_features` وتحديث اختبار الرفض في `tests/js.rs`.
+- **القيود المتبقية**: بدون getters/setters ولا `super`/`instanceof`/`typeof`/`delete`/`do`/`for..in`/bitwise، و`function` كتعبير لسه مرفوض، وclosures بتلتقط القيم بالنسخ (إسناد لمتغير خارجي جوه closure مش بيظهر برّه)، وبدون Date/RegExp/Math.random، وتفكيك المعاملات والوراثة المتعددة خارج النطاق.
+
+## v0.24.0 (2026-12-30) — الواجهة الثانية: JavaScript (نطاق معلن) → Rust
+
+- **واجهة أمامية جديدة بالكامل لـ JavaScript** في `src/js/` (بدون أي crates خارجية): `ast.rs`، `lexer.rs`، `parser.rs`، `codegen.rs` (توليد Rust مستقل).
+- **runtime دينامي `JsVal`** مضمّن في الكود المولّد (`src/js/runtime.txt`): `Undef | Null | Bool | Num(f64) | Str | Arr | Obj` — الأرقام كلها f64 وتُطبع زي JavaScript و`console.log` بنفس شكل Node.
+- **CLI**: اكتشاف تلقائي من الامتداد `.js`/`.mjs`، و`--lang js|py`، و`--check`، و`--json-diagnostics`.
+- **MCP**: `convert` و`check` و`verify` بقت تقبل `.js`/`.mjs`.
+- **اختبارات**: `tests/js.rs` مع 10 fixtures أولية و`Cargo.toml/Cargo.lock` إلى 0.24.0.
+
+## v0.23.0 — 2026-12-30 — بدل الرفض: الوضع الدينامي (QVal)
+
+- `Ty::QVal` + enum `QVal` في الـruntime المولّد (`Int | Float | Str | Bool`) مع مساعدات `qint/qfloat/qstr/qbool` والحساب بقواعد بايثون، وترقية تلقائية للمتغيرات المختلطة، وfixtures `86_qval_basic` و`87_qval_mix` و`tests/golden/INDEX.md` (87 fixture).
+
+## v0.22.0 — 2026-12-30 — بدل الرفض: الوضع المتسامح وescape hatch
+
+- `--lenient` (و`QANTARA_LENIENT=1`) مع تحذير `E010`، وبلوك Rust يدوي (`# qantara: raw-rust begin/end` و`rust-fn`)، واختبارات.
+
+## v0.21.0 — 2026-12-30
+- الدوال المحلية على IR (`src/hoist.rs`) بدون closures، و`@wraps`، وstdlib جزء 2 (itertools/heapq/bisect/textwrap/pathlib/csv/StringIO/collections/statistics/operator) وfixture `82_local_functions`.
+
+## v0.20.0 — 2026-12-30
+- stdlib breadth (part 1): math وstrings وbuiltins وcontainers وos/sys وjson وdatetime وتنسيق f-string موسّع، مع 7 fixtures جديدة.
+
+## v0.19.0 — 2026-12-30
+- تشخيصات بمواضع كاملة (سطر:عمود)، جمع عدة أخطاء، `did you mean`، `--quiet/--max-errors/--color`، JSON diagnostics بـ`caret` و`notes`.
+
+## v0.18.0 — 2026-12-29
+- الشريحة الرابعة من IR: الأصناف والطرق والدوال العلوية والمولّدات وlambda كعقد IR مع مخرجات مطابقة بالبايت.
+
+## v0.17.0 — 2026-12-29
+- الشريحة الثالثة من IR: Try/With/Match/Raise/Assert مع نفس منطق المسار القديم.
+
+## v0.16.0 — 2026-12-29
+- أول محسّن IR (`src/ir/opt.rs`): طي الثوابت و`if`/`while` الحرفية والكود الميت، وعلم `--optimize`/`--no-optimize`.
+
+## v0.15.0 — 2026-12-29
+- الشريحة الثانية من IR: `Call`/`MethodCall`/`Attr`/`Index`/`Slice`/`Compare`/`BoolOp`/`FStr`/`ListComp` و`AugAssign`/`ForIn`.
+
+## v0.14.0 — 2026-12-29
+- جدول رموز موحّد (`src/symtab.rs`)، تحويل متوازٍ `--jobs N`، كاش بمفتاح المحتوى `--cache-dir`، جمع عدة أخطاء صياغة (`src/multierror.rs`).
+
+## v0.13.0 — 2026-12-29
+- اختيار الدوال المساعدة الحيّة (المولّد يضمّن المستخدم فقط)، قياس أداء في CI (`scripts/bench.sh`).
+
+## v0.12.0 — 2026-12-29
+- الخطوة الأولى في طبقة IR: `IrExpr`/`IrStmt` مع `Legacy` و`src/ir/lower.rs` و`src/codegen/ir_emit.rs`.
+
+## v0.11.0 — 2026-12-29
+- إعادة هيكلة بلا تغيير سلوك: تقسيم `codegen` و`types` إلى وحدات.
+
+## v0.10.0 — 2026-12-29
+- وسائط افتراضية و`*args`/`**kwargs`/keyword-only في كلاسات، وmatch/case بأنماط None/tuple/class، و`assert cond, msg` و`raise MyError`.
+
+## v0.9.0 — 2026-12-29
+- نصوص بثلاث علامات اقتباس واستمرار أسطر، وسائط افتراضية وبالاسم، match/case، try/else، وفصل رفض الـdecorators المخصصة.
+
+## v0.8.0 — 2026-12-29
+- تشخيصات منظمة (ملف/سطر/عمود/كود/اقتراح) و`--json-diagnostics`، ونقل Streamable HTTP في `qantara-mcp`، وبصمات ذهبية `tests/golden/INDEX.md`.
+
+## v0.7.0 — 2026-12-29
+- `and/or` ترجع قيم الأطراف، حساب صحيح checked يرفع `OverflowError`، وZeroDivisionError، ورفض الأعداد الأكبر من i64.
+
+## v0.6.0 — 2026-12-29
+- خادم MCP `qantara-mcp` عبر stdio JSON-RPC 2.0 بأدوات convert/check/verify/version و`docs/MCP.md`.
+
+## v0.5.0 — 2026-12-29
+- دوال مدمجة موسّعة، ونصوص وحاويات أكثر، واستثناءات مخصصة، csv/json/itertools/pathlib أوسع، و58 fixture.
+
+## v0.4.0 — 2026-12-29
+- حِزم محلية (`import pkg.mod`)، try/except/finally، super() و@property، yield إلى Vec، مكتبات re/json/hashlib/base64/dataclass/argparse، و`--emit-dir`.
+
+## v0.3.0 — 2026-12-29
+- مشاريع متعددة الملفات، وراثة أعمق، `__str__/__repr__`، ثوابت الصنف، @staticmethod، raise/except متعدد، ومكتبات pathlib/csv/functools/time/statistics/string/itertools/os.
+
+## v0.2.0 — 2026-12-28
+- أصناف مع `__init__` ووراثة، f-strings، tuples/sets/slicing/comprehensions/lambda، try/except، `with open`، مكتبات math/random/datetime/collections/json/re/sys/os.path/itertools و38 fixture.
+
+## v0.1.0 — 2026-12-28
+- الإصدار الأول: AST → Rust، and/or/not، in، //، **، range بخطوة، break/continue، نصوص وقوائم وقواميس أساسية، CLI و17 fixture.
