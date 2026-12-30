@@ -10,12 +10,13 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_help() {
     println!("qantara {}", VERSION);
-    println!("Translate a Python (or JavaScript / TypeScript) subset into Rust.");
+    println!("Translate a Python (or JavaScript / TypeScript / Go) subset into Rust.");
     println!();
     println!("USAGE:");
     println!("    qantara <file.py> [-o out.rs]      translate a file (local imports are merged)");
     println!("    qantara <file.js> [-o out.rs]      translate a JavaScript subset file (.js is auto-detected)");
     println!("    qantara <file.ts> [-o out.rs]      translate a TypeScript subset file (.ts is auto-detected)");
+    println!("    qantara <file.go> [-o out.rs]      translate a Go subset file (.go is auto-detected)");
     println!("    qantara - [-o out.rs]              read Python source from stdin");
     println!("    qantara --check <file.py>          validate syntax only");
     println!("    qantara <file.py> --emit-dir <dir> write a full Cargo project");
@@ -36,7 +37,7 @@ fn print_help() {
     println!("    -j, --jobs <N>  convert modules in parallel with N worker threads (default: cores, max 8)");
     println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or set QANTARA_CACHE)");
     println!("    --cache-stats  print cache hit/miss counts to stderr");
-    println!("    --lang <py|js|ts> choose the source language (default: auto from the file extension)");
+    println!("    --lang <py|js|ts|go> choose the source language (default: auto from the file extension)");
     println!("    -h, --help     show this help");
     println!("    -V, --version  show the version");
 }
@@ -204,7 +205,7 @@ fn main() {
             i += 1;
         } else if a == "--lang" {
             if i + 1 >= args.len() {
-                eprintln!("error: --lang needs 'py', 'js' or 'ts'");
+                eprintln!("error: --lang needs 'py', 'js', 'ts' or 'go'");
                 process::exit(2);
             }
             lang_opt = Some(args[i + 1].clone());
@@ -272,20 +273,23 @@ fn main() {
     let path = match input {
         Some(p) => p,
         None => {
-            eprintln!("usage: qantara <file.py|file.js|file.ts> [-o out.rs]");
+            eprintln!("usage: qantara <file.py|file.js|file.ts|file.go> [-o out.rs]");
             process::exit(2);
         }
     };
     let lang = match lang_opt.as_deref() {
         Some("js") | Some("javascript") => "js",
         Some("ts") | Some("typescript") => "ts",
+        Some("go") | Some("golang") => "go",
         Some("py") | Some("python") => "py",
         Some(other) => {
-            eprintln!("error: unknown language '{}' (use py, js or ts)", other);
+            eprintln!("error: unknown language '{}' (use py, js, ts or go)", other);
             process::exit(2);
         }
         None => {
-            if path != "-" && qantara::js::is_ts_path(Path::new(&path)) {
+            if path != "-" && qantara::go::is_go_path(Path::new(&path)) {
+                "go"
+            } else if path != "-" && qantara::js::is_ts_path(Path::new(&path)) {
                 "ts"
             } else if path != "-" && qantara::js::is_js_path(Path::new(&path)) {
                 "js"
@@ -335,6 +339,8 @@ fn main() {
             qantara::js::check_all(&src)
         } else if lang == "ts" {
             qantara::js::check_all_ts(&src)
+        } else if lang == "go" {
+            qantara::go::check_all(&src)
         } else {
             qantara::check_all_opts(&src, max_errors)
         };
@@ -365,6 +371,13 @@ fn main() {
             path.clone()
         };
         qantara::js::convert_ts_opts(&src, &label)
+    } else if lang == "go" {
+        let label = if path == "-" {
+            "main.go".to_string()
+        } else {
+            path.clone()
+        };
+        qantara::go::convert_opts(&src, &label)
     } else if path == "-" {
         qantara::convert_file_opts(&src, Path::new("main.py"), &opts)
     } else {
