@@ -21,6 +21,20 @@ pub struct GoFilePlan {
     pub warnings: Vec<String>,
 }
 
+fn go_stub_link(plan: &mut GoFilePlan, from: &str, to: &str, symbol: &str, why: &str) {
+    plan.warnings.push(format!(
+        "{}: link {} -> {}: {} not linked ({})",
+        from, from, to, symbol, why
+    ));
+    plan.links.push(LinkEntry {
+        from_file: from.to_string(),
+        to_file: to.to_string(),
+        symbol: symbol.to_string(),
+        status: "stub".to_string(),
+        reason: Some(why.to_string()),
+    });
+}
+
 #[derive(Clone, Debug)]
 struct GoFunc {
     name: String,
@@ -179,7 +193,7 @@ pub fn plan_go(inputs: &[GoFileInput]) -> Vec<GoFilePlan> {
                 Some(z) => z,
                 None => {
                     let why = format!("Go return type '{}' is not linkable yet", f.ret);
-                    stub_link(&mut plan, &inp.rel, &infos[j].rel, &f.name, &why);
+                    go_stub_link(&mut plan, &inp.rel, &infos[j].rel, &f.name, &why);
                     continue;
                 }
             };
