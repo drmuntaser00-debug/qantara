@@ -1759,7 +1759,7 @@ impl Gen {
                         }
                         if prop == "parse" {
                             let arr = self.emit_args(args);
-                            return format!("js_json_parse(&js_str(&js_arg({}, 0)))");
+                            return format!("js_json_parse(&js_str(&js_arg({}, 0)))", arr);
                         }
                     }
                 }
