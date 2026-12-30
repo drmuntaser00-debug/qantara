@@ -1,4 +1,4 @@
-//! Code generator, part 3: switches and expressions for the Go subset (v0.28.0).
+//! Code generator, part 3: switches and expressions for the Go subset (v0.29.0).
 
 use crate::go::ast::*;
 use crate::go::codegen::{struct_name_of, Codegen};
@@ -201,6 +201,9 @@ impl Codegen {
     }
 
     pub(crate) fn gen_expr(&mut self, e: &Expr) -> Result<(String, Type), String> {
+        if let Some(r) = self.gen_expr_v29(e)? {
+            return Ok(r);
+        }
         match &e.kind {
             ExprKind::Int(n) => Ok((n.to_string(), Type::Int)),
             ExprKind::Float(f) => Ok((format!("{:?}", f), Type::Float)),
