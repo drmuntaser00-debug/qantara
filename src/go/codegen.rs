@@ -1,4 +1,4 @@
-//! Typed Rust code generator for the Go subset (v0.28.0).
+//! Typed Rust code generator for the Go subset (v0.29.0).
 //!
 //! Go is statically typed, so the generated Rust keeps real types
 //! (int -> i64, float64 -> f64, string -> String, []T -> Vec<T>,
@@ -71,6 +71,15 @@ pub(crate) struct MethodSig {
     pub(crate) ptr_recv: bool,
 }
 
+/// The Rust result type for a Go result list: nothing, one value, or a tuple.
+pub(crate) fn ret_of_rets(rets: &[Type]) -> Type {
+    match rets.len() {
+        0 => Type::Void,
+        1 => rets[0].clone(),
+        _ => Type::Tuple(rets.to_vec()),
+    }
+}
+
 pub fn generate(prog: &Program) -> Result<String, String> {
     let mut g = Codegen {
         self_name: None,
@@ -83,6 +92,8 @@ pub fn generate(prog: &Program) -> Result<String, String> {
         out: String::new(),
         indent: 0,
         cur_ret: Type::Void,
+        cur_rets: Vec::new(),
+        defers: Vec::new(),
         in_loop: false,
         in_switch: false,
         tmp: 0,
@@ -92,7 +103,7 @@ pub fn generate(prog: &Program) -> Result<String, String> {
     }
     for f in &prog.funcs {
         let params: Vec<Type> = f.params.iter().map(|p| p.ty.clone()).collect();
-        let ret = f.ret.clone().unwrap_or(Type::Void);
+        let ret = ret_of_rets(&f.rets);
         match &f.receiver {
             Some((_, rty)) => {
                 if let Some(sn) = struct_name_of(rty) {
@@ -138,6 +149,8 @@ pub(crate) struct Codegen {
     pub(crate) out: String,
     pub(crate) indent: usize,
     pub(crate) cur_ret: Type,
+    pub(crate) cur_rets: Vec<Type>,
+    pub(crate) defers: Vec<Vec<String>>,
     pub(crate) in_loop: bool,
     pub(crate) in_switch: bool,
     pub(crate) tmp: usize,
@@ -276,8 +289,10 @@ impl Codegen {
 
     pub(crate) fn gen_func(&mut self, f: &FuncDecl, is_method: bool) -> Result<(), String> {
         let saved_ret = self.cur_ret.clone();
-        let ret = f.ret.clone().unwrap_or(Type::Void);
+        let saved_rets = self.cur_rets.clone();
+        let ret = ret_of_rets(&f.rets);
         self.cur_ret = ret.clone();
+        self.cur_rets = f.rets.clone();
         self.scopes.clear();
         if is_method {
             self.out.push_str("    fn ");
@@ -320,8 +335,14 @@ impl Codegen {
                 self.self_name = None;
             }
         }
+        self.defers.push(Vec::new());
         for s in &f.body {
             self.gen_stmt(s)?;
+        }
+        if let Some(ds) = self.defers.pop() {
+            for code in ds.iter().rev() {
+                self.line(&format!("{};", code));
+            }
         }
         self.self_name = saved_self;
         self.scopes.pop();
@@ -332,6 +353,7 @@ impl Codegen {
             self.out.push_str("}\n\n");
         }
         self.cur_ret = saved_ret;
+        self.cur_rets = saved_rets;
         Ok(())
     }
 
@@ -341,6 +363,7 @@ impl Codegen {
             Type::Float => Ok("0.0".to_string()),
             Type::Bool => Ok("false".to_string()),
             Type::Str => Ok("String::new()".to_string()),
+            Type::Error => Ok("String::new()".to_string()),
             Type::Rune => Ok("'\\0'".to_string()),
             Type::Slice(inner) => Ok(format!("Vec::<{}>::new()", inner.rust())),
             Type::Map(k, v) => Ok(format!(
@@ -353,6 +376,13 @@ impl Codegen {
             Type::Array(inner, _) => {
                 let z = self.zero(inner, line, col)?;
                 Ok(format!("std::array::from_fn(|_| {})", z))
+            }
+            Type::Tuple(ts) => {
+                let mut parts: Vec<String> = Vec::new();
+                for inner in ts {
+                    parts.push(self.zero(inner, line, col)?);
+                }
+                Ok(format!("({})", parts.join(", ")))
             }
             Type::Struct(name) => {
                 let fields = match self.struct_map.get(name) {
@@ -394,6 +424,7 @@ impl Codegen {
                 "char::from_u32(({}) as u32).unwrap_or('\\u{{fffd}}')",
                 code
             )),
+            (Type::Error, Type::Str) | (Type::Str, Type::Error) => Ok(code),
             _ => Err(self.err_at(
                 line,
                 col,
