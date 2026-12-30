@@ -420,7 +420,7 @@ pub fn tokenize(src: &str) -> Result<Vec<Token>, String> {
         let p = match matched {
             Some(p) => p.to_string(),
             None => {
-                if ")]}+-*/%<>=!&|^,;:.~".contains(c) {
+                if "()[]{}+-*/%<>=!&|^,;:.~".contains(c) {
                     c.to_string()
                 } else {
                     return Err(lx.err(line, col, &format!("unexpected character '{}'", c)));
