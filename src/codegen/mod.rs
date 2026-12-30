@@ -695,6 +695,33 @@ impl Gen {
         }
     }
 
+    pub(crate) fn gen_exit_code(&self, t: &Ty, c: String) -> Result<String, String> {
+        let flush = "let _ = std::io::stdout().flush();";
+        match t {
+            Ty::Int => Ok(format!(
+                "{{ let __code: i32 = (({}) as i32); {} std::process::exit(__code) }}",
+                c, flush
+            )),
+            Ty::Bool => Ok(format!(
+                "{{ let __code: i32 = if ({}) {{ 1 }} else {{ 0 }}; {} std::process::exit(__code) }}",
+                c, flush
+            )),
+            Ty::Str => Ok(format!(
+                "{{ let __msg: String = ({}).clone(); {} eprintln!(\"{{}}\", __msg); std::process::exit(1) }}",
+                c, flush
+            )),
+            Ty::Float => Ok(format!(
+                "{{ let __msg = ({}).to_string(); {} eprintln!(\"{{}}\", __msg); std::process::exit(1) }}",
+                c, flush
+            )),
+            Ty::QVal => Ok(format!(
+                "{{ let __v: QVal = ({}).clone(); {} match __v {{ QVal::Int(__i) => {{ std::process::exit(__i as i32) }} QVal::Bool(__b) => {{ std::process::exit(if __b {{ 1 }} else {{ 0 }}) }} QVal::Str(__s) => {{ eprintln!(\"{{}}\", __s); std::process::exit(1) }} QVal::Float(__f) => {{ eprintln!(\"{{}}\", __f); std::process::exit(1) }} }} }}",
+                c, flush
+            )),
+            _ => Err("exit needs an integer code or a message".to_string()),
+        }
+    }
+
     pub(crate) fn bind_var_line(&mut self, nm: &str, t: &Ty, val: String) -> Result<String, String> {
         if self.declared.contains(nm) {
             let old = self.env.get(nm).cloned().unwrap_or(Ty::Int);

@@ -151,6 +151,8 @@ pub fn is_builtin_exception(name: &str) -> bool {
             | "ArithmeticError"
             | "LookupError"
             | "NameError"
+            | "SystemExit"
+            | "KeyboardInterrupt"
     )
 }
 
@@ -675,8 +677,11 @@ pub fn module_call_ty(
                     if args.len() > 1 {
                         return Err("sys.exit() takes at most one argument".to_string());
                     }
-                    if !args.is_empty() && arg(0)? != Ty::Int {
-                        return Err("sys.exit() needs an integer code".to_string());
+                    if !args.is_empty() {
+                        let t = arg(0)?;
+                        if !matches!(t, Ty::Int | Ty::Bool | Ty::Str | Ty::Float | Ty::QVal) {
+                            return Err("sys.exit() needs an integer exit code or a message".to_string());
+                        }
                     }
                     Ok(Ty::Unit)
                 }

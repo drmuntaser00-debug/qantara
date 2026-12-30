@@ -416,15 +416,12 @@ impl Gen {
             },
             "sys" => match symbol {
                 "exit" => {
-                    let code = if args.is_empty() {
-                        "0i32".to_string()
-                    } else {
-                        format!("(({}) as i32)", self.gen_expr(&args[0])?)
-                    };
-                    Ok(format!(
-                        "{{ let __code: i32 = {}; let _ = std::io::stdout().flush(); std::process::exit(__code) }}",
-                        code
-                    ))
+                    if args.is_empty() {
+                        return Ok("{{ let _ = std::io::stdout().flush(); std::process::exit(0) }}".to_string());
+                    }
+                    let t = self.expr_ty(&args[0])?;
+                    let c = self.gen_expr(&args[0])?;
+                    self.gen_exit_code(&t, c)
                 }
                 "stderr.write" => {
                     let a = self.gen_expr(&args[0])?;

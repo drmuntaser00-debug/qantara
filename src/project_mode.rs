@@ -296,6 +296,74 @@ fn source_has_entry(src: &str, lang: Lang) -> bool {
     }
 }
 
+fn has_main_guard(src: &str) -> bool {
+    for line in src.lines() {
+        let t = line.trim_start();
+        if !t.starts_with("if ") {
+            continue;
+        }
+        let rest = &t[3..];
+        if let Some(pos) = rest.find("__name__") {
+            let after = &rest[pos + 8..];
+            if after.contains("==") && after.contains("__main__") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn entry_exclusion(rel: &str) -> Option<String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    for seg in &parts {
+        if matches!(
+            *seg,
+            "extras" | "packaging" | "tools" | "benchmarks" | "build" | "vendor"
+                | "docs" | "examples" | "scripts" | "tests" | "test"
+        ) {
+            return Some(format!("excluded path segment '{}'", seg));
+        }
+    }
+    if let Some(name) = parts.last() {
+        if matches!(*name, "setup.py" | "conftest.py") {
+            return Some(format!("excluded entry file '{}'", name));
+        }
+    }
+    None
+}
+
+fn decide_entry(rel: &str, lang: Lang, src: &str) -> (bool, Option<String>) {
+    if let Some(why) = entry_exclusion(rel) {
+        return (false, Some(why));
+    }
+    match lang {
+        Lang::Py => {
+            if has_main_guard(src) {
+                return (true, None);
+            }
+            let fname = rel.rsplit('/').next().unwrap_or(rel);
+            if matches!(fname, "main.py" | "__main__.py" | "app.py" | "cli.py") {
+                return (true, None);
+            }
+            (
+                false,
+                Some(
+                    "no if __name__ == \"__main__\" guard and not a main entry file (main.py/__main__.py/app.py/cli.py)"
+                        .to_string(),
+                ),
+            )
+        }
+        Lang::Go => {
+            if src.contains("func main(") || src.contains("func main (") {
+                (true, None)
+            } else {
+                (false, Some("no func main()".to_string()))
+            }
+        }
+        Lang::Js | Lang::Ts => (true, None),
+    }
+}
+
 fn python_hint_calls(source: &str) -> String {
     let mut calls: Vec<String> = Vec::new();
     for line in source.lines() {
@@ -511,6 +579,10 @@ pub struct FileEntry {
     pub status: String,
     pub rust_module: Option<String>,
     pub reason: Option<String>,
+    /// Whether src/main.rs calls this module's entry point.
+    pub entry: bool,
+    /// Why this file was not selected as an entry point.
+    pub entry_reason: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -559,8 +631,13 @@ fn render_report(
             None => s.push_str("      \"rust_module\": null,\n"),
         }
         match &e.reason {
-            Some(r) => s.push_str(&format!("      \"reason\": \"{}\"\n", json_escape(r))),
-            None => s.push_str("      \"reason\": null\n"),
+            Some(r) => s.push_str(&format!("      \"reason\": \"{}\",\n", json_escape(r))),
+            None => s.push_str("      \"reason\": null,\n"),
+        }
+        s.push_str(&format!("      \"entry\": {},\n", if e.entry { "true" } else { "false" }));
+        match &e.entry_reason {
+            Some(r) => s.push_str(&format!("      \"entry_reason\": \"{}\"\n", json_escape(r))),
+            None => s.push_str("      \"entry_reason\": null\n"),
         }
         s.push_str("    }");
         if i + 1 < entries.len() { s.push(','); }
@@ -625,6 +702,7 @@ struct Job {
     status: String,
     error: Option<String>,
     entry: bool,
+    entry_reason: Option<String>,
 }
 
 enum Slot {
@@ -685,6 +763,8 @@ pub fn build_project(
                     status: "skipped".to_string(),
                     rust_module: None,
                     reason: Some(reason),
+                    entry: false,
+                    entry_reason: None,
                 }));
                 skipped += 1;
                 continue;
@@ -708,6 +788,8 @@ pub fn build_project(
                     status: "error".to_string(),
                     rust_module: None,
                     reason: Some(format!("cannot read file: {}", e)),
+                    entry: false,
+                    entry_reason: None,
                 }));
                 errors += 1;
                 continue;
@@ -719,8 +801,7 @@ pub fn build_project(
                 third_party.push(ThirdPartyEntry { path: rel.clone(), module: m });
             }
         }
-        let in_aux_dir = rel.split('/').any(|c| matches!(c, "docs" | "examples" | "scripts"));
-        let entry = if in_aux_dir { false } else { lang == Lang::Py || source_has_entry(&source, lang) };
+        let (entry, entry_reason) = decide_entry(&rel, lang, &source);
         let idx = jobs.len();
         jobs.push(Job {
             rel,
@@ -734,6 +815,7 @@ pub fn build_project(
             status: "error".to_string(),
             error: None,
             entry,
+            entry_reason,
         });
         slots.push(Slot::Job(idx));
     }
@@ -1070,6 +1152,7 @@ pub fn build_project(
     let mut uses_ureq = false;
     let mut calls: Vec<(String, Lang)> = Vec::new();
     let mut job_entries: Vec<FileEntry> = Vec::new();
+    let mut stub_paths: Vec<String> = Vec::new();
 
     for j in jobs.iter_mut() {
         let lang_dir = src_root.join(j.ld);
@@ -1099,6 +1182,8 @@ pub fn build_project(
                     status: "converted".to_string(),
                     rust_module: Some(j.full.clone()),
                     reason: None,
+                    entry: j.entry,
+                    entry_reason: j.entry_reason.clone(),
                 });
             }
             None => {
@@ -1114,12 +1199,15 @@ pub fn build_project(
                         .map_err(|e| format!("cannot write {}: {}", module_file.display(), e))?;
                     lang_mods.entry(j.ld).or_default().push(j.ident.clone());
                     stubs += 1;
+                    stub_paths.push(j.rel.clone());
                     job_entries.push(FileEntry {
                         path: j.rel.clone(),
                         lang: j.ld.to_string(),
                         status: "error".to_string(),
                         rust_module: Some(j.full.clone()),
                         reason: Some(format!("stubbed: {}", reason)),
+                        entry: false,
+                        entry_reason: Some("stub module not run from main".to_string()),
                     });
                 } else {
                     job_entries.push(FileEntry {
@@ -1128,6 +1216,8 @@ pub fn build_project(
                         status: "error".to_string(),
                         rust_module: None,
                         reason: Some(reason),
+                        entry: false,
+                        entry_reason: Some("conversion failed".to_string()),
                     });
                 }
             }
@@ -1190,6 +1280,15 @@ pub fn build_project(
     main_rs.push_str(&mod_decls);
     main_rs.push('\n');
     main_rs.push_str("fn main() {\n");
+    if !stub_paths.is_empty() {
+        let list = stub_paths.join(", ");
+        let msg = format!(
+            "warning: {} stub module(s) were not run (conversion failed in --lenient mode): {}",
+            stub_paths.len(),
+            list
+        );
+        main_rs.push_str(&format!("    eprintln!(\"{:?}\");\n", msg));
+    }
     if calls.is_empty() {
         main_rs.push_str("    // No module has an entry point.\n");
     } else {

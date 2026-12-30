@@ -730,6 +730,18 @@ impl Gen {
                         self.line(&format!("__qraise(&{}.kind, {}.msg.clone());", qerr, qerr));
                     }
                     Some(k) => {
+                        if k == "SystemExit" {
+                            let code = match msg {
+                                Some(e) => {
+                                    let t = self.ir_ty(e)?;
+                                    let c = self.gen_expr_ir(e)?;
+                                    self.gen_exit_code(&t, c)?
+                                }
+                                None => "{ std::process::exit(0) }".to_string(),
+                            };
+                            self.line(&code);
+                            return Ok(());
+                        }
                         let mcode = match msg {
                             Some(e) => {
                                 let t = self.ir_ty(e)?;
