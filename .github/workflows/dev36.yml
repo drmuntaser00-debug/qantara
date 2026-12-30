@@ -10,8 +10,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Apply patch
         run: |
-          base64 -d .v36_patch.py.gz.b64 | gunzip > /tmp/q36_patch.py
-          python3 /tmp/q36_patch.py > /tmp/apply.log 2>&1 || (echo APPLYFAIL >> /tmp/apply.log)
+          STAGE=$(cat .q36/stage | tr -d '\n')
+          echo "STAGE=$STAGE"
+          python3 .q36/apply_$STAGE.py > /tmp/apply.log 2>&1 || (echo APPLYFAIL >> /tmp/apply.log)
           cat /tmp/apply.log
       - name: Build and test
         run: |
@@ -40,10 +41,15 @@ jobs:
           git diff --stat > .devstat.txt || true
       - name: Publish
         run: |
+          STAGE=$(cat .q36/stage 2>/dev/null | tr -d '\n' || echo x)
           git config user.name dev36-bot
           git config user.email dev36-bot@users.noreply.github.com
           git checkout -B dev/v036
-          git add -A -- ':!.devlog.txt' ':!.devstat.txt' ':!.v36_patch.py.gz.b64' ':!.github/workflows/dev36.yml'
+          if [ "$STAGE" = "a" ]; then
+            git add -A -- ':!.devlog.txt' ':!.devstat.txt' ':!.q36' ':!.github/workflows/dev36.yml' ':!.v36_patch.py.gz.b64'
+          else
+            git add -A -- ':!.devlog.txt' ':!.devstat.txt' ':!.github/workflows/dev36.yml' ':!.v36_patch.py.gz.b64'
+          fi
           git commit -q --allow-empty -m "v0.36 wip: python project-mode linking"
           CODE_SHA=$(git rev-parse HEAD)
           git add -f .devlog.txt .devstat.txt
