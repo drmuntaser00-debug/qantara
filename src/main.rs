@@ -20,6 +20,8 @@ fn print_help() {
     println!("    qantara - [-o out.rs]              read Python source from stdin");
     println!("    qantara --check <file.py>          validate syntax only");
     println!("    qantara <file.py> --emit-dir <dir> write a full Cargo project");
+    println!("    qantara build <dir> [-o <outdir>]   convert a mixed-language project into one Rust crate");
+    println!("    qantara project <dir> [-o <outdir>] alias of `build` (see `qantara build --help`)");
     println!();
     println!("OPTIONS:");
     println!("    -o <file.rs>   write generated Rust to this file instead of stdout");
@@ -66,8 +68,143 @@ fn report_errors(
     }
 }
 
+fn print_project_help() {
+    println!("qantara build <dir> [-o <outdir>]");
+    println!("Convert a mixed-language project directory into one Rust crate (project mode).");
+    println!();
+    println!("USAGE:");
+    println!("    qantara build <dir> [-o <outdir>]      convert a project into one Cargo crate");
+    println!("    qantara project <dir> [-o <outdir>]    alias of `build`");
+    println!();
+    println!("Recognised extensions: .py, .js/.mjs, .ts/.mts, .go. Other files are listed as skipped.");
+    println!();
+    println!("OPTIONS:");
+    println!("    -o, --out <outdir>   output crate directory (default: <dir>/qantara_out)");
+    println!("    --lenient            stub files that fail conversion with a panic instead of an error");
+    println!("    --no-optimize        disable the IR optimizer");
+    println!("    --max-errors N       report at most N errors per file (default: 20)");
+    println!("    -q, --quiet          only print the summary line");
+    println!("    -h, --help           show this help");
+}
+
+fn run_project_cli(args: &[String]) -> i32 {
+    let mut dir: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut lenient = false;
+    let mut optimize = true;
+    let mut quiet = false;
+    let mut max_errors: usize = 20;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-h" || a == "--help" {
+            print_project_help();
+            return 0;
+        } else if a == "--lenient" {
+            lenient = true;
+            i += 1;
+        } else if a == "--no-optimize" {
+            optimize = false;
+            i += 1;
+        } else if a == "--quiet" || a == "-q" {
+            quiet = true;
+            i += 1;
+        } else if a == "--max-errors" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --max-errors needs a positive number");
+                return 2;
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n >= 1 => max_errors = n,
+                _ => {
+                    eprintln!("error: --max-errors needs a positive number");
+                    return 2;
+                }
+            }
+            i += 2;
+        } else if a == "-o" || a == "--out" {
+            if i + 1 >= args.len() {
+                eprintln!("error: -o needs an output directory");
+                return 2;
+            }
+            out = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            out = Some(v.to_string());
+            i += 1;
+        } else if a.starts_with('-') {
+            eprintln!("error: unknown option '{}' for project mode", a);
+            return 2;
+        } else if dir.is_none() {
+            dir = Some(a.clone());
+            i += 1;
+        } else {
+            eprintln!("error: unexpected argument '{}'", a);
+            return 2;
+        }
+    }
+    let dir_path = match dir {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from("."),
+    };
+    let out_path = match out {
+        Some(o) => PathBuf::from(o),
+        None => dir_path.join("qantara_out"),
+    };
+    let mut opts = Options::new();
+    opts.optimize = optimize;
+    opts.max_errors = max_errors;
+    opts.lenient = lenient;
+    match qantara::project_mode::build_project(&dir_path, &out_path, &opts, lenient) {
+        Ok(summary) => {
+            println!(
+                "qantara project: {} converted, {} skipped, {} error{} -> {}",
+                summary.converted,
+                summary.skipped,
+                summary.errors,
+                if summary.errors == 1 { "" } else { "s" },
+                out_path.display()
+            );
+            if !quiet {
+                for e in &summary.files {
+                    if e.status == "error" {
+                        if let Some(r) = &e.reason {
+                            println!("  error      {}  ({})", e.path, r);
+                        } else {
+                            println!("  error      {}", e.path);
+                        }
+                    } else if e.status == "converted" {
+                        if let Some(m) = &e.rust_module {
+                            println!("  converted  {} -> {}", e.path, m);
+                        } else {
+                            println!("  converted  {}", e.path);
+                        }
+                    } else if let Some(r) = &e.reason {
+                        println!("  skipped    {}  ({})", e.path, r);
+                    } else {
+                        println!("  skipped    {}", e.path);
+                    }
+                }
+            }
+            if summary.errors > 0 && !lenient {
+                1
+            } else {
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && (args[1] == "build" || args[1] == "project") {
+        let code = run_project_cli(&args[2..]);
+        process::exit(code);
+    }
     let mut input: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut check_only = false;
