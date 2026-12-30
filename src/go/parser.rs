@@ -1,4 +1,4 @@
-//! Recursive-descent parser for the Go subset (v0.28.0).
+//! Recursive-descent parser for the Go subset (v0.29.0).
 
 use crate::go::ast::*;
 use crate::go::lexer::{tokenize, Tok, Token};
@@ -159,14 +159,22 @@ impl Parser {
         let (line, col) = (self.line(), self.col());
         match self.bump().tok {
             Tok::Str(s) => {
-                if s == "fmt" || s == "strings" || s == "strconv" || s == "math" {
+                if s == "fmt"
+                    || s == "strings"
+                    || s == "strconv"
+                    || s == "math"
+                    || s == "sort"
+                    || s == "slices"
+                    || s == "os"
+                    || s == "errors"
+                {
                     Ok(s)
                 } else {
                     Err(self.err_at(
                         line,
                         col,
                         &format!(
-                            "unsupported import \"{}\": only fmt, strings, strconv and math are supported",
+                            "unsupported import \"{}\": only fmt, strings, strconv, math, sort, slices, os and errors are supported",
                             s
                         ),
                     ))
@@ -325,7 +333,21 @@ impl Parser {
             let v = self.parse_type()?;
             return Ok(Type::Map(Box::new(k), Box::new(v)));
         }
-        if self.is_ident("func") || self.is_ident("interface") || self.is_ident("chan") || self.is_ident("struct") {
+        if self.is_ident("interface") {
+            return Err(self.err_at(
+                line,
+                col,
+                "interface types are not supported in the Go subset",
+            ));
+        }
+        if self.is_ident("chan") {
+            return Err(self.err_at(
+                line,
+                col,
+                "channel types are not supported in the Go subset",
+            ));
+        }
+        if self.is_ident("func") || self.is_ident("struct") {
             return Err(self.err_at(line, col, "unsupported type in this Go subset"));
         }
         match self.peek().clone() {
@@ -338,7 +360,8 @@ impl Parser {
                     "string" => Ok(Type::Str),
                     "bool" => Ok(Type::Bool),
                     "rune" => Ok(Type::Rune),
-                    "error" | "any" => Err(self.err_at(line, col, &format!("type '{}' is not supported", name))),
+                    "error" => Ok(Type::Error),
+                    "any" => Err(self.err_at(line, col, "type 'any' is not supported")),
                     _ => {
                         let mut found: Option<Type> = None;
                         for (n, t) in &self.aliases {
@@ -427,38 +450,21 @@ impl Parser {
         let name = self.expect_ident()?;
         self.expect_punct("(")?;
         let params = self.parse_param_list()?;
-        let mut ret: Option<Type> = None;
+        let mut rets: Vec<Type> = Vec::new();
         if self.is_punct("(") {
-            let (rl, rc) = (self.line(), self.col());
             self.bump();
-            let mut types: Vec<Type> = Vec::new();
             loop {
                 if self.eat_punct(")") {
                     break;
                 }
-                let t = match self.parse_type() {
-                    Ok(t) => t,
-                    Err(e) => {
-                        if !types.is_empty() {
-                            return Err(self.err_at(rl, rc, "multiple return values are not supported"));
-                        }
-                        return Err(e);
-                    }
-                };
-                types.push(t);
+                rets.push(self.parse_type()?);
                 if !self.eat_punct(",") {
                     self.expect_punct(")")?;
                     break;
                 }
             }
-            if types.len() > 1 {
-                return Err(self.err_at(rl, rc, "multiple return values are not supported"));
-            }
-            if types.len() == 1 {
-                ret = Some(types.remove(0));
-            }
         } else if !self.is_punct("{") {
-            ret = Some(self.parse_type()?);
+            rets.push(self.parse_type()?);
         }
         if !self.is_punct("{") {
             return Err(self.err("expected a function body (declaration-only functions are not supported)"));
@@ -468,7 +474,7 @@ impl Parser {
             name,
             receiver,
             params,
-            ret,
+            rets,
             body,
             line,
             col,
@@ -517,17 +523,29 @@ impl Parser {
                     self.bump();
                     if self.is_punct(";") || self.is_punct("}") {
                         return Ok(Stmt {
-                            kind: StmtKind::Return(None),
+                            kind: StmtKind::Return(Vec::new()),
                             line,
                             col,
                         });
                     }
+                    let vals = self.parse_expr_list()?;
+                    return Ok(Stmt {
+                        kind: StmtKind::Return(vals),
+                        line,
+                        col,
+                    });
+                }
+                "defer" => {
+                    self.bump();
                     let e = self.parse_expr()?;
-                    if self.is_punct(",") {
-                        return Err(self.err_at(line, col, "multiple return values are not supported"));
+                    match &e.kind {
+                        ExprKind::Call(_, _) | ExprKind::MethodCall(_, _, _) => {}
+                        _ => {
+                            return Err(self.err_at(line, col, "defer needs a function call"));
+                        }
                     }
                     return Ok(Stmt {
-                        kind: StmtKind::Return(Some(e)),
+                        kind: StmtKind::Defer(e),
                         line,
                         col,
                     });
@@ -548,7 +566,7 @@ impl Parser {
                         col,
                     });
                 }
-                "go" | "defer" | "goto" | "fallthrough" | "select" => {
+                "go" | "goto" | "fallthrough" | "select" => {
                     return Err(self.err_at(
                         line,
                         col,
