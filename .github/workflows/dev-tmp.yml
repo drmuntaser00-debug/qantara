@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       patch_b64:
-        description: base64 patch script
+        description: gzip+base64 patch script
         required: false
         default: ''
       commit_message:
@@ -32,11 +32,8 @@ jobs:
         env:
           PATCH_B64: ${{ inputs.patch_b64 }}
         run: |
-          printf '%s' "$PATCH_B64" | base64 -d > /tmp/patch.py
+          printf '%s' "$PATCH_B64" | base64 -d | gunzip > /tmp/patch.py
           python3 /tmp/patch.py
-      - name: Apply patch file
-        if: hashFiles('.qpatch_dev.py') != ''
-        run: python3 .qpatch_dev.py
       - name: Test
         if: inputs.skip_tests != 'true'
         run: cargo test --quiet
@@ -45,7 +42,6 @@ jobs:
         env:
           MSG: ${{ inputs.commit_message }}
         run: |
-          rm -f .qpatch_dev.py
           git checkout -- .github/workflows
           git config user.name qantara-bot
           git config user.email qantara-bot@users.noreply.github.com
