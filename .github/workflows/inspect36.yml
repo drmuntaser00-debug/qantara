@@ -8,14 +8,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build
-        run: cargo build --quiet
       - name: Inspect
         run: |
-          python3 .inspect2.py
+          python3 .inspect3.py
           git config user.name inspect-bot
           git config user.email inspect-bot@users.noreply.github.com
           git checkout -B tmp-inspect36
-          git add -f .inspect2.txt
-          git commit -q -m "inspect2 v0.36" || true
+          git add -f .inspect3.txt
+          git commit -q -m "inspect3 v0.36" || true
           git push -q -f origin HEAD:refs/heads/tmp-inspect36
