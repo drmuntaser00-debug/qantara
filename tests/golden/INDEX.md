@@ -92,3 +92,9 @@ package_demo c0ef1ca76c4c388d 18
 85_statistics2 e9b9508fdeeb62a5 14
 86_qval_basic ded66d7447c4de76 64
 87_qval_mix 1db6ce665fce0495 63
+88_qval_params 7f84c81dbc6b7010 44
+89_regex_flags 9fb9e53f51236b80 27
+90_datetime3 372d7d07fb91396b 49
+91_lru_cache dc827b0c4fd8ac0a 24
+92_itertools4 78cd20d542c642bf 107
+93_namedtuple 70d8afeb6b06a932 12
