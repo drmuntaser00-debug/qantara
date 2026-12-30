@@ -1,0 +1,36 @@
+name: apply-ts-patch
+
+on:
+  workflow_dispatch:
+    inputs:
+      patch_b64:
+        required: true
+        type: string
+      message:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decode and apply patch archive
+        env:
+          PATCH_B64: ${{ inputs.patch_b64 }}
+        run: |
+          printf '%s' "$PATCH_B64" | base64 -d > /tmp/qantara_patch.tar.xz
+          tar -xJf /tmp/qantara_patch.tar.xz -C .
+          rm -f /tmp/qantara_patch.tar.xz
+      - name: Commit and push
+        env:
+          COMMIT_MSG: ${{ inputs.message }}
+        run: |
+          git config user.name "منتصر محمد احمد محمد"
+          git config user.email "drmuntaser00@icloud.com"
+          git add -A
+          git commit -m "$COMMIT_MSG"
+          git push origin HEAD:main
