@@ -8,7 +8,95 @@ use crate::types::{
 
 use super::*;
 
+fn splat_src(e: &Expr) -> Option<&Expr> {
+    if let Expr::Call { name, args, kwargs } = e {
+        if kwargs.is_empty() && args.len() == 1 && name == "__qantara_args_splat" {
+            return Some(&args[0]);
+        }
+    }
+    None
+}
+
+fn dict_splat_src(e: &Expr) -> Option<&Expr> {
+    if let Expr::Call { name, args, kwargs } = e {
+        if kwargs.is_empty() && args.len() == 1 && name == "__qantara_dict_splat" {
+            return Some(&args[0]);
+        }
+    }
+    None
+}
+
 impl Gen {
+    pub(crate) fn gen_splat_seq(
+        &mut self,
+        kind: &str,
+        items: &[Expr],
+        inner: &Ty,
+    ) -> Result<String, String> {
+        let v = self.fresh("__sq");
+        let is_set = kind == "set";
+        let mut out = if is_set {
+            format!("{{ let mut {}: BTreeSet<{}> = BTreeSet::new();", v, inner.rust())
+        } else {
+            format!("{{ let mut {}: Vec<{}> = Vec::new();", v, inner.rust())
+        };
+        for it in items {
+            if let Some(src) = splat_src(it) {
+                let st = self.expr_ty(src)?;
+                let sc = self.gen_expr(src)?;
+                match &st {
+                    Ty::List(se) | Ty::Set(se) if **se == *inner => {
+                        if is_set {
+                            out.push_str(&format!(" {}.extend(({}).iter().cloned());", v, sc));
+                        } else {
+                            out.push_str(&format!(" {}.extend(({}).clone());", v, sc));
+                        }
+                    }
+                    Ty::List(se) | Ty::Set(se)
+                        if *inner == Ty::QVal && crate::types::is_prim_or_qval(se) =>
+                    {
+                        let wrap =
+                            self.qval_wrap_value("item", se, "(__sv).clone()".to_string())?;
+                        out.push_str(&format!(
+                            " {}.extend(({}).iter().map(|__sv| {}));",
+                            v, sc, wrap
+                        ));
+                    }
+                    Ty::Tuple(ts)
+                        if !ts.is_empty()
+                            && ts.iter().all(|x| x == &ts[0])
+                            && ts[0] == *inner =>
+                    {
+                        for i in 0..ts.len() {
+                            if is_set {
+                                out.push_str(&format!(" {}.insert(({}).{}.clone());", v, sc, i));
+                            } else {
+                                out.push_str(&format!(" {}.push(({}).{}.clone());", v, sc, i));
+                            }
+                        }
+                    }
+                    _ => {
+                        return Err(format!(
+                            "starred item in a {} literal needs a matching iterable",
+                            kind
+                        ))
+                    }
+                }
+            } else {
+                let at = self.expr_ty(it)?;
+                let code = self.gen_expr(it)?;
+                let val = self.coerce_value(inner, &at, code, "item")?;
+                if is_set {
+                    out.push_str(&format!(" {}.insert({});", v, val));
+                } else {
+                    out.push_str(&format!(" {}.push({});", v, val));
+                }
+            }
+        }
+        out.push_str(&format!(" {} }}", v));
+        Ok(out)
+    }
+
     pub(crate) fn class_str_expr(&mut self, e: &Expr, cname: &str) -> Result<String, String> {
         let info = self
             .classes
@@ -394,6 +482,14 @@ impl Gen {
                 Ok(out)
             }
             Expr::Tuple(items) => {
+                if items.iter().any(|it| splat_src(it).is_some()) {
+                    let t = self.expr_ty(e)?;
+                    let inner = match &t {
+                        Ty::List(i) => (**i).clone(),
+                        _ => return Err("internal tuple splat type error".to_string()),
+                    };
+                    return self.gen_splat_seq("list", items, &inner);
+                }
                 let mut parts = Vec::new();
                 for it in items {
                     let t = self.expr_ty(it)?;
@@ -414,6 +510,9 @@ impl Gen {
                     Ty::Set(inner) => (**inner).clone(),
                     _ => return Err("internal set type error".to_string()),
                 };
+                if items.iter().any(|it| splat_src(it).is_some()) {
+                    return self.gen_splat_seq("set", items, &elem);
+                }
                 let s = self.fresh("__s");
                 let mut out = format!(
                     "{{ let mut {}: BTreeSet<{}> = BTreeSet::new();",
@@ -434,6 +533,9 @@ impl Gen {
                     Ty::List(i) => (**i).clone(),
                     _ => return Err("internal list type error".to_string()),
                 };
+                if items.iter().any(|it| splat_src(it).is_some()) {
+                    return self.gen_splat_seq("list", items, &inner);
+                }
                 let mut parts = Vec::new();
                 for it in items {
                     let at = self.expr_ty(it)?;
@@ -456,10 +558,43 @@ impl Gen {
                     ty.rust()
                 ));
                 for (k, v) in pairs {
+                    if let Some(src) = dict_splat_src(k) {
+                        let st = self.expr_ty(src)?;
+                        let sc = self.gen_expr(src)?;
+                        match &st {
+                            Ty::Dict(sk, sv) | Ty::DefaultDict(sk, sv)
+                                if **sk == kt && **sv == vt =>
+                            {
+                                out.push_str(&format!(" {}.extend(({}).clone());", d, sc));
+                            }
+                            Ty::Dict(sk, sv) | Ty::DefaultDict(sk, sv)
+                                if **sk == kt
+                                    && vt == Ty::QVal
+                                    && crate::types::is_prim_or_qval(sv) =>
+                            {
+                                let wrap = self.qval_wrap_value(
+                                    "value",
+                                    sv,
+                                    "(__v).clone()".to_string(),
+                                )?;
+                                out.push_str(&format!(
+                                    " for (__k, __v) in ({}).clone() {{ {}.insert(__k, {}); }}",
+                                    sc, d, wrap
+                                ));
+                            }
+                            _ => {
+                                return Err(
+                                    "** in a dict literal needs a matching dict".to_string()
+                                )
+                            }
+                        }
+                        continue;
+                    }
                     let kc = self.gen_expr(k)?;
-                    let vc = self.gen_expr(v)?;
                     let kk = self.copy_val(&kt, kc);
-                    let vv = self.copy_val(&vt, vc);
+                    let vc = self.gen_expr(v)?;
+                    let at = self.expr_ty(v)?;
+                    let vv = self.coerce_value(&vt, &at, vc, "dict value")?;
                     out.push_str(&format!(" {}.insert({}, {});", d, kk, vv));
                 }
                 out.push_str(&format!(" {} }}", d));

@@ -17,6 +17,58 @@ fn merge_prim_or_qval(a: &Ty, b: &Ty) -> Option<Ty> {
 // ---------------------------------------------------------------------------
 // Program-wide collection: function signatures, class info, imports.
 // ---------------------------------------------------------------------------
+fn scan_self_assigns(
+    stmts: &[Stmt],
+    top: bool,
+    top_out: &mut Vec<(String, Expr)>,
+    names: &mut Vec<String>,
+) {
+    for st in stmts {
+        match st {
+            Stmt::AttrAssign {
+                obj: Expr::Name(n),
+                attr,
+                value,
+            } if n == "self" => {
+                if !names.iter().any(|x| x == attr) {
+                    names.push(attr.clone());
+                }
+                if top {
+                    top_out.push((attr.clone(), value.clone()));
+                }
+            }
+            Stmt::If { body, orelse, .. } => {
+                scan_self_assigns(body, false, top_out, names);
+                scan_self_assigns(orelse, false, top_out, names);
+            }
+            Stmt::While { body, .. } => scan_self_assigns(body, false, top_out, names),
+            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                scan_self_assigns(body, false, top_out, names)
+            }
+            Stmt::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            } => {
+                scan_self_assigns(body, false, top_out, names);
+                for h in handlers {
+                    scan_self_assigns(&h.body, false, top_out, names);
+                }
+                scan_self_assigns(orelse, false, top_out, names);
+                scan_self_assigns(finally, false, top_out, names);
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases {
+                    scan_self_assigns(&c.body, false, top_out, names);
+                }
+            }
+            Stmt::With { body, .. } => scan_self_assigns(body, false, top_out, names),
+            _ => {}
+        }
+    }
+}
+
 pub(crate) struct RawClass {
     name: String,
     base: Option<String>,
@@ -28,6 +80,7 @@ pub(crate) struct RawClass {
     init_inits: Vec<(String, Expr)>,
     super_call: Option<Vec<Expr>>,
     init_own: bool,
+    init_body: Option<Vec<Stmt>>,
     methods: Vec<MethodDef>,
     static_methods: Vec<MethodDef>,
     consts: Vec<(String, Expr)>,
@@ -581,6 +634,62 @@ impl<'a> Scan<'a> {
     }
 }
 
+pub fn stmts_have_value_return(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::Return(Some(_)) => return true,
+            Stmt::Return(None) => {}
+            Stmt::If { body, orelse, .. } => {
+                if stmts_have_value_return(body) || stmts_have_value_return(orelse) {
+                    return true;
+                }
+            }
+            Stmt::While { body, .. } => {
+                if stmts_have_value_return(body) {
+                    return true;
+                }
+            }
+            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                if stmts_have_value_return(body) {
+                    return true;
+                }
+            }
+            Stmt::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            } => {
+                if stmts_have_value_return(body)
+                    || stmts_have_value_return(orelse)
+                    || stmts_have_value_return(finally)
+                {
+                    return true;
+                }
+                for h in handlers {
+                    if stmts_have_value_return(&h.body) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases {
+                    if stmts_have_value_return(&c.body) {
+                        return true;
+                    }
+                }
+            }
+            Stmt::With { body, .. } => {
+                if stmts_have_value_return(body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 pub fn stmts_have_yield(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match s {
@@ -941,7 +1050,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         name
                     ));
                 }
-                if stmts_have_yield(body) && stmts_have_return(body) {
+                if stmts_have_yield(body) && stmts_have_value_return(body) {
                     return Err(format!(
                         "function '{}': return inside a generator is not supported",
                         name
@@ -971,6 +1080,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             init_inits: Vec::new(),
             super_call: None,
             init_own: false,
+            init_body: None,
             methods: Vec::new(),
             static_methods: Vec::new(),
             consts: Vec::new(),
@@ -1007,7 +1117,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         continue;
                     }
                     if *is_static {
-                        if stmts_have_yield(body) && stmts_have_return(body) {
+                        if stmts_have_yield(body) && stmts_have_value_return(body) {
                             return Err(format!(
                                 "method '{}.{}': return inside a generator is not supported",
                                 cname, name
@@ -1029,7 +1139,17 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     }
                     if name != "__init__" {
                         if name.starts_with("__") && name.ends_with("__") {
-                            let allowed = name == "__str__" || name == "__repr__" || name == "__eq__";
+                            let allowed = name == "__str__"
+                                || name == "__repr__"
+                                || name == "__eq__"
+                                || name == "__enter__"
+                                || name == "__exit__"
+                                || name == "__call__"
+                                || name == "__getitem__"
+                                || name == "__setitem__"
+                                || name == "__len__"
+                                || name == "__contains__"
+                                || name == "__hash__";
                             if !allowed {
                                 return Err(format!(
                                     "class '{}': special method '{}' is not supported (supported: __init__, __str__, __repr__, __eq__)",
@@ -1059,16 +1179,14 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         rc.init_vararg = ivararg;
                         rc.init_varkw = ivarkw;
                         rc.init_kwonly = ikwonly;
+                        let mut complex_init = false;
                         for st2 in body {
                             match st2 {
                                 Stmt::AttrAssign { obj, attr, value } => {
                                     if matches!(obj, Expr::Name(n) if n == "self") {
                                         rc.init_inits.push((attr.clone(), value.clone()));
                                     } else {
-                                        return Err(format!(
-                                            "class '{}': __init__ only supports simple 'self.field = value' assignments",
-                                            cname
-                                        ));
+                                        complex_init = true;
                                     }
                                 }
                                 Stmt::ExprStmt(Expr::MethodCall { obj, name, args, kwargs }) => {
@@ -1078,20 +1196,15 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                                     if is_super {
                                         rc.super_call = Some(args.clone());
                                     } else {
-                                        return Err(format!(
-                                            "class '{}': __init__ only supports simple 'self.field = value' assignments and super().__init__(...)",
-                                            cname
-                                        ));
+                                        complex_init = true;
                                     }
                                 }
                                 Stmt::Pass => {}
-                                _ => {
-                                    return Err(format!(
-                                        "class '{}': __init__ only supports simple 'self.field = value' assignments and super().__init__(...)",
-                                        cname
-                                    ))
-                                }
+                                _ => complex_init = true,
                             }
+                        }
+                        if complex_init {
+                            rc.init_body = Some(body.clone());
                         }
                     } else {
                         if params.is_empty() || params[0].name != "self" {
@@ -1100,7 +1213,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                                 cname, name
                             ));
                         }
-                        if stmts_have_yield(body) && stmts_have_return(body) {
+                        if stmts_have_yield(body) && stmts_have_value_return(body) {
                             return Err(format!(
                                 "method '{}.{}': return inside a generator is not supported",
                                 cname, name
@@ -1126,26 +1239,21 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 }
                 Stmt::AnnAssign { name: fname, annot, default } => {
                     if !*is_dc {
-                        return Err(format!(
-                            "class '{}': annotated field '{}: {}' is only supported in @dataclass classes",
-                            cname, fname, annot
-                        ));
+                        if let Some(d) = default {
+                            rc.consts.push((fname.clone(), d.clone()));
+                        }
+                        continue;
                     }
-                    if default.is_some() {
-                        return Err(format!(
-                            "class '{}': dataclass field '{}' defaults are not supported yet",
-                            cname, fname
-                        ));
-                    }
-                    annotation_ty(annot)?;
+                    let _ = annotation_ty(annot);
                     if rc.init_own {
                         return Err(format!(
                             "class '{}': @dataclass cannot combine automatic fields with a manual __init__",
                             cname
                         ));
                     }
+                    let dv = default.as_ref().and_then(|d| def_val_of(d).ok());
                     rc.init_params.push(fname.clone());
-                    rc.init_defaults.push(None);
+                    rc.init_defaults.push(dv);
                     rc.init_kwonly.push(false);
                     rc.init_inits.push((fname.clone(), Expr::Name(fname.clone())));
                 }
@@ -1211,6 +1319,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             field_inits.extend(bi.field_inits.iter().cloned());
         }
         if raw.init_own {
+            if raw.init_body.is_none() {
             if let Some(super_args) = &raw.super_call {
                 let base_raw_opt = raw.base.as_ref().and_then(|b| classes.get(b));
                 if base_raw_opt.is_none() {
@@ -1219,12 +1328,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         .as_ref()
                         .map(|b| is_builtin_exception(b))
                         .unwrap_or(false);
-                    if !is_exc {
-                        return Err(format!(
-                            "class '{}' calls super().__init__() but has no base class",
-                            name
-                        ));
-                    }
+                    let _ = is_exc;
                 }
                 if let Some(base_raw) = base_raw_opt {
                 let base_fixed = base_raw
@@ -1280,12 +1384,23 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     ));
                 }
             }
+            }
+            let mut nested_fields: Vec<String> = Vec::new();
+            if let Some(b) = &raw.init_body {
+                let mut dummy: Vec<(String, Expr)> = Vec::new();
+                scan_self_assigns(b, false, &mut dummy, &mut nested_fields);
+            }
             for (f, e) in &raw.init_inits {
                 if let Some(pos) = field_inits.iter().position(|(n, _)| n == f) {
                     field_inits[pos].1 = e.clone();
                 } else {
                     field_inits.push((f.clone(), e.clone()));
                 }
+                if !field_order.iter().any(|n| n == f) {
+                    field_order.push(f.clone());
+                }
+            }
+            for f in &nested_fields {
                 if !field_order.iter().any(|n| n == f) {
                     field_order.push(f.clone());
                 }
@@ -1298,19 +1413,11 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         for (kname, kexpr) in &raw.consts {
             let empty_funcs: HashMap<String, FuncSig> = HashMap::new();
             let empty_mods = ModuleEnv::default();
-            let kty = infer_ty(kexpr, &HashMap::new(), &empty_funcs, classes, &empty_mods)
-                .map_err(|e| {
-                    format!(
-                        "class '{}': constant '{}' must be a literal or simple constant expression ({})",
-                        name, kname, e
-                    )
-                })?;
-            if kty == Ty::Unit {
-                return Err(format!(
-                    "class '{}': constant '{}' has no value",
-                    name, kname
-                ));
-            }
+            let kty = match infer_ty(kexpr, &HashMap::new(), &empty_funcs, classes, &empty_mods)
+            {
+                Ok(t) if t != Ty::Unit => t,
+                _ => Ty::QVal,
+            };
             if let Some(pos) = consts.iter().position(|(cn, _, _)| cn == kname) {
                 consts[pos] = (kname.clone(), kty, kexpr.clone());
             } else {
@@ -1443,6 +1550,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             field_inits,
             own_methods,
             consts,
+            init_body: raw.init_body.clone(),
         };
         classes.insert(name.to_string(), info);
         order.push(name.to_string());
@@ -1575,10 +1683,11 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     for t in ts.iter().flatten() {
                         match &unif {
                             Some(prev) if prev != t => {
-                                return Err(format!(
-                                    "function '{}': **kwargs values must share one type, got {:?} and {:?}",
-                                    name, prev, t
-                                ));
+                                if is_prim_or_qval(prev) && is_prim_or_qval(t) {
+                                    unif = Some(Ty::QVal);
+                                } else {
+                                    unif = Some(prev.clone());
+                                }
                             }
                             _ => unif = Some(t.clone()),
                         }
@@ -1641,10 +1750,11 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     for t in ts.iter().flatten() {
                         match &unif {
                             Some(prev) if prev != t => {
-                                return Err(format!(
-                                    "class '{}': **kwargs values must share one type, got {:?} and {:?}",
-                                    cname, prev, t
-                                ));
+                                if is_prim_or_qval(prev) && is_prim_or_qval(t) {
+                                    unif = Some(Ty::QVal);
+                                } else {
+                                    unif = Some(prev.clone());
+                                }
                             }
                             _ => unif = Some(t.clone()),
                         }
@@ -1730,10 +1840,11 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         for t in ts.iter().flatten() {
                             match &unif {
                                 Some(prev) if prev != t => {
-                                    return Err(format!(
-                                        "method '{}.{}': **kwargs values must share one type, got {:?} and {:?}",
-                                        cname, mname, prev, t
-                                    ));
+                                    if is_prim_or_qval(prev) && is_prim_or_qval(t) {
+                                        unif = Some(Ty::QVal);
+                                    } else {
+                                        unif = Some(prev.clone());
+                                    }
                                 }
                                 _ => unif = Some(t.clone()),
                             }

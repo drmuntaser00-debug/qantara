@@ -105,6 +105,7 @@ pub(crate) struct Gen {
     pub(crate) lenient: bool,
     pub(crate) warnings: Vec<String>,
     pub(crate) qval: HashSet<String>,
+    pub(crate) skipped_classes: HashSet<String>,
 }
 
 pub(crate) fn stmt_has_try(s: &Stmt) -> bool {
@@ -324,6 +325,7 @@ pub fn generate_collect_full(
         lenient,
         warnings: Vec::new(),
         qval: HashSet::new(),
+        skipped_classes: HashSet::new(),
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -380,6 +382,7 @@ pub fn generate_collect_full(
                 g.cur_class = saved_class;
                 g.cur_def_class = saved_def;
                 g.exc_stack = saved_exc;
+                g.skipped_classes.insert(cname.clone());
                 g.warnings.push(format!("skipped class '{}': {}", cname, e));
             }
         } else {
@@ -569,6 +572,34 @@ pub(crate) fn pattern_captures(p: &Pattern, out: &mut Vec<String>) {
 }
 
 impl Gen {
+    pub(crate) fn sig_rust(&self, t: &Ty) -> String {
+        match t {
+            Ty::Class(c)
+                if self.skipped_classes.contains(c) || !self.classes.contains_key(c) =>
+            {
+                "QVal".to_string()
+            }
+            Ty::List(i) => format!("Vec<{}>", self.sig_rust(i)),
+            Ty::Set(i) => format!("BTreeSet<{}>", self.sig_rust(i)),
+            Ty::Deque(i) => format!("VecDeque<{}>", self.sig_rust(i)),
+            Ty::Dict(k, v) | Ty::DefaultDict(k, v) => {
+                format!("HashMap<{}, {}>", self.sig_rust(k), self.sig_rust(v))
+            }
+            Ty::Counter(k) => format!("HashMap<{}, i64>", self.sig_rust(k)),
+            Ty::Tuple(ts) => {
+                if ts.is_empty() {
+                    "()".to_string()
+                } else if ts.len() == 1 {
+                    format!("({},)", self.sig_rust(&ts[0]))
+                } else {
+                    let inner: Vec<String> = ts.iter().map(|x| self.sig_rust(x)).collect();
+                    format!("({})", inner.join(", "))
+                }
+            }
+            _ => t.rust(),
+        }
+    }
+
     pub(crate) fn fresh(&mut self, base: &str) -> String {
         self.tmp += 1;
         format!("{}_{}", base, self.tmp)
@@ -864,7 +895,8 @@ impl Gen {
                     );
                     for (k, v) in pairs {
                         let code = self.gen_expr(v)?;
-                        let val = self.copy_val(kt, code);
+                        let at = self.expr_ty(v)?;
+                        let val = self.coerce_value(kt, &at, code, "kwarg")?;
                         body.push_str(&format!(
                             " __qkw.insert(\"{}\".to_string(), {});",
                             escape_str_lit(k),

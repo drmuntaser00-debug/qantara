@@ -83,7 +83,93 @@ fn check_no_def_in_control(body: &[Stmt], fname: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn lift_body(body: &[Stmt], owner: &str, names: &mut Vec<String>, lenient: bool) -> Result<(Vec<Stmt>, Vec<Stmt>), String> {
+fn strip_nested_defs(stmts: &mut Vec<Stmt>) {
+    stmts.retain(|s| {
+        if let Stmt::FuncDef { name, .. } = s {
+            eprintln!(
+                "warning[E010]: local function '{}' inside control flow skipped in lenient mode",
+                name
+            );
+            false
+        } else {
+            true
+        }
+    });
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::If { body, orelse, .. } => {
+                strip_nested_defs(body);
+                strip_nested_defs(orelse);
+            }
+            Stmt::While { body, .. } => strip_nested_defs(body),
+            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => strip_nested_defs(body),
+            Stmt::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            } => {
+                strip_nested_defs(body);
+                for h in handlers.iter_mut() {
+                    strip_nested_defs(&mut h.body);
+                }
+                strip_nested_defs(orelse);
+                strip_nested_defs(finally);
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases.iter_mut() {
+                    strip_nested_defs(&mut c.body);
+                }
+            }
+            Stmt::With { body, .. } => strip_nested_defs(body),
+            _ => {}
+        }
+    }
+}
+
+fn strip_defs_inside_control(stmts: &mut Vec<Stmt>) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::If { body, orelse, .. } => {
+                strip_nested_defs(body);
+                strip_nested_defs(orelse);
+            }
+            Stmt::While { body, .. } => strip_nested_defs(body),
+            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => strip_nested_defs(body),
+            Stmt::Try {
+                body,
+                handlers,
+                orelse,
+                finally,
+            } => {
+                strip_nested_defs(body);
+                for h in handlers.iter_mut() {
+                    strip_nested_defs(&mut h.body);
+                }
+                strip_nested_defs(orelse);
+                strip_nested_defs(finally);
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases.iter_mut() {
+                    strip_nested_defs(&mut c.body);
+                }
+            }
+            Stmt::With { body, .. } => strip_nested_defs(body),
+            _ => {}
+        }
+    }
+}
+
+fn lift_body(body_in: &[Stmt], owner: &str, names: &mut Vec<String>, lenient: bool) -> Result<(Vec<Stmt>, Vec<Stmt>), String> {
+    let stripped: Vec<Stmt>;
+    let body: &[Stmt] = if lenient {
+        let mut v = body_in.to_vec();
+        strip_defs_inside_control(&mut v);
+        stripped = v;
+        &stripped
+    } else {
+        body_in
+    };
     check_no_def_in_control(body, owner)?;
     let mut kept: Vec<Stmt> = Vec::new();
     let mut lifted: Vec<Stmt> = Vec::new();

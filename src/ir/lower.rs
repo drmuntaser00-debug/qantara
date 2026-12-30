@@ -1205,6 +1205,7 @@ mod tests {
             field_inits: vec![("x".to_string(), Expr::Int(3))],
             own_methods: vec!["__init__".to_string(), "scale".to_string()],
             consts: vec![],
+            init_body: None,
         }
     }
 

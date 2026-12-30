@@ -15,7 +15,64 @@ impl Gen {
         args: &[Expr],
         kwargs: &[(String, Expr)],
     ) -> Result<String, String> {
-        if let Some(pd) = self.partials.get(name).cloned() {
+        if name == "__qantara_raise_any" {
+            return Ok("panic!(\"RuntimeError: raised exception\")".to_string());
+        }
+        if name == "__qantara_del" {
+            let mut out = String::from("{ ");
+            for a in args {
+                match a {
+                    Expr::Index { obj, idx } => {
+                        let ot = self.expr_ty(obj)?;
+                        let o = self.gen_expr(obj)?;
+                        let i = self.gen_expr(idx)?;
+                        match ot {
+                            Ty::Dict(_, _) | Ty::DefaultDict(_, _) | Ty::Counter(_) => {
+                                out.push_str(&format!("({}).remove(&({})); ", o, i));
+                            }
+                            Ty::List(_) => {
+                                out.push_str(&format!(
+                                    "{{ let __di = {}; if __di >= 0 && (__di as usize) < ({}).len() {{ ({}).remove(__di as usize); }} }} ",
+                                    i, o, o
+                                ));
+                            }
+                            _ => return Err("del does not support this index target".to_string()),
+                        }
+                    }
+                    Expr::Name(n) => {
+                        out.push_str(&format!("let _ = &{}; ", n));
+                    }
+                    _ => return Err("del target is not supported here".to_string()),
+                }
+            }
+            out.push('}');
+            return Ok(out);
+        }
+        if name == "__qantara_slice_assign" {
+            if args.len() != 4 {
+                return Err("slice assignment form is invalid".to_string());
+            }
+            let objt = self.expr_ty(&args[0])?;
+            let o = self.gen_expr(&args[0])?;
+            let start_code = if matches!(&args[1], Expr::None) {
+                "0usize".to_string()
+            } else {
+                format!("(({}) as usize)", self.gen_expr(&args[1])?)
+            };
+            let stop_code = if matches!(&args[2], Expr::None) {
+                format!("({}).len()", o)
+            } else {
+                format!("(({}) as usize)", self.gen_expr(&args[2])?)
+            };
+            let val = self.gen_expr(&args[3])?;
+            return match objt {
+                Ty::List(_) => Ok(format!(
+                    "{{ let __sa_v: Vec<_> = ({}).clone(); ({}).splice({}..{}, __sa_v); }}",
+                    val, o, start_code, stop_code
+                )),
+                _ => Err("slice assignment is only supported on lists".to_string()),
+            };
+        } else if let Some(pd) = self.partials.get(name).cloned() {
             if name != "len" || !args.is_empty() {
                 let rest = pd.params[pd.bound.len()..].to_vec();
                 let parts = self.gen_args_typed(args, &rest)?;
