@@ -1,0 +1,79 @@
+name: qfix-verify
+
+on:
+  push:
+    paths:
+      - '.github/workflows/qfix-verify.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch verify
+        run: |
+          python3 - <<'PY'
+          import sys
+          p = 'src/mcp.rs'
+          s = open(p).read()
+          old = '''    let py_failed = has_python && py_code_opt != Some(0);'''
+          new = '''    let needs_input = py_stderr.contains("EOFError")
+              || py_stderr.contains("input()")
+              || py_stderr.contains("prompt");
+          let py_failed = has_python && py_code_opt != Some(0);'''
+          assert old in s, 'anchor1'
+          s = s.replace(old, new, 1)
+          old2 = '''    if py_failed {
+        let code_str = match py_code_opt {'''
+          new2 = '''    if needs_input {
+        summary.push(("input_required".to_string(), Json::Bool(true)));
+    }
+    if py_failed {
+        let code_str = match py_code_opt {'''
+          assert old2 in s, 'anchor2'
+          s = s.replace(old2, new2, 1)
+          old3 = '''    let ok = compiled && stub_count == 0 && !py_failed && !matches!(output_match, Some(false));'''
+          new3 = '''    let empty_run = compiled
+        && rust_stdout.trim().is_empty()
+        && py_stdout_opt
+            .as_ref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false)
+        && expected.is_none();
+    if empty_run {
+        summary.push(("empty_output".to_string(), Json::Bool(true)));
+        if output_match == Some(true) {
+            summary.pop();
+            let n = summary.len();
+            summary.truncate(n);
+            summary.push((
+                "note".to_string(),
+                Json::Str(
+                    "neither python nor the Rust binary printed anything: this is a vacuous match, not a verified run (use --call with --args to invoke a function directly)"
+                        .to_string(),
+                ),
+            ));
+        }
+    }
+    let ok = compiled
+        && stub_count == 0
+        && !py_failed
+        && !empty_run
+        && !matches!(output_match, Some(false));'''
+          assert old3 in s, 'anchor3'
+          s = s.replace(old3, new3, 1)
+          open(p, 'w').write(s)
+          print('patched')
+          PY
+      - name: Commit and push
+        run: |
+          git config user.name "Muntaser"
+          git config user.email "drmuntaser00@icloud.com"
+          git add -A
+          git rm -q --ignore-unmatch .github/workflows/qfix-verify.yml
+          git commit -m "verify: fail on input(), treat empty output as vacuous"
+          git push
