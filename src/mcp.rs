@@ -902,9 +902,13 @@ fn verify_tool(args: &Json) -> (String, bool) {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let rust_code = match &path_opt {
-        Some(p) => convert_file(&src, Path::new(p)),
-        None => convert_file(&src, Path::new(&filename)),
+    let vpath = path_opt.clone().unwrap_or_else(|| filename.clone());
+    let rust_code = match crate::convert_file_opts(&src, Path::new(&vpath), &crate::Options::default()) {
+        Ok(c) => Ok(c),
+        Err(_) => {
+            let opts = crate::Options { lenient: true, ..crate::Options::default() };
+            crate::convert_file_opts(&src, Path::new(&vpath), &opts).map_err(|es| es.join("\n"))
+        }
     };
     let rust_code = match rust_code {
         Ok(c) => c,

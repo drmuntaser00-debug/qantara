@@ -521,6 +521,9 @@ impl Gen {
                 orelse,
                 finally,
             } => {
+                if handlers.is_empty() && !finally.is_empty() {
+                    return Err("try/finally without except is not supported".to_string());
+                }
                 self.check_try_body_ir(body, &HashSet::new())?;
                 for h in handlers {
                     self.check_try_body_ir(&h.body, &HashSet::new())?;

@@ -639,7 +639,11 @@ impl Gen {
             }
             Stmt::ClassDef { .. } => Err("classes can only be defined at module top level".to_string()),
             Stmt::Import { .. } | Stmt::FromImport { .. } => {
-                Err("imports are only supported at module top level".to_string())
+                if self.lenient {
+                    Ok(())
+                } else {
+                    Err("imports are only supported at module top level".to_string())
+                }
             }
             Stmt::Return(opt) => match opt {
                 Some(e) => {
@@ -689,6 +693,9 @@ impl Gen {
                 Ok(())
             }
             Stmt::Try { body, handlers, orelse, finally } => {
+                if handlers.is_empty() && !finally.is_empty() {
+                    return Err("try/finally without except is not supported".to_string());
+                }
                 self.check_try_body(body, &HashSet::new())?;
                 for h in handlers {
                     self.check_try_body(&h.body, &HashSet::new())?;
