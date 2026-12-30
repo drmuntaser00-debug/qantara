@@ -88,6 +88,16 @@ pub fn check_js(source: &str) -> Result<(), String> {
     js::check(source)
 }
 
+/// Translate TypeScript source (declared subset, types erased) to Rust source.
+pub fn convert_ts(source: &str) -> Result<String, String> {
+    js::convert_ts(source)
+}
+
+/// Validate TypeScript syntax only (lexer + parser); nothing is generated.
+pub fn check_ts(source: &str) -> Result<(), String> {
+    js::check_ts(source)
+}
+
 /// Validate syntax only (lexer + parser); nothing is generated.
 pub fn check(source: &str) -> Result<(), String> {
     let (toks, lines) = lexer::tokenize_with_lines(source)?;
@@ -127,6 +137,9 @@ pub fn convert_file_opts(
 ) -> Result<String, Vec<String>> {
     if crate::js::is_js_path(path) {
         return crate::js::convert_opts(source, &path.display().to_string());
+    }
+    if crate::js::is_ts_path(path) {
+        return crate::js::convert_ts_opts(source, &path.display().to_string());
     }
     let raw = raw::extract(source).map_err(|e| vec![e])?;
     let stmts = project_v2::convert_project_opts(&raw.source, path, opts)?;

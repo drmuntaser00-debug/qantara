@@ -57,6 +57,8 @@ pub enum Tok {
     Ge,
     AndAnd,
     OrOr,
+    Amp,
+    Pipe,
     Bang,
     LParen,
     RParen,
@@ -511,11 +513,7 @@ impl Lexer {
                     self.bump();
                     Tok::AndAnd
                 } else {
-                    return self.fail(
-                        line,
-                        col,
-                        "unexpected character '&' (bitwise operators are not supported)",
-                    );
+                    Tok::Amp
                 }
             }
             '|' => {
@@ -523,11 +521,7 @@ impl Lexer {
                     self.bump();
                     Tok::OrOr
                 } else {
-                    return self.fail(
-                        line,
-                        col,
-                        "unexpected character '|' (bitwise operators are not supported)",
-                    );
+                    Tok::Pipe
                 }
             }
             '(' => Tok::LParen,

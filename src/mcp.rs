@@ -15,7 +15,7 @@ pub use crate::json::{parse_json, to_json_string, Json};
 pub const SERVER_NAME: &str = "qantara-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const PROTOCOL_INSTRUCTIONS: &str = "Qantara translates a declared subset of Python (or JavaScript) to standalone Rust (std only). Use `convert` to translate source to Rust, `check` to validate syntax, `verify` to compile the generated Rust with rustc and compare its output with python3 (Python) or node (JavaScript), or with expected_stdout, and `version` for the qantara version. Input can be a file path (`path`) or source text (`source`); the language is chosen by `lang` (py|js) or auto-detected from a .js/.mjs path or filename.";
+const PROTOCOL_INSTRUCTIONS: &str = "Qantara translates a declared subset of Python (or JavaScript / TypeScript) to standalone Rust (std only). Use `convert` to translate source to Rust, `check` to validate syntax, `verify` to compile the generated Rust with rustc and compare its output with python3 (Python) or node (JavaScript / stripped TypeScript), or with expected_stdout, and `version` for the qantara version. Input can be a file path (`path`) or source text (`source`); the language is chosen by `lang` (py|js|ts) or auto-detected from a .js/.mjs/.ts/.mts path or filename.";
 
 // ---------------------------------------------------------------------------
 // JSON-RPC 2.0 / MCP
@@ -185,12 +185,12 @@ fn source_schema(extra: Vec<(String, Json)>) -> Json {
         prop(
             "filename",
             "string",
-            "Optional filename for source text (default main.py); used to resolve relative imports and detect the language (.js/.mjs selects the JavaScript frontend).",
+            "Optional filename for source text (default main.py); used to resolve relative imports and detect the language (.js/.mjs selects the JavaScript frontend, .ts/.mts selects TypeScript).",
         ),
         prop(
             "lang",
             "string",
-            "Source language: py (Python, default) or js (JavaScript subset). Auto-detected from a .js/.mjs path or filename when omitted.",
+            "Source language: py (Python, default), js (JavaScript subset) or ts (TypeScript subset). Auto-detected from a .js/.mjs/.ts/.mts path or filename when omitted.",
         ),
     ];
     props.extend(extra);
@@ -207,7 +207,7 @@ fn tool_definitions() -> Vec<Json> {
             (
                 "description".to_string(),
                 Json::Str(
-                    "Translate Python or JavaScript source (the supported subset) to standalone Rust (std only). Returns the generated Rust code as text. The language follows the lang argument or a .js/.mjs path/filename.".to_string(),
+                    "Translate Python, JavaScript or TypeScript source (the supported subset) to standalone Rust (std only). Returns the generated Rust code as text. The language follows the lang argument or a .js/.mjs/.ts/.mts path/filename.".to_string(),
                 ),
             ),
             ("inputSchema".to_string(), source_schema(vec![])),
@@ -217,7 +217,7 @@ fn tool_definitions() -> Vec<Json> {
             (
                 "description".to_string(),
                 Json::Str(
-                    "Validate Python or JavaScript syntax (lexer + parser) without generating Rust. Returns ok or an error with the line and column.".to_string(),
+                    "Validate Python, JavaScript or TypeScript syntax (lexer + parser) without generating Rust. Returns ok or an error with the line and column.".to_string(),
                 ),
             ),
             ("inputSchema".to_string(), source_schema(vec![])),
@@ -227,7 +227,7 @@ fn tool_definitions() -> Vec<Json> {
             (
                 "description".to_string(),
                 Json::Str(
-                    "Convert to Rust, compile the generated Rust with rustc, run it, and compare its stdout with python3 (Python) or node (JavaScript) and with expected_stdout when given. Returns a compact JSON summary (compiled, output_match, diffs).".to_string(),
+                    "Convert to Rust, compile the generated Rust with rustc, run it, and compare its stdout with python3 (Python) or node (JavaScript, or TypeScript after stripping types to a temporary JS file; skipped with a clear note when that is not possible) and with expected_stdout when given. Returns a compact JSON summary (compiled, output_match, diffs).".to_string(),
                 ),
             ),
             (
@@ -267,8 +267,15 @@ fn call_tool(name: &str, args: &Json) -> (String, bool) {
                 Ok(v) => v,
                 Err(e) => return (e, true),
             };
-            if lang_of(args, &path_opt, &filename) == "js" {
+            let lang = lang_of(args, &path_opt, &filename);
+            if lang == "js" {
                 return match crate::js::convert(&src) {
+                    Ok(code) => (code, false),
+                    Err(e) => (format!("error: {}", e), true),
+                };
+            }
+            if lang == "ts" {
+                return match crate::js::convert_ts(&src) {
                     Ok(code) => (code, false),
                     Err(e) => (format!("error: {}", e), true),
                 };
@@ -287,8 +294,15 @@ fn call_tool(name: &str, args: &Json) -> (String, bool) {
                 Ok(v) => v,
                 Err(e) => return (e, true),
             };
-            if lang_of(args, &path_opt, &filename) == "js" {
+            let lang = lang_of(args, &path_opt, &filename);
+            if lang == "js" {
                 return match crate::js::check(&src) {
+                    Ok(()) => ("ok".to_string(), false),
+                    Err(e) => (format!("error: {}", e), true),
+                };
+            }
+            if lang == "ts" {
+                return match crate::js::check_ts(&src) {
                     Ok(()) => ("ok".to_string(), false),
                     Err(e) => (format!("error: {}", e), true),
                 };
@@ -311,6 +325,9 @@ fn lang_of(args: &Json, path_opt: &Option<String>, filename: &str) -> String {
         if l == "js" || l == "javascript" {
             return "js".to_string();
         }
+        if l == "ts" || l == "typescript" {
+            return "ts".to_string();
+        }
         if l == "py" || l == "python" {
             return "py".to_string();
         }
@@ -319,7 +336,9 @@ fn lang_of(args: &Json, path_opt: &Option<String>, filename: &str) -> String {
         Some(p) => p.clone(),
         None => filename.to_string(),
     };
-    if crate::js::is_js_path(Path::new(&p)) {
+    if crate::js::is_ts_path(Path::new(&p)) {
+        "ts".to_string()
+    } else if crate::js::is_js_path(Path::new(&p)) {
         "js".to_string()
     } else {
         "py".to_string()
@@ -351,12 +370,18 @@ fn verify_js_tool(
     path_opt: &Option<String>,
     filename: &str,
     args: &Json,
+    is_ts: bool,
 ) -> (String, bool) {
     let expected = args
         .get("expected_stdout")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let rust_code = match crate::js::convert_opts(src, filename) {
+    let converted = if is_ts {
+        crate::js::convert_ts_opts(src, filename)
+    } else {
+        crate::js::convert_opts(src, filename)
+    };
+    let rust_code = match converted {
         Ok(c) => c,
         Err(es) => return (format!("conversion failed: {}", es.join("\n")), true),
     };
@@ -466,7 +491,45 @@ fn verify_js_tool(
         ));
     }
     let mut node_stdout_opt: Option<String> = None;
-    if node_ok {
+    let mut node_note: Option<String> = None;
+    if is_ts {
+        if !node_ok {
+            node_note = Some("node comparison skipped: node not found in PATH".to_string());
+        } else {
+            match crate::js::strip_types(src) {
+                Ok(js_plain) => {
+                    let p = dir.join("prog.js");
+                    match std::fs::write(&p, js_plain) {
+                        Ok(()) => {
+                            let mut node = Command::new("node");
+                            node.arg(&p);
+                            node.current_dir(&dir);
+                            match run_capture(&mut node, 30, &dir, "node_run") {
+                                Ok((_c, _t, out, _e)) => {
+                                    node_stdout_opt = Some(out);
+                                }
+                                Err(e) => {
+                                    node_note = Some(format!(
+                                        "node comparison skipped: could not run node: {}",
+                                        e
+                                    ));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            node_note = Some(format!(
+                                "node comparison skipped: cannot write stripped JS: {}",
+                                e
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    node_note = Some(format!("node comparison skipped: {}", e));
+                }
+            }
+        }
+    } else if node_ok {
         let js_file: Option<PathBuf> = if let Some(p) = path_opt {
             Some(std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)))
         } else {
@@ -526,6 +589,9 @@ fn verify_js_tool(
     if let Some(b) = node_vs_rust {
         summary.push(("node_matches_rust".to_string(), Json::Bool(b)));
     }
+    if let Some(note) = &node_note {
+        summary.push(("node_compare".to_string(), Json::Str(note.clone())));
+    }
     summary.push(("diffs".to_string(), Json::Arr(diffs)));
     let _ = std::fs::remove_dir_all(&dir);
     (to_json_string(&Json::Obj(summary)), false)
@@ -536,8 +602,12 @@ fn verify_tool(args: &Json) -> (String, bool) {
         Ok(v) => v,
         Err(e) => return (e, true),
     };
-    if lang_of(args, &path_opt, &filename) == "js" {
-        return verify_js_tool(&src, &path_opt, &filename, args);
+    let lang = lang_of(args, &path_opt, &filename);
+    if lang == "js" {
+        return verify_js_tool(&src, &path_opt, &filename, args, false);
+    }
+    if lang == "ts" {
+        return verify_js_tool(&src, &path_opt, &filename, args, true);
     }
     let expected = args
         .get("expected_stdout")
