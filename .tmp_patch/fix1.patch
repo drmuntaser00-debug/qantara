@@ -1,0 +1,14 @@
+--- a/src/js/codegen.rs
++++ b/src/js/codegen.rs
+@@ -1136,8 +1136,10 @@
+                 .iter()
+                 .map(|n| format!("JsVal::Str({}.to_string())", rust_string(n)))
+                 .collect();
++            let qk = rust_string("__qclass");
+             self.line(&format!(
+-                "js_set_member(&mut __v_this, &JsVal::Str("__qclass".to_string()), JsVal::Arr(vec![{}]));",
++                "js_set_member(&mut __v_this, &JsVal::Str({}.to_string()), JsVal::Arr(vec![{}]));",
++                qk,
+                 chparts.join(", ")
+             ));
+         }
