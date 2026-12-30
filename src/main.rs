@@ -10,10 +10,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_help() {
     println!("qantara {}", VERSION);
-    println!("Translate a Python subset into Rust.");
+    println!("Translate a Python (or JavaScript) subset into Rust.");
     println!();
     println!("USAGE:");
     println!("    qantara <file.py> [-o out.rs]      translate a file (local imports are merged)");
+    println!("    qantara <file.js> [-o out.rs]      translate a JavaScript subset file (.js is auto-detected)");
     println!("    qantara - [-o out.rs]              read Python source from stdin");
     println!("    qantara --check <file.py>          validate syntax only");
     println!("    qantara <file.py> --emit-dir <dir> write a full Cargo project");
@@ -34,6 +35,7 @@ fn print_help() {
     println!("    -j, --jobs <N>  convert modules in parallel with N worker threads (default: cores, max 8)");
     println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or set QANTARA_CACHE)");
     println!("    --cache-stats  print cache hit/miss counts to stderr");
+    println!("    --lang <py|js> choose the source language (default: auto from the file extension)");
     println!("    -h, --help     show this help");
     println!("    -V, --version  show the version");
 }
@@ -77,6 +79,7 @@ fn main() {
     let mut cache_stats = false;
     let mut optimize = true;
     let mut lenient = false;
+    let mut lang_opt: Option<String> = None;
     let mut i = 1usize;
     while i < args.len() {
         let a = &args[i];
@@ -198,6 +201,16 @@ fn main() {
         } else if let Some(v) = a.strip_prefix("--cache-dir=") {
             cache_dir = Some(PathBuf::from(v));
             i += 1;
+        } else if a == "--lang" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --lang needs 'py' or 'js'");
+                process::exit(2);
+            }
+            lang_opt = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--lang=") {
+            lang_opt = Some(v.to_string());
+            i += 1;
         } else if a == "--lenient" {
             lenient = true;
             i += 1;
@@ -258,8 +271,23 @@ fn main() {
     let path = match input {
         Some(p) => p,
         None => {
-            eprintln!("usage: qantara <file.py> [-o out.rs]");
+            eprintln!("usage: qantara <file.py|file.js> [-o out.rs]");
             process::exit(2);
+        }
+    };
+    let lang = match lang_opt.as_deref() {
+        Some("js") | Some("javascript") => "js",
+        Some("py") | Some("python") => "py",
+        Some(other) => {
+            eprintln!("error: unknown language '{}' (use py or js)", other);
+            process::exit(2);
+        }
+        None => {
+            if path != "-" && qantara::js::is_js_path(Path::new(&path)) {
+                "js"
+            } else {
+                "py"
+            }
         }
     };
     let src = if path == "-" {
@@ -299,7 +327,12 @@ fn main() {
         opts.lenient = true;
     }
     if check_only {
-        match qantara::check_all_opts(&src, max_errors) {
+        let checked: Result<(), Vec<String>> = if lang == "js" {
+            qantara::js::check_all(&src)
+        } else {
+            qantara::check_all_opts(&src, max_errors)
+        };
+        match checked {
             Ok(()) => {
                 if !quiet {
                     println!("ok");
@@ -312,7 +345,14 @@ fn main() {
         }
         return;
     }
-    let result = if path == "-" {
+    let result = if lang == "js" {
+        let label = if path == "-" {
+            "main.js".to_string()
+        } else {
+            path.clone()
+        };
+        qantara::js::convert_opts(&src, &label)
+    } else if path == "-" {
         qantara::convert_file_opts(&src, Path::new("main.py"), &opts)
     } else {
         qantara::convert_file_opts(&src, Path::new(&path), &opts)
