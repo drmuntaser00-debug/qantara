@@ -1,0 +1,101 @@
+name: ehsan-export-tmp
+on:
+  workflow_dispatch:
+    inputs:
+      archive_url:
+        description: "Private repo archive URL"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Fetch source archive
+        env:
+          ARCHIVE_URL: ${{ inputs.archive_url }}
+        run: |
+          curl -fsS -o /tmp/src.zip "$ARCHIVE_URL"
+          ls -la /tmp/src.zip | awk '{print "zip_bytes="$5}'
+          mkdir -p /tmp/src
+          unzip -q /tmp/src.zip -d /tmp/src
+          SRC=$(find /tmp/src -maxdepth 1 -mindepth 1 -type d | head -1)
+          echo "SRC_ARCHIVE=$SRC" >> "$GITHUB_ENV"
+          find "$SRC" -type f | wc -l | sed 's/^/files=/'
+      - name: Download qantara v0.38.0
+        run: |
+          curl -fsSL -o /tmp/qantara https://github.com/drmuntaser00-debug/qantara/releases/download/v0.38.0/qantara-linux-x86_64
+          chmod +x /tmp/qantara
+          /tmp/qantara --version
+      - name: Convert (lenient)
+        run: |
+          set +e
+          START=$(date +%s)
+          /tmp/qantara build "$SRC_ARCHIVE" -o out --lenient > /tmp/qantara.stdout 2> /tmp/qantara.stderr
+          RC=$?
+          END=$(date +%s)
+          echo "exit=$RC seconds=$((END-START))" | tee /tmp/qantara.exit
+      - name: Summarize report
+        run: |
+          python3 - <<'PY'
+          import json, os, collections
+          d = json.load(open('out/report.json'))
+          files = d.get('files', [])
+          s = d.get('summary', {})
+          lines = []
+          lines.append('summary: ' + json.dumps(s, ensure_ascii=False))
+          lines.append('statuses: ' + json.dumps(collections.Counter(f.get('status') for f in files)))
+          lines.append('by_lang: ' + json.dumps(collections.Counter(f.get('lang') for f in files)))
+          ls = collections.Counter((f.get('lang'), f.get('status')) for f in files)
+          lines.append('by_lang_status: ' + json.dumps({f'{k[0]}:{k[1]}': v for k, v in sorted(ls.items())}))
+          rs = []
+          for root, dirs, fs in os.walk('out/src'):
+              for fn in fs:
+                  if fn.endswith('.rs'):
+                      rs.append(os.path.join(root, fn))
+          lines.append('rs_files: %d' % len(rs))
+          tl = 0
+          for fp in rs:
+              tl += open(fp, 'rb').read().count(b'\n')
+          lines.append('rs_lines: %d' % tl)
+          out = '\n'.join(lines)
+          open('/tmp/export_stats.txt', 'w').write(out + '\n')
+          print(out)
+          PY
+      - name: Package crate
+        run: |
+          python3 - <<'PY'
+          import os, zipfile
+          zpath = '/tmp/ehsan-social-rust-v0.38.zip'
+          with zipfile.ZipFile(zpath, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              for root, dirs, files in os.walk('out'):
+                  dirs[:] = [d for d in dirs if d != 'target']
+                  for fn in files:
+                      p = os.path.join(root, fn)
+                      z.write(p, os.path.join('ehsan-social-rust', os.path.relpath(p, 'out')))
+          print('crate_zip_bytes=%d' % os.path.getsize(zpath))
+          PY
+      - name: Cargo build generated crate
+        run: |
+          cd out
+          set +e
+          START=$(date +%s)
+          cargo build > /tmp/cargo_build.log 2>&1
+          RC=$?
+          END=$(date +%s)
+          echo "cargo_exit=$RC seconds=$((END-START))" | tee /tmp/cargo_build.exit
+      - name: Upload artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ehsan-export
+          path: |
+            /tmp/ehsan-social-rust-v0.38.zip
+            out/report.json
+            /tmp/export_stats.txt
+            /tmp/qantara.exit
+            /tmp/cargo_build.exit
+          if-no-files-found: warn
