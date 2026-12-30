@@ -145,8 +145,8 @@ const SERVER_MAIN_ARGS: &str = r##"    let mut addr = "127.0.0.1:8080".to_string
 const SERVER_MAIN_API_AUTH: &str = r##"    let mut store = store::Store::open(&data_file);
     let mut auth = auth::Auth::new();
     println!("REST API listening on http://{} (data: {})", addr, data_file);
-    println!("  POST /api/register {\"user\":\"...\",\"password\":\"...\"}");
-    println!("  POST /api/login    {\"user\":\"...\",\"password\":\"...\"} -> token");
+    println!("  POST /api/register {{\"user\":\"...\",\"password\":\"...\"}}");
+    println!("  POST /api/login    {{\"user\":\"...\",\"password\":\"...\"}} -> token");
     println!("  GET/POST/PUT/DELETE /api/items (header: Authorization: Bearer <token>)");
     match server::serve(&addr, |req| api::handle(req, &mut store, &mut auth)) {
         Ok(()) => {}
