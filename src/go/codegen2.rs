@@ -1,10 +1,13 @@
-//! Code generator, part 2: statement emission for the Go subset (v0.28.0).
+//! Code generator, part 2: statement emission for the Go subset (v0.29.0).
 
 use crate::go::ast::*;
 use crate::go::codegen::Codegen;
 
 impl Codegen {
     pub(crate) fn gen_stmt(&mut self, st: &Stmt) -> Result<(), String> {
+        if self.gen_stmt_v29(st)? {
+            return Ok(());
+        }
         match &st.kind {
             StmtKind::VarDecl {
                 names,
@@ -219,21 +222,8 @@ impl Codegen {
             } => {
                 self.gen_switch(st, init, tag, cases, default)?;
             }
-            StmtKind::Return(e) => match e {
-                None => self.line("return;"),
-                Some(x) => {
-                    if self.cur_ret == Type::Void {
-                        return Err(self.err_at(
-                            st.line,
-                            st.col,
-                            "return with a value in a function that returns nothing",
-                        ));
-                    }
-                    let (c, t) = self.gen_expr(x)?;
-                    let c = self.coerce(c, &t, &self.cur_ret.clone(), x.line, x.col)?;
-                    self.line(&format!("return {};", c));
-                }
-            },
+            StmtKind::Return(vals) => self.gen_return_stmt(st, vals)?,
+            StmtKind::Defer(e) => self.gen_defer_stmt(st, e)?,
             StmtKind::Break => {
                 if self.in_loop {
                     self.line("break;");
@@ -467,12 +457,20 @@ impl Codegen {
                     Type::Map(kty, vty) => {
                         let kt = *kty;
                         let vt = *vty;
+                        // Deterministic map range: visit keys in sorted order.
+                        self.line(&format!(
+                            "let mut __sk{}: Vec<{}> = {}.keys().cloned().collect();",
+                            n,
+                            kt.rust(),
+                            rname
+                        ));
+                        self.line(&format!("__sk{}.sort();", n));
                         match (key, value) {
                             (None, None) => {
-                                self.line(&format!("for _ in {}.iter() {{", rname));
+                                self.line(&format!("for _ in __sk{}.iter() {{", n));
                             }
                             (Some(k), None) => {
-                                self.line(&format!("for {} in {}.keys() {{", kname, rname));
+                                self.line(&format!("for {} in __sk{}.iter() {{", kname, n));
                                 if k != "_" {
                                     self.line(&format!(
                                         "let mut {}: {} = ({}).clone();",
@@ -484,10 +482,7 @@ impl Codegen {
                                 }
                             }
                             (Some(k), Some(v)) => {
-                                self.line(&format!(
-                                    "for ({}, {}) in {}.iter() {{",
-                                    kname, vname, rname
-                                ));
+                                self.line(&format!("for {} in __sk{}.iter() {{", kname, n));
                                 if k != "_" {
                                     self.line(&format!(
                                         "let mut {}: {} = ({}).clone();",
@@ -498,23 +493,29 @@ impl Codegen {
                                     self.define(k, kt.clone());
                                 }
                                 if v != "_" {
+                                    let z = self.zero(&vt, st.line, st.col)?;
                                     self.line(&format!(
-                                        "let mut {}: {} = ({}).clone();",
+                                        "let mut {}: {} = {}.get({}).cloned().unwrap_or({});",
                                         v,
                                         vt.rust(),
-                                        vname
+                                        rname,
+                                        kname,
+                                        z
                                     ));
                                     self.define(v, vt.clone());
                                 }
                             }
                             (None, Some(v)) => {
-                                self.line(&format!("for {} in {}.values() {{", vname, rname));
+                                self.line(&format!("for {} in __sk{}.iter() {{", kname, n));
                                 if v != "_" {
+                                    let z = self.zero(&vt, st.line, st.col)?;
                                     self.line(&format!(
-                                        "let mut {}: {} = ({}).clone();",
+                                        "let mut {}: {} = {}.get({}).cloned().unwrap_or({});",
                                         v,
                                         vt.rust(),
-                                        vname
+                                        rname,
+                                        kname,
+                                        z
                                     ));
                                     self.define(v, vt.clone());
                                 }
