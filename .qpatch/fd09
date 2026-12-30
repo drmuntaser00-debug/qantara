@@ -1,0 +1,166 @@
+diff --git a/src/stdlib2.rs b/src/stdlib2.rs
+--- a/src/stdlib2.rs
++++ b/src/stdlib2.rs
+@@ -1,6 +1,6 @@
+ use std::collections::HashMap;
+ 
+-use crate::ast::{BinOp, Expr, Stmt};
++use crate::ast::{BinOp, Expr, Param, Stmt};
+ use crate::types::{
+     elem_type_of_iter, infer_lambda_body, infer_ty, need_args, no_kwargs, ClassInfo, FuncSig,
+     ModuleEnv, Ty,
+@@ -210,6 +210,14 @@
+             }
+             Ok(Ty::Unit)
+         })(),
++        ("argparse", "dedent") => (|| {
++            no_kwargs("textwrap.dedent", kwargs)?;
++            need_args("textwrap.dedent", args, 1)?;
++            if arg(0)? != Ty::Str {
++                return Err("textwrap.dedent() needs a string".to_string());
++            }
++            Ok(Ty::Str)
++        })(),
+         ("argparse", "wrap") | ("argparse", "fill") => (|| {
+             no_kwargs(&format!("textwrap.{}", symbol), kwargs)?;
+             need_args(symbol, args, 2)?;
+@@ -485,3 +493,139 @@
+     }
+     Some(r)
+ }
++
++
++/// Expand `Name = collections.namedtuple("Name", "a b")` (and the from-import
++/// form) into a plain class definition with `__init__` and a `_fields` marker.
++pub fn expand_namedtuples(stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
++    let mut coll_aliases: Vec<String> = Vec::new();
++    let mut nt_names: Vec<String> = Vec::new();
++    for s in stmts {
++        match s {
++            Stmt::Import { module, alias } if module == "collections" => {
++                coll_aliases.push(alias.clone().unwrap_or_else(|| "collections".to_string()));
++            }
++            Stmt::FromImport { module, names } if module == "collections" => {
++                for (n, a) in names {
++                    if n == "namedtuple" {
++                        nt_names.push(a.clone().unwrap_or_else(|| n.clone()));
++                    }
++                }
++            }
++            _ => {}
++        }
++    }
++    let is_nt_call = |call: &str| -> bool {
++        if nt_names.iter().any(|n| n == call) {
++            return true;
++        }
++        for al in &coll_aliases {
++            if call == format!("{}.namedtuple", al) {
++                return true;
++            }
++        }
++        false
++    };
++    let mut out: Vec<Stmt> = Vec::new();
++    for s in stmts {
++        let mut replaced = false;
++        if let Stmt::Assign { name, value } = s {
++            if let Expr::Call { name: cname, args, kwargs } = value {
++                if is_nt_call(cname) && kwargs.is_empty() && args.len() == 2 {
++                    let fields: Vec<String> = match &args[1] {
++                        Expr::List(items) => {
++                            let mut fs = Vec::new();
++                            for it in items {
++                                match it {
++                                    Expr::Str(x) => fs.push(x.clone()),
++                                    _ => {
++                                        return Err(
++                                            "namedtuple() field list must contain string literals"
++                                                .to_string(),
++                                        )
++                                    }
++                                }
++                            }
++                            fs
++                        }
++                        Expr::Str(x) => x
++                            .split(|c: char| c == ' ' || c == ',' || c == '\t')
++                            .filter(|p| !p.is_empty())
++                            .map(|p| p.to_string())
++                            .collect(),
++                        _ => {
++                            return Err(
++                                "namedtuple() field names must be a list of strings or a string"
++                                    .to_string(),
++                            )
++                        }
++                    };
++                    if fields.is_empty() {
++                        return Err("namedtuple() needs at least one field".to_string());
++                    }
++                    for f in &fields {
++                        if !f
++                            .chars()
++                            .next()
++                            .map(|c| c.is_ascii_alphabetic() || c == '_')
++                            .unwrap_or(false)
++                            || !f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
++                        {
++                            return Err(format!(
++                                "namedtuple() field '{}' is not a valid identifier",
++                                f
++                            ));
++                        }
++                    }
++                    let mut params: Vec<Param> = vec![Param {
++                        name: "self".to_string(),
++                        default: None,
++                        vararg: false,
++                        varkw: false,
++                        kwonly: false,
++                    }];
++                    let mut init_body: Vec<Stmt> = Vec::new();
++                    for f in &fields {
++                        params.push(Param {
++                            name: f.clone(),
++                            default: None,
++                            vararg: false,
++                            varkw: false,
++                            kwonly: false,
++                        });
++                        init_body.push(Stmt::AttrAssign {
++                            obj: Expr::Name("self".to_string()),
++                            attr: f.clone(),
++                            value: Expr::Name(f.clone()),
++                        });
++                    }
++                    let init_def = Stmt::FuncDef {
++                        name: "__init__".to_string(),
++                        params,
++                        body: init_body,
++                        is_static: false,
++                        is_property: false,
++                        is_lru_cache: false,
++                    };
++                    let fields_const = Stmt::Assign {
++                        name: "_fields".to_string(),
++                        value: Expr::Tuple(
++                            fields.iter().map(|f| Expr::Str(f.clone())).collect(),
++                        ),
++                    };
++                    out.push(Stmt::ClassDef {
++                        name: name.clone(),
++                        base: None,
++                        body: vec![fields_const, init_def],
++                        is_dataclass: false,
++                    });
++                    replaced = true;
++                }
++            }
++        }
++        if !replaced {
++            out.push(s.clone());
++        }
++    }
++    Ok(out)
++}
