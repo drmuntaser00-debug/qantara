@@ -266,7 +266,6 @@ diff --git a/src/codegen/expr.rs b/src/codegen/expr.rs
                      "{{ let __v = {}; {}.iter().filter(|__e| **__e == __v).count() as i64 }}",
                      v, var
                  ))
-             }
 diff --git a/src/codegen/ir_emit.rs b/src/codegen/ir_emit.rs
 --- a/src/codegen/ir_emit.rs
 +++ b/src/codegen/ir_emit.rs
