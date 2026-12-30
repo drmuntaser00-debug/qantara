@@ -659,7 +659,11 @@ fn parse_source_multi(
     max_errors: usize,
     lenient: bool,
 ) -> Result<Vec<Stmt>, Vec<String>> {
-    match crate::multierror::parse_module_multi_opts_lenient(src, max_errors, lenient) {
+    let rewritten = match crate::click_support::rewrite_source(src, lenient) {
+        Ok(s) => s,
+        Err(e) => return Err(vec![format!("{}: {}", path.display(), e)]),
+    };
+    match crate::multierror::parse_module_multi_opts_lenient(&rewritten, max_errors, lenient) {
         Ok(mut stmts) => {
             crate::parser::flatten_import_ifs(&mut stmts);
             Ok(stmts)

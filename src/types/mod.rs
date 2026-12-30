@@ -74,6 +74,10 @@ pub enum Ty {
     Stat,
     CsvWriterDelim,
     CsvDictWriterDelim,
+    ReqResponse,
+    ReqSession,
+    RichConsole,
+    RichTable,
 }
 
 pub(crate) fn is_prim_or_qval(t: &Ty) -> bool {
@@ -127,6 +131,10 @@ impl Ty {
             Ty::Stat => "QStat".to_string(),
             Ty::CsvWriterDelim => "QCsvWriterD".to_string(),
             Ty::CsvDictWriterDelim => "QCsvDictWriterD".to_string(),
+            Ty::ReqResponse => "QResp".to_string(),
+            Ty::ReqSession => "Rc<RefCell<QSession>>".to_string(),
+            Ty::RichConsole => "QConsole".to_string(),
+            Ty::RichTable => "Rc<RefCell<QRichTable>>".to_string(),
         }
     }
 
@@ -149,6 +157,10 @@ impl Ty {
                 | Ty::Match
                 | Ty::Path
                 | Ty::QVal
+                | Ty::ReqResponse
+                | Ty::ReqSession
+                | Ty::RichConsole
+                | Ty::RichTable
         ) || matches!(self, Ty::Tuple(ts) if ts.iter().any(|t| t.needs_clone()))
     }
 

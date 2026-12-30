@@ -25,9 +25,21 @@ pub const SUPPORTED_MODULES: &[&str] = &[
     "base64",
     "dataclasses",
     "argparse",
+    "requests",
+    "rich",
+    "rich.console",
+    "rich.table",
+    "rich.progress",
+    "rich.panel",
+    "pygments",
+    "pygments.lexers",
+    "pygments.formatters",
+    "click",
+    "typing",
+    "typing_extensions",
 ];
 
-pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse";
+pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse, requests, rich, pygments, click, typing";
 
 impl ModuleEnv {
     pub fn add_import(&mut self, module: &str, alias: Option<&str>) -> Result<(), String> {
@@ -151,6 +163,7 @@ pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
         ("os", "environ") => Ok(Ty::Environ),
         ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
         ("re", "IGNORECASE") | ("re", "I") => Ok(Ty::Int),
+        ("typing", "TYPE_CHECKING") => Ok(Ty::Bool),
         ("string", "ascii_letters")
         | ("string", "ascii_lowercase")
         | ("string", "ascii_uppercase")
@@ -1249,7 +1262,114 @@ pub fn module_call_ty(
             }
             _ => Err(format!("os.{}() is not supported yet", symbol)),
         },
+        "requests" => req_call_ty(symbol, args, kwargs, env, funcs, classes, modules),
+        "typing" | "typing_extensions" => match symbol {
+            "cast" => { need_args("cast", args, 2)?; arg(1) }
+            "TYPE_CHECKING" => Ok(Ty::Bool),
+            _ => Err(format!("{}.{} is not supported at runtime (typing is only for annotations)", module, symbol)),
+        },
+        "rich" => match symbol {
+            "print" => {
+                for a in args {
+                    let t = infer_ty(a, env, funcs, classes, modules)?;
+                    if t == Ty::Unit { return Err("rich.print() argument has no value".to_string()); }
+                }
+                Ok(Ty::Unit)
+            }
+            _ => Err(format!("rich.{}() is not supported in this subset", symbol)),
+        },
+        "rich.console" => match symbol {
+            "Console" => Ok(Ty::RichConsole),
+            _ => Err(format!("rich.console.{} is not supported in this subset", symbol)),
+        },
+        "rich.table" => match symbol {
+            "Table" => Ok(Ty::RichTable),
+            _ => Err(format!("rich.table.{} is not supported in this subset", symbol)),
+        },
+        "rich.progress" => match symbol {
+            "track" => { need_args("track", args, 1)?; arg(0) }
+            _ => Err(format!("rich.progress.{} is not supported in this subset", symbol)),
+        },
+        "rich.panel" => match symbol {
+            "Panel" => {
+                need_args("Panel", args, 1)?;
+                if arg(0)? != Ty::Str { return Err("Panel() needs a string body".to_string()); }
+                Ok(Ty::Str)
+            }
+            _ => Err(format!("rich.panel.{} is not supported in this subset", symbol)),
+        },
+        "pygments" => match symbol {
+            "highlight" => {
+                if args.is_empty() || args.len() > 3 { return Err("highlight() takes 1 to 3 arguments".to_string()); }
+                if arg(0)? != Ty::Str { return Err("highlight() needs a string".to_string()); }
+                Ok(Ty::Str)
+            }
+            _ => Err(format!("pygments.{}() is not supported in this subset", symbol)),
+        },
+        "pygments.lexers" | "pygments.formatters" => Ok(Ty::Str),
+        "click" => match symbol {
+            "echo" => Ok(Ty::Unit),
+            "Choice" => Ok(Ty::Str),
+            _ => Err(format!("click.{}() is not supported in this subset (use @click.command/@click.option/@click.argument or click.echo)", symbol)),
+        },
         _ => Err(format!("unsupported module '{}'", module)),
     }
+}
+
+pub(crate) fn req_call_ty(
+    method: &str,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<Ty, String> {
+    if method == "Session" {
+        no_kwargs("Session", kwargs)?;
+        need_args("Session", args, 0)?;
+        return Ok(Ty::ReqSession);
+    }
+    let valid = ["get", "post", "put", "delete", "request"];
+    if !valid.contains(&method) {
+        return Err(format!("requests.{} is not supported in this subset (supported: get, post, put, delete, request, Session)", method));
+    }
+    let mut idx = 0usize;
+    if method == "request" {
+        if args.is_empty() { return Err("request() is missing the HTTP method".to_string()); }
+        let mt = infer_ty(&args[0], env, funcs, classes, modules)?;
+        if mt != Ty::Str { return Err("request() method must be a string".to_string()); }
+        idx = 1;
+    }
+    if args.len() <= idx { return Err(format!("requests.{}() needs a URL", method)); }
+    let url_t = infer_ty(&args[idx], env, funcs, classes, modules)?;
+    if url_t != Ty::Str { return Err("request URL must be a string".to_string()); }
+    if args.len() > idx + 1 {
+        return Err(format!("requests.{}() accepts only the URL positionally; use headers=, params=, json=, data=, timeout=", method));
+    }
+    let allowed = ["headers", "params", "json", "data", "timeout"];
+    for (k, v) in kwargs {
+        if !allowed.contains(&k.as_str()) {
+            return Err(format!("requests keyword '{}' is not supported (supported: headers, params, json, data, timeout)", k));
+        }
+        let t = infer_ty(v, env, funcs, classes, modules)?;
+        match k.as_str() {
+            "headers" | "params" => match &t {
+                Ty::Dict(key, _) => { if **key != Ty::Str { return Err(format!("{} must be a dict with string keys", k)); } }
+                _ => return Err(format!("{} must be a dict", k)),
+            },
+            "json" => {
+                let ok = matches!(t, Ty::Dict(_, _) | Ty::List(_) | Ty::Json | Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::Tuple(_));
+                if !ok { return Err("json= needs a dict, list or primitive value".to_string()); }
+            }
+            "data" => {
+                let ok = matches!(t, Ty::Str | Ty::Dict(_, _) | Ty::Json);
+                if !ok { return Err("data= needs a string or dict".to_string()); }
+            }
+            "timeout" => { if !matches!(t, Ty::Int | Ty::Float) { return Err("timeout= needs a number".to_string()); } }
+            _ => {}
+        }
+    }
+    Ok(Ty::ReqResponse)
 }
 

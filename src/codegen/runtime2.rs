@@ -707,7 +707,7 @@ pub(crate) fn extra_requirements(body: &str) -> String {
         || body.contains("qfloat(")
         || body.contains("qstr(")
         || body.contains("qbool(");
-    if triggers.iter().any(|t| body.contains(t)) || uses_qval {
+    let mut out = if triggers.iter().any(|t| body.contains(t)) || uses_qval {
         if uses_qval {
             " QError __qraise QTruth QIsNone QRepr".to_string()
         } else {
@@ -715,7 +715,11 @@ pub(crate) fn extra_requirements(body: &str) -> String {
         }
     } else {
         String::new()
+    };
+    if body.contains("__qreq_") || body.contains("QResp") || body.contains("QSession") {
+        out.push_str(" __qjson_dumps __qjson_parse __qjson_py __qrepr __qraise __qf QToJson __qjson_ser QJson QError QTruth QIsNone QRepr");
     }
+    out
 }
 
 pub(crate) fn select_extra_helpers(body: &str) -> String {
@@ -769,6 +773,14 @@ pub(crate) fn select_extra_helpers(body: &str) -> String {
         || body.contains("qbool(")
     {
         out.push_str(R_QVAL);
+        out.push('\n');
+    }
+    if body.contains("__qreq_") || body.contains("QResp") || body.contains("QSession") {
+        out.push_str(super::runtime3::R_REQUESTS);
+        out.push('\n');
+    }
+    if body.contains("__qrich_") || body.contains("QRichTable") || body.contains("QConsole") {
+        out.push_str(super::runtime3::R_RICH);
         out.push('\n');
     }
     out

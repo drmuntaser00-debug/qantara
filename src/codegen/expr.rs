@@ -141,9 +141,15 @@ impl Gen {
         }
         if let Expr::Call { name, args, kwargs } = e {
             if name == "print" {
+                let rich_print = matches!(self.modules.symbols.get("print"), Some((m, _)) if m.as_str() == "rich");
                 let mut parts = Vec::new();
                 for a in args {
-                    parts.push(self.render_value(a)?);
+                    let v = self.render_value(a)?;
+                    if rich_print {
+                        parts.push(format!("__qrich_strip_markup(&({}))", v));
+                    } else {
+                        parts.push(v);
+                    }
                 }
                 let mut sep = " ".to_string();
                 let mut end = "\\n".to_string();
@@ -171,7 +177,12 @@ impl Gen {
                             }
                             to_stderr = true;
                         }
-                        other => return Err(format!("print() keyword '{}' is not supported", other)),
+                        other => {
+                            if rich_print && matches!(other, "style" | "markup" | "highlight" | "justify" | "soft_wrap") {
+                                continue;
+                            }
+                            return Err(format!("print() keyword '{}' is not supported", other));
+                        }
                     }
                 }
                 let joined = if parts.is_empty() {
@@ -1298,6 +1309,17 @@ impl Gen {
                         "days" | "seconds" => Ok(format!("({}).{}()", o, name)),
                         _ => Err(format!("timedelta has no attribute '{}' in this subset", name)),
                     },
+                    Ty::ReqResponse => match name.as_str() {
+                        "status_code" => Ok(format!("({}).status", o)),
+                        "text" | "content" => Ok(format!("({}).text.clone()", o)),
+                        "ok" => Ok(format!("(({0}).status >= 200 && ({0}).status < 400)", o)),
+                        "headers" => Ok(format!("({}).headers.clone()", o)),
+                        _ => Err(format!("requests response has no attribute '{}' in this subset", name)),
+                    },
+                    Ty::ReqSession => match name.as_str() {
+                        "headers" => Ok(format!("({}).borrow().headers.clone()", o)),
+                        _ => Err(format!("requests Session has no attribute '{}' in this subset", name)),
+                    },
                     _ => Err(format!("attribute '{}' is not supported here", name)),
                 }
             }
@@ -1573,6 +1595,31 @@ impl Gen {
                         )?;
                         let parts = self.gen_bound(&m.params, &bound)?;
                         return Ok(format!("{}::{}({})", cn, name, parts.join(", ")));
+                    }
+                }
+            }
+        }
+        if name == "update" {
+            if let Expr::Attr { obj: base, name: attr } = obj {
+                if attr.as_str() == "headers" {
+                    if let Ok(Ty::ReqSession) = self.expr_ty(base) {
+                        let b = self.gen_expr(base)?;
+                        if args.len() == 1 {
+                            let a = self.gen_expr(&args[0])?;
+                            return Ok(format!(
+                                "{{ let __qh = __qreq_map_from_json(&({})); ({}).borrow_mut().headers.extend(__qh); }}",
+                                a, b
+                            ));
+                        } else if args.is_empty() && !kwargs.is_empty() {
+                            let mut body = format!("{{ let __qb = ({}).clone();", b);
+                            for (k, v) in kwargs {
+                                let vc = self.gen_expr(v)?;
+                                body.push_str(&format!(" __qb.borrow_mut().headers.insert(\"{}\".to_string(), ({}).clone());", escape_str_lit(k), vc));
+                            }
+                            body.push_str(" }");
+                            return Ok(body);
+                        }
+                        return Err("headers.update() needs a dict argument".to_string());
                     }
                 }
             }
@@ -1910,6 +1957,58 @@ impl Gen {
                     }
                     "getvalue" => Ok(format!("({}).getvalue()", o)),
                     _ => Err(format!("method '{}' is not supported on StringIO", name)),
+                }
+            }
+            Ty::ReqResponse => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "json" => Ok(format!("__qjson_parse(&(({}).text))", o)),
+                    "raise_for_status" => Ok(format!(
+                        "{{ if ({}).status >= 400 {{ __qraise(\"HTTPError\", format!(\"HTTP {{}}\", ({}).status)); }} }}",
+                        o, o
+                    )),
+                    _ => Err(format!("method '{}' is not supported on a requests response", name)),
+                }
+            }
+            Ty::ReqSession => {
+                let o = self.gen_expr(obj)?;
+                let mut idx = 0usize;
+                let method_code = if name == "request" {
+                    let a = args.get(0).ok_or_else(|| "Session.request() needs the HTTP method".to_string())?;
+                    idx = 1;
+                    format!("&({})", self.gen_expr(a)?)
+                } else if matches!(name, "get" | "post" | "put" | "delete") {
+                    format!("\"{}\"", name.to_ascii_uppercase())
+                } else {
+                    return Err(format!("method '{}' is not supported on requests Session", name));
+                };
+                let url_expr = args.get(idx).ok_or_else(|| format!("Session.{}() needs a URL", name))?;
+                let url = self.gen_expr(url_expr)?;
+                let (headers, params, json, data, timeout) = self.req_tail_parts(kwargs)?;
+                Ok(format!("__qreq_session_do(&({}), {}, &({}), {}, {}, {}, {}, {})", o, method_code, url, headers, params, json, data, timeout))
+            }
+            Ty::RichConsole => match name {
+                "print" => self.gen_rich_print_expr(args, kwargs, true),
+                "rule" => {
+                    let title = if args.is_empty() { "String::new()".to_string() } else { self.gen_expr(&args[0])? };
+                    Ok(format!("{{ println!(\"{{}}\", __qrich_rule(&({}))); }}", title))
+                }
+                _ => Err(format!("method '{}' is not supported on rich Console", name)),
+            },
+            Ty::RichTable => {
+                let o = self.gen_expr(obj)?;
+                match name {
+                    "add_column" => {
+                        let mut items = Vec::new();
+                        for a in args { items.push(self.render_value(a)?); }
+                        Ok(format!("({}).borrow_mut().add_column(vec![{}])", o, items.join(", ")))
+                    }
+                    "add_row" => {
+                        let mut items = Vec::new();
+                        for a in args { items.push(self.render_value(a)?); }
+                        Ok(format!("({}).borrow_mut().add_row(vec![{}])", o, items.join(", ")))
+                    }
+                    _ => Err(format!("method '{}' is not supported on rich Table", name)),
                 }
             }
             other => Err(format!("method '{}' is not supported on {:?}", name, other)),
@@ -2425,6 +2524,9 @@ impl Gen {
             }
             "get" => {
                 let key = self.gen_expr(&args[0])?;
+                if args.len() == 1 {
+                    return Ok(format!("({}).get(&({})).cloned().unwrap_or_default()", o, key));
+                }
                 let def = self.gen_expr(&args[1])?;
                 let v = self.copy_val(vty, def);
                 if is_default {

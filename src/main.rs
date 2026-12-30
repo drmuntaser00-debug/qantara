@@ -22,6 +22,7 @@ fn print_help() {
     println!("    qantara <file.py> --emit-dir <dir> write a full Cargo project");
     println!("    qantara build <dir> [-o <outdir>]   convert a mixed-language project into one Rust crate");
     println!("    qantara project <dir> [-o <outdir>] alias of `build` (see `qantara build --help`)");
+    println!("    qantara verify <file>              compile with rustc and compare output with python3/node/go");
     println!("    qantara new <goal...> [-o <dir>]    generate a full Rust project from a goal description");
     println!("    qantara plan \"<goal>\" [--json]      show planner decisions without writing files");
     println!();
@@ -205,6 +206,12 @@ fn run_project_cli(args: &[String]) -> i32 {
                     }
                 }
             }
+            if lenient && summary.stubs > 0 {
+                eprintln!("warning: {} file(s) became stubs in --lenient mode; the generated crate will compile but panic if their code is run (see report.json)", summary.stubs);
+            }
+            if !summary.third_party.is_empty() {
+                eprintln!("note: {} unsupported import(s) recorded in report.json as third-party library stubs", summary.third_party.len());
+            }
             if summary.errors > 0 && !lenient {
                 1
             } else {
@@ -218,8 +225,59 @@ fn run_project_cli(args: &[String]) -> i32 {
     }
 }
 
+fn run_verify_cli(args: &[String]) -> i32 {
+    let mut file: Option<String> = None;
+    let mut expected: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-h" || a == "--help" {
+            println!("qantara verify <file> [--expected <text>]");
+            println!("Translate <file>, compile the generated Rust with rustc, run it, and compare its");
+            println!("output with python3 (Python), node (JavaScript / stripped TypeScript) or go run (Go),");
+            println!("or with --expected <text> when given. Prints a JSON summary.");
+            return 0;
+        } else if a == "--expected" {
+            match args.get(i + 1) {
+                Some(v) => { expected = Some(v.clone()); i += 2; }
+                None => { eprintln!("error: --expected needs a value"); return 2; }
+            }
+        } else if let Some(v) = a.strip_prefix("--expected=") {
+            expected = Some(v.to_string()); i += 1;
+        } else if a.starts_with('-') {
+            eprintln!("error: unknown option '{}' for verify", a);
+            return 2;
+        } else if file.is_none() {
+            file = Some(a.clone()); i += 1;
+        } else {
+            eprintln!("error: unexpected argument '{}'", a);
+            return 2;
+        }
+    }
+    let file = match file {
+        Some(f) => f,
+        None => { eprintln!("error: verify needs a file"); return 2; }
+    };
+    let mut obj: Vec<(String, qantara::json::Json)> = Vec::new();
+    obj.push(("path".to_string(), qantara::json::Json::Str(file)));
+    if let Some(e) = expected {
+        obj.push(("expected_stdout".to_string(), qantara::json::Json::Str(e)));
+    }
+    let args_json = qantara::json::Json::Obj(obj);
+    let (summary, tool_error) = qantara::mcp::verify_request(&args_json);
+    println!("{}", summary);
+    if tool_error { return 1; }
+    let compiled_ok = summary.contains("\"compiled\":true");
+    let match_failed = summary.contains("\"output_match\":false");
+    if compiled_ok && !match_failed { 0 } else { 1 }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && args[1] == "verify" {
+        let code = run_verify_cli(&args[2..]);
+        process::exit(code);
+    }
     if args.len() >= 2 && (args[1] == "new" || args[1] == "plan") {
         let code = qantara::plan::cli::run(&args[2..], args[1] == "new");
         process::exit(code);
@@ -632,7 +690,11 @@ fn main() {
             eprintln!("cannot create {}: {}", src_dir.display(), e);
             process::exit(1);
         }
-        let cargo = "[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let cargo = if code.contains("ureq::") {
+            "# Note: this generated crate uses the external crate `ureq` (HTTPS support for the requests shim).\n# Qantara itself stays std-only; only this generated crate carries the dependency.\n[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nureq = { version = \"2\", default-features = false, features = [\"tls\"] }\n"
+        } else {
+            "[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+        };
         if let Err(e) = fs::write(root.join("Cargo.toml"), cargo) {
             eprintln!("cannot write Cargo.toml: {}", e);
             process::exit(1);

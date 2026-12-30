@@ -16,6 +16,7 @@ mod lib_std;
 pub(crate) mod qval;
 mod runtime;
 mod runtime2;
+mod runtime3;
 mod stmt;
 mod stdlib2;
 
@@ -524,7 +525,12 @@ pub fn generate_collect_full(
     scan_body.push_str(&extra_req);
     let mut helpers_txt = helpers::select_helpers(&scan_body);
     helpers_txt.push_str(&runtime2::select_extra_helpers(&body));
+    let uses_external_http = body.contains("__qreq_") || body.contains("QResp") || body.contains("QSession");
     let mut out = String::new();
+    if uses_external_http {
+        out.push_str("// Requires Cargo dependency: ureq = { version = \"2\", default-features = false, features = [\"tls\"] }\n");
+        out.push_str("// Qantara itself is std-only; this generated crate carries the ureq dependency for HTTPS.\n");
+    }
     out.push_str("#![allow(unused_mut, unused_variables, dead_code, unused_imports, non_snake_case, unreachable_patterns, unused_parens)]\n\n");
     out.push_str("use std::collections::{HashMap, BTreeSet, VecDeque};\n");
     out.push_str("use std::rc::Rc;\nuse std::cell::RefCell;\n");

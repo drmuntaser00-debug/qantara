@@ -41,6 +41,7 @@ impl Gen {
                 Ok("String::from(\"0123456789abcdefABCDEF\")".to_string())
             }
             ("re", "IGNORECASE") | ("re", "I") => Ok("2i64".to_string()),
+            ("typing", "TYPE_CHECKING") => Ok("false".to_string()),
             _ => Err(format!(
                 "unsupported attribute '{}' on module '{}'",
                 symbol, module
@@ -961,7 +962,148 @@ impl Gen {
                 }
                 _ => Err(format!("string.{}() is not supported", symbol)),
             },
+            "requests" => self.gen_req_module_call(symbol, args, kwargs),
+            "typing" | "typing_extensions" => match symbol {
+                "cast" => {
+                    if args.len() != 2 { return Err("cast() expects 2 arguments".to_string()); }
+                    let v = self.gen_expr(&args[1])?;
+                    Ok(format!("({})", v))
+                }
+                "TYPE_CHECKING" => Ok("false".to_string()),
+                _ => Err(format!("{}.{} is not supported at runtime (typing is only for annotations)", module, symbol)),
+            },
+            "rich" => match symbol {
+                "print" => self.gen_rich_print_expr(args, kwargs, true),
+                _ => Err(format!("rich.{}() is not supported in this subset", symbol)),
+            },
+            "rich.console" => match symbol {
+                "Console" => Ok("__qrich_console()".to_string()),
+                _ => Err(format!("rich.console.{}() is not supported in this subset", symbol)),
+            },
+            "rich.table" => match symbol {
+                "Table" => {
+                    let title = if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "title") { self.gen_expr(v)? } else { "String::new()".to_string() };
+                    Ok(format!("__qrich_table(&({}))", title))
+                }
+                _ => Err(format!("rich.table.{}() is not supported in this subset", symbol)),
+            },
+            "rich.progress" => match symbol {
+                "track" => {
+                    if args.is_empty() { return Err("track() needs an iterable".to_string()); }
+                    let a = self.gen_expr(&args[0])?;
+                    Ok(format!("({})", a))
+                }
+                _ => Err(format!("rich.progress.{}() is not supported in this subset", symbol)),
+            },
+            "rich.panel" => match symbol {
+                "Panel" => {
+                    if args.is_empty() { return Err("Panel() needs a body".to_string()); }
+                    let b = self.gen_expr(&args[0])?;
+                    let t = if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "title") { self.gen_expr(v)? } else { "String::new()".to_string() };
+                    Ok(format!("__qrich_panel(&({}), &({}))", b, t))
+                }
+                _ => Err(format!("rich.panel.{}() is not supported in this subset", symbol)),
+            },
+            "pygments" => match symbol {
+                "highlight" => {
+                    if args.is_empty() { return Err("highlight() needs code".to_string()); }
+                    let c = self.gen_expr(&args[0])?;
+                    Ok(format!("({}).clone()", c))
+                }
+                _ => Err(format!("pygments.{}() is not supported in this subset", symbol)),
+            },
+            "pygments.lexers" | "pygments.formatters" => Ok("String::new()".to_string()),
+            "click" => match symbol {
+                "echo" => self.gen_rich_print_expr(args, kwargs, false),
+                "Choice" => Ok("String::new()".to_string()),
+                _ => Err(format!("click.{}() is not supported in this subset (use @click.command/@click.option/@click.argument or click.echo)", symbol)),
+            },
             _ => Err(format!("unsupported module '{}'", module)),
         }
+    }
+
+    pub(crate) fn gen_rich_print_expr(
+        &mut self,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+        strip_markup: bool,
+    ) -> Result<String, String> {
+        let _ = kwargs;
+        let mut parts: Vec<String> = Vec::new();
+        for a in args {
+            let t = self.expr_ty(a)?;
+            if t == Ty::RichTable {
+                let c = self.gen_expr(a)?;
+                parts.push(format!("__qrich_render_table(&({}).borrow())", c));
+            } else {
+                let v = self.render_value(a)?;
+                if strip_markup { parts.push(format!("__qrich_strip_markup(&({}))", v)); } else { parts.push(v); }
+            }
+        }
+        let joined = if parts.is_empty() {
+            "String::new()".to_string()
+        } else if parts.len() == 1 {
+            parts[0].clone()
+        } else {
+            let fmt = vec!["{}"; parts.len()].join(" ");
+            format!("format!(\"{}\", {})", fmt, parts.join(", "))
+        };
+        Ok(format!("{{ println!(\"{{}}\", {}); }}", joined))
+    }
+
+    pub(crate) fn req_tail_parts(
+        &mut self,
+        kwargs: &[(String, Expr)],
+    ) -> Result<(String, String, String, String, String), String> {
+        let mut headers = "HashMap::new()".to_string();
+        let mut params = "HashMap::new()".to_string();
+        let mut json = "None".to_string();
+        let mut data = "None".to_string();
+        let mut timeout = "None".to_string();
+        for (k, v) in kwargs {
+            match k.as_str() {
+                "headers" => { let c = self.gen_expr(v)?; headers = format!("__qreq_map_from_json(&({}))", c); }
+                "params" => { let c = self.gen_expr(v)?; params = format!("__qreq_map_from_json(&({}))", c); }
+                "json" => { let c = self.gen_expr(v)?; json = format!("Some(__qjson_dumps(&({})))", c); }
+                "data" => {
+                    let t = self.expr_ty(v)?;
+                    let c = self.gen_expr(v)?;
+                    if t == Ty::Str { data = format!("Some(({}).clone())", c); }
+                    else if t == Ty::Json { data = format!("Some(__qjson_py(&({})))", c); }
+                    else { data = format!("Some(__qreq_form(&({})))", c); }
+                }
+                "timeout" => {
+                    let t = self.expr_ty(v)?;
+                    let c = self.gen_expr(v)?;
+                    if t == Ty::Float { timeout = format!("Some(({}).round() as i64)", c); }
+                    else { timeout = format!("Some(({}) as i64)", c); }
+                }
+                other => return Err(format!("requests keyword '{}' is not supported", other)),
+            }
+        }
+        Ok((headers, params, json, data, timeout))
+    }
+
+    pub(crate) fn gen_req_module_call(
+        &mut self,
+        symbol: &str,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+    ) -> Result<String, String> {
+        if symbol == "Session" { return Ok("__qreq_session()".to_string()); }
+        let mut idx = 0usize;
+        let method_code = if symbol == "request" {
+            let a = args.get(0).ok_or_else(|| "requests.request() needs the HTTP method".to_string())?;
+            idx = 1;
+            format!("&({})", self.gen_expr(a)?)
+        } else if matches!(symbol, "get" | "post" | "put" | "delete") {
+            format!("\"{}\"", symbol.to_ascii_uppercase())
+        } else {
+            return Err(format!("requests.{} is not supported in this subset", symbol));
+        };
+        let url_expr = args.get(idx).ok_or_else(|| format!("requests.{}() needs a URL", symbol))?;
+        let url = self.gen_expr(url_expr)?;
+        let (headers, params, json, data, timeout) = self.req_tail_parts(kwargs)?;
+        Ok(format!("__qreq_request({}, &({}), {}, {}, {}, {}, {})", method_code, url, headers, params, json, data, timeout))
     }
 }

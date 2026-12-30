@@ -877,6 +877,11 @@ fn verify_go_tool(
     (to_json_string(&Json::Obj(summary)), false)
 }
 
+/// Public entry point for the CLI `qantara verify` command.
+pub fn verify_request(args: &Json) -> (String, bool) {
+    verify_tool(args)
+}
+
 fn verify_tool(args: &Json) -> (String, bool) {
     let (src, path_opt, filename) = match resolve_source(args) {
         Ok(v) => v,

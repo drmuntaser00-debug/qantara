@@ -93,6 +93,16 @@ impl Gen {
                 }
                 let raw = self.gen_expr(value)?;
                 let val = self.copy_val(&vty, raw);
+                if attr.as_str() == "headers" {
+                    if let Ok(Ty::ReqSession) = self.expr_ty(obj) {
+                        if vty != Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str)) {
+                            return Err("session.headers must be a dict of str to str".to_string());
+                        }
+                        let ocode = self.gen_expr(obj)?;
+                        self.line(&format!("({}).borrow_mut().headers = {};", ocode, val));
+                        return Ok(());
+                    }
+                }
                 if matches!(obj, Expr::Name(n) if n == "self") {
                     let cname = self
                         .cur_class
@@ -152,6 +162,22 @@ impl Gen {
                 Ok(())
             }
             Stmt::IndexAssign { obj, idx, value } => {
+                if let Expr::Attr { obj: base, name: attr } = obj {
+                    if attr.as_str() == "headers" {
+                        if let Ok(Ty::ReqSession) = self.expr_ty(base) {
+                            let k_ty = self.expr_ty(idx)?;
+                            let v_ty = self.expr_ty(value)?;
+                            if k_ty != Ty::Str || v_ty != Ty::Str {
+                                return Err("session.headers key and value must be strings".to_string());
+                            }
+                            let b = self.gen_expr(base)?;
+                            let k = self.gen_expr(idx)?;
+                            let v = self.gen_expr(value)?;
+                            self.line(&format!("({}).borrow_mut().headers.insert(({}).clone(), ({}).clone());", b, k, v));
+                            return Ok(());
+                        }
+                    }
+                }
                 let name = match obj {
                     Expr::Name(n) => n.clone(),
                     _ => return Err("index assignment needs a variable on the left".to_string()),

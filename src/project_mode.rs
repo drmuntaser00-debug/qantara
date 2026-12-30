@@ -12,7 +12,7 @@
 //! independent translation of one source file, but they all live in one
 //! std-only crate that compiles with `cargo build`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -412,6 +412,44 @@ fn stub_module(rel: &str, reason: &str) -> String {
     )
 }
 
+fn scan_third_party(source: &str, rel: &str, files: &HashSet<String>) -> Vec<String> {
+    let dir = match rel.rfind('/') { Some(i) => &rel[..i], None => "" };
+    let local = |module: &str| -> bool {
+        let parts: Vec<&str> = module.split('.').collect();
+        if parts.is_empty() || parts.iter().any(|p| p.is_empty()) { return false; }
+        let base = if dir.is_empty() { parts.join("/") } else { format!("{}/{}", dir, parts.join("/")) };
+        files.contains(&format!("{}.py", base))
+            || files.contains(&format!("{}/__init__.py", base))
+            || files.contains(&format!("{}.py", parts.join("/")))
+            || files.contains(&format!("{}/__init__.py", parts.join("/")))
+    };
+    let mut out: Vec<String> = Vec::new();
+    for line in source.lines() {
+        let t = line.trim();
+        let mut mods: Vec<String> = Vec::new();
+        if let Some(rest) = t.strip_prefix("import ") {
+            for part in rest.split(',') {
+                let name = part.split(" as ").next().unwrap_or("").trim();
+                if !name.is_empty() { mods.push(name.to_string()); }
+            }
+        } else if let Some(rest) = t.strip_prefix("from ") {
+            let name = rest.split(" import ").next().unwrap_or("").trim();
+            if !name.is_empty() { mods.push(name.to_string()); }
+        } else { continue; }
+        for m in mods {
+            if m.starts_with('.') { continue; }
+            let root = m.split('.').next().unwrap_or("").to_string();
+            if root.is_empty() { continue; }
+            if crate::types::SUPPORTED_MODULES.contains(&m.as_str())
+                || crate::types::SUPPORTED_MODULES.contains(&root.as_str())
+                || local(&m)
+            { continue; }
+            if !out.contains(&m) { out.push(m); }
+        }
+    }
+    out
+}
+
 fn crate_name_for(dir: &Path) -> String {
     let raw = dir
         .file_name()
@@ -476,23 +514,35 @@ pub struct FileEntry {
 }
 
 #[derive(Clone, Debug)]
+pub struct ThirdPartyEntry {
+    pub path: String,
+    pub module: String,
+}
+
+#[derive(Clone, Debug)]
 pub struct ProjectResult {
     pub root: String,
     pub out_dir: PathBuf,
     pub files: Vec<FileEntry>,
     pub links: Vec<crate::project_links::LinkEntry>,
+    pub third_party: Vec<ThirdPartyEntry>,
+    pub dependencies: Vec<String>,
     pub converted: usize,
     pub skipped: usize,
     pub errors: usize,
+    pub stubs: usize,
 }
 
 fn render_report(
     root_label: &str,
     entries: &[FileEntry],
     links: &[crate::project_links::LinkEntry],
+    third_party: &[ThirdPartyEntry],
+    dependencies: &[String],
     converted: usize,
     skipped: usize,
     errors: usize,
+    stubs: usize,
     by_lang: &BTreeMap<&'static str, usize>,
 ) -> String {
     let mut s = String::new();
@@ -505,10 +555,7 @@ fn render_report(
         s.push_str(&format!("      \"lang\": \"{}\",\n", json_escape(&e.lang)));
         s.push_str(&format!("      \"status\": \"{}\",\n", json_escape(&e.status)));
         match &e.rust_module {
-            Some(m) => s.push_str(&format!(
-                "      \"rust_module\": \"{}\",\n",
-                json_escape(m)
-            )),
+            Some(m) => s.push_str(&format!("      \"rust_module\": \"{}\",\n", json_escape(m))),
             None => s.push_str("      \"rust_module\": null,\n"),
         }
         match &e.reason {
@@ -516,59 +563,50 @@ fn render_report(
             None => s.push_str("      \"reason\": null\n"),
         }
         s.push_str("    }");
-        if i + 1 < entries.len() {
-            s.push(',');
-        }
+        if i + 1 < entries.len() { s.push(','); }
         s.push('\n');
     }
     s.push_str("  ],\n");
     s.push_str("  \"links\": [\n");
     for (i, l) in links.iter().enumerate() {
         s.push_str("    {\n");
-        s.push_str(&format!(
-            "      \"from_file\": \"{}\",\n",
-            json_escape(&l.from_file)
-        ));
-        s.push_str(&format!(
-            "      \"to_file\": \"{}\",\n",
-            json_escape(&l.to_file)
-        ));
-        s.push_str(&format!(
-            "      \"from_lang\": \"{}\",\n",
-            json_escape(&l.from_lang)
-        ));
-        s.push_str(&format!(
-            "      \"to_lang\": \"{}\",\n",
-            json_escape(&l.to_lang)
-        ));
-        s.push_str(&format!(
-            "      \"symbol\": \"{}\",\n",
-            json_escape(&l.symbol)
-        ));
-        s.push_str(&format!(
-            "      \"status\": \"{}\",\n",
-            json_escape(&l.status)
-        ));
+        s.push_str(&format!("      \"from_file\": \"{}\",\n", json_escape(&l.from_file)));
+        s.push_str(&format!("      \"to_file\": \"{}\",\n", json_escape(&l.to_file)));
+        s.push_str(&format!("      \"from_lang\": \"{}\",\n", json_escape(&l.from_lang)));
+        s.push_str(&format!("      \"to_lang\": \"{}\",\n", json_escape(&l.to_lang)));
+        s.push_str(&format!("      \"symbol\": \"{}\",\n", json_escape(&l.symbol)));
+        s.push_str(&format!("      \"status\": \"{}\",\n", json_escape(&l.status)));
         match &l.reason {
             Some(r) => s.push_str(&format!("      \"reason\": \"{}\"\n", json_escape(r))),
             None => s.push_str("      \"reason\": null\n"),
         }
         s.push_str("    }");
-        if i + 1 < links.len() {
-            s.push(',');
-        }
+        if i + 1 < links.len() { s.push(','); }
         s.push('\n');
     }
     s.push_str("  ],\n");
+    s.push_str("  \"third_party\": [\n");
+    for (i, t) in third_party.iter().enumerate() {
+        s.push_str(&format!("    {{\"path\": \"{}\", \"module\": \"{}\", \"reason\": \"third-party library not supported\"}}", json_escape(&t.path), json_escape(&t.module)));
+        if i + 1 < third_party.len() { s.push(','); }
+        s.push('\n');
+    }
+    s.push_str("  ],\n");
+    s.push_str("  \"dependencies\": [");
+    for (i, d) in dependencies.iter().enumerate() {
+        if i > 0 { s.push_str(", "); }
+        s.push_str(&format!("\"{}\"", json_escape(d)));
+    }
+    s.push_str("],\n");
     s.push_str("  \"summary\": {\n");
     s.push_str(&format!("    \"total\": {},\n", entries.len()));
     s.push_str(&format!("    \"converted\": {},\n", converted));
     s.push_str(&format!("    \"skipped\": {},\n", skipped));
     s.push_str(&format!("    \"error\": {},\n", errors));
+    s.push_str(&format!("    \"stubs\": {},\n", stubs));
+    s.push_str(&format!("    \"third_party\": {},\n", third_party.len()));
     let mut parts: Vec<String> = Vec::new();
-    for (k, v) in by_lang {
-        parts.push(format!("\"{}\": {}", k, v));
-    }
+    for (k, v) in by_lang { parts.push(format!("\"{}\": {}", k, v)); }
     s.push_str(&format!("    \"by_lang\": {{{}}}\n", parts.join(", ")));
     s.push_str("  }\n");
     s.push_str("}\n");
@@ -622,6 +660,7 @@ pub fn build_project(
         .map(|p| (rel_string(dir, &p), p))
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
+    let file_set: HashSet<String> = items.iter().map(|(rel, _)| rel.clone()).collect();
 
     let src_root = out_dir.join("src");
     fs::create_dir_all(&src_root)
@@ -632,6 +671,8 @@ pub fn build_project(
     let mut jobs: Vec<Job> = Vec::new();
     let mut skipped = 0usize;
     let mut errors = 0usize;
+    let mut stubs = 0usize;
+    let mut third_party: Vec<ThirdPartyEntry> = Vec::new();
 
     for (rel, abs) in items {
         let lang = match lang_of(&abs) {
@@ -672,10 +713,14 @@ pub fn build_project(
                 continue;
             }
         };
-        // Python modules always get an entry call: their top-level statements
-        // live in `__qantara_entry` and run from `src/main.rs` in dependency
-        // order.
-        let entry = lang == Lang::Py || source_has_entry(&source, lang);
+        if lenient && lang == Lang::Py {
+            for m in scan_third_party(&source, &rel, &file_set) {
+                eprintln!("{}: warning: third-party library not supported: {} (stubbed in lenient mode)", rel, m);
+                third_party.push(ThirdPartyEntry { path: rel.clone(), module: m });
+            }
+        }
+        let in_aux_dir = rel.split('/').any(|c| matches!(c, "docs" | "examples" | "scripts"));
+        let entry = if in_aux_dir { false } else { lang == Lang::Py || source_has_entry(&source, lang) };
         let idx = jobs.len();
         jobs.push(Job {
             rel,
@@ -1022,6 +1067,7 @@ pub fn build_project(
     let mut lang_mods: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut by_lang: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut converted = 0usize;
+    let mut uses_ureq = false;
     let mut calls: Vec<(String, Lang)> = Vec::new();
     let mut job_entries: Vec<FileEntry> = Vec::new();
 
@@ -1037,6 +1083,7 @@ pub fn build_project(
                 };
                 fs::create_dir_all(&lang_dir)
                     .map_err(|e| format!("cannot create {}: {}", lang_dir.display(), e))?;
+                if code.contains("ureq::") || code.contains("__qreq_") { uses_ureq = true; }
                 fs::write(&module_file, code)
                     .map_err(|e| format!("cannot write {}: {}", module_file.display(), e))?;
                 lang_mods.entry(j.ld).or_default().push(j.ident.clone());
@@ -1066,7 +1113,7 @@ pub fn build_project(
                     fs::write(&module_file, stub_module(&j.rel, &reason))
                         .map_err(|e| format!("cannot write {}: {}", module_file.display(), e))?;
                     lang_mods.entry(j.ld).or_default().push(j.ident.clone());
-                    calls.push((j.full.clone(), j.lang));
+                    stubs += 1;
                     job_entries.push(FileEntry {
                         path: j.rel.clone(),
                         lang: j.ld.to_string(),
@@ -1156,22 +1203,37 @@ pub fn build_project(
 
     // Cargo.toml
     let crate_name = crate_name_for(dir);
-    let cargo_toml = format!(
-        "# Generated by Qantara project mode. Do not edit by hand.\n[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
-        crate_name
-    );
+    let cargo_toml = if uses_ureq {
+        format!(
+            "# Generated by Qantara project mode. Do not edit by hand.\n# Note: this crate uses the external crate `ureq` (HTTPS support for the generated requests shim).\n# Qantara itself stays std-only; only this generated crate carries the dependency.\n[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[dependencies]\nureq = {{ version = \"2\", default-features = false, features = [\"tls\"] }}\n",
+            crate_name
+        )
+    } else {
+        format!(
+            "# Generated by Qantara project mode. Do not edit by hand.\n[package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+            crate_name
+        )
+    };
     fs::write(out_dir.join("Cargo.toml"), cargo_toml)
         .map_err(|e| format!("cannot write Cargo.toml: {}", e))?;
 
     // report.json
     let root_label = dir.display().to_string();
+    let dependencies: Vec<String> = if uses_ureq {
+        vec!["ureq = { version = \"2\", default-features = false, features = [\"tls\"] }".to_string()]
+    } else {
+        Vec::new()
+    };
     let report = render_report(
         &root_label,
         &entries,
         &links,
+        &third_party,
+        &dependencies,
         converted,
         skipped,
         errors,
+        stubs,
         &by_lang,
     );
     fs::write(out_dir.join("report.json"), report)
@@ -1182,8 +1244,11 @@ pub fn build_project(
         out_dir: out_dir.to_path_buf(),
         files: entries,
         links,
+        third_party,
+        dependencies,
         converted,
         skipped,
         errors,
+        stubs,
     })
 }

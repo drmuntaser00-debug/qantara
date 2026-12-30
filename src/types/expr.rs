@@ -877,6 +877,17 @@ pub fn infer_ty(
                     "days" | "seconds" => Ok(Ty::Int),
                     _ => Err(format!("timedelta has no attribute '{}' in this subset", name)),
                 },
+                Ty::ReqResponse => match name.as_str() {
+                    "status_code" => Ok(Ty::Int),
+                    "text" | "content" => Ok(Ty::Str),
+                    "ok" => Ok(Ty::Bool),
+                    "headers" => Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))),
+                    _ => Err(format!("requests response has no attribute '{}' in this subset", name)),
+                },
+                Ty::ReqSession => match name.as_str() {
+                    "headers" => Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))),
+                    _ => Err(format!("requests Session has no attribute '{}' in this subset", name)),
+                },
                 _ => Err(format!("attribute '{}' is not supported on {:?}", name, t)),
             }
         }
@@ -1271,11 +1282,17 @@ pub(crate) fn method_call_ty(
             }
             "get" => {
                 no_kwargs(name, kwargs)?;
-                if args.len() != 2 {
-                    return Err("get() needs a key and a default value in this subset".to_string());
+                if args.is_empty() || args.len() > 2 {
+                    return Err("get() takes a key and an optional default value".to_string());
                 }
                 if arg(0)? != **k {
                     return Err("get() key type mismatch".to_string());
+                }
+                if args.len() == 1 {
+                    if !matches!(**v, Ty::Str | Ty::Int | Ty::Float | Ty::Bool) {
+                        return Err("get() with one argument needs a scalar value type; pass a default".to_string());
+                    }
+                    return Ok((**v).clone());
                 }
                 if arg(1)? != **v {
                     return Err("get() default value type mismatch".to_string());
@@ -1852,6 +1869,33 @@ pub(crate) fn method_call_ty(
                 Ok(Ty::Str)
             }
             _ => Err(format!("method '{}' is not supported on StringIO", name)),
+        },
+        Ty::ReqResponse => match name {
+            "json" => { no_kwargs(name, kwargs)?; need_args(name, args, 0)?; Ok(Ty::Json) }
+            "raise_for_status" => { no_kwargs(name, kwargs)?; need_args(name, args, 0)?; Ok(Ty::Unit) }
+            _ => Err(format!("method '{}' is not supported on a requests response", name)),
+        },
+        Ty::ReqSession => match name {
+            "get" | "post" | "put" | "delete" | "request" => super::stdlib::req_call_ty(name, args, kwargs, env, funcs, classes, modules),
+            _ => Err(format!("method '{}' is not supported on requests Session", name)),
+        },
+        Ty::RichConsole => match name {
+            "print" => Ok(Ty::Unit),
+            "rule" => {
+                if args.len() > 1 { return Err("Console.rule() takes at most one argument".to_string()); }
+                if args.len() == 1 && arg(0)? != Ty::Str { return Err("Console.rule() title must be a string".to_string()); }
+                Ok(Ty::Unit)
+            }
+            _ => Err(format!("method '{}' is not supported on rich Console", name)),
+        },
+        Ty::RichTable => match name {
+            "add_column" => {
+                if args.is_empty() { return Err("Table.add_column() needs at least one header".to_string()); }
+                for i in 0..args.len() { if arg(i)? != Ty::Str { return Err("Table.add_column() takes string headers".to_string()); } }
+                Ok(Ty::Unit)
+            }
+            "add_row" => Ok(Ty::Unit),
+            _ => Err(format!("method '{}' is not supported on rich Table", name)),
         },
         other => Err(format!("method '{}' is not supported on {:?}", name, other)),
     }
