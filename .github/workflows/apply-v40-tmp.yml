@@ -1,0 +1,29 @@
+name: apply-v40-tmp
+
+on:
+  push:
+    paths:
+      - '.github/workflows/apply-v40-tmp.yml'
+      - '.qpatch40.py'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch
+        run: python3 .qpatch40.py
+      - name: Commit and push
+        run: |
+          git config user.name "Muntaser"
+          git config user.email "drmuntaser00@icloud.com"
+          git add -A
+          if git diff --cached --quiet; then echo "nothing to commit"; exit 0; fi
+          git commit -m "${{ github.event.head_commit.message }}"
+          git push
