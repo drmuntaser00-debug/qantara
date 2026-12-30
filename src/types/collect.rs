@@ -89,6 +89,7 @@ fn scan_self_assigns(
 }
 
 pub(crate) struct RawClass {
+    is_dataclass: bool,
     name: String,
     base: Option<String>,
     init_params: Vec<String>,
@@ -142,6 +143,22 @@ pub(crate) fn collect_pattern_captures(
             }
         }
         _ => {}
+    }
+}
+
+fn merge_call_ty(a: &Ty, b: &Ty) -> Ty {
+    if a == b {
+        return a.clone();
+    }
+    if let Some(m) = merge_prim_or_qval(a, b) {
+        return m;
+    }
+    match (a, b) {
+        (Ty::Int, other) | (other, Ty::Int) => other.clone(),
+        (Ty::List(x), Ty::List(y)) => Ty::List(Box::new(merge_call_ty(x, y))),
+        (Ty::List(inner), other) if **inner == Ty::QVal => other.clone(),
+        (other, Ty::List(inner)) if **inner == Ty::QVal => other.clone(),
+        _ => a.clone(),
     }
 }
 
@@ -261,7 +278,7 @@ impl<'a> Scan<'a> {
                                 (None, x) => x,
                                 (Some(a), None) => Some(a),
                                 (Some(a), Some(b)) => {
-                                    Some(merge_prim_or_qval(&a, &b).unwrap_or(a))
+                                    Some(merge_call_ty(&a, &b))
                                 }
                             }
                         })
@@ -344,7 +361,7 @@ impl<'a> Scan<'a> {
                                 entry[i] = match entry[i].clone() {
                                     None => Some(t),
                                     Some(prev) => Some(
-                                        merge_prim_or_qval(&prev, &t).unwrap_or(prev),
+                                        merge_call_ty(&prev, &t),
                                     ),
                                 };
                             }
@@ -670,6 +687,7 @@ impl<'a> Scan<'a> {
 pub fn stmts_have_value_return(stmts: &[Stmt]) -> bool {
     for s in stmts {
         match s {
+            Stmt::Return(Some(Expr::None)) => {}
             Stmt::Return(Some(_)) => return true,
             Stmt::Return(None) => {}
             Stmt::If { body, orelse, .. } => {
@@ -1011,8 +1029,14 @@ pub(crate) fn scan_return_stmts(
                     match found.clone() {
                         None => *found = Some(t),
                         Some(prev) => {
-                            if prev != t && is_prim_or_qval(&prev) && is_prim_or_qval(&t) {
-                                *found = Some(Ty::QVal);
+                            if prev != t {
+                                if is_prim_or_qval(&prev) && is_prim_or_qval(&t) {
+                                    *found = Some(Ty::QVal);
+                                } else if matches!(&prev, Ty::List(inner) if **inner == Ty::QVal)
+                                    && matches!(&t, Ty::List(inner) if **inner != Ty::QVal)
+                                {
+                                    *found = Some(t);
+                                }
                             }
                         }
                     }
@@ -1074,6 +1098,10 @@ pub(crate) fn scan_return_stmts(
 }
 
 pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
+    collect_program_with_lenient(stmts, false)
+}
+
+pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<ProgramInfo, String> {
     // 1. Imports
     let mut modules = ModuleEnv::default();
     for s in stmts {
@@ -1106,7 +1134,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         name
                     ));
                 }
-                if stmts_have_yield(body) && stmts_have_value_return(body) {
+                if stmts_have_yield(body) && stmts_have_value_return(body) && !lenient {
                     return Err(format!(
                         "function '{}': return inside a generator is not supported",
                         name
@@ -1126,6 +1154,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
     let mut class_names: Vec<String> = Vec::new();
     for (cname, base, body, is_dc) in &raw_classes {
         let mut rc = RawClass {
+            is_dataclass: *is_dc,
             name: cname.clone(),
             base: base.clone(),
             init_params: Vec::new(),
@@ -1173,7 +1202,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         continue;
                     }
                     if *is_static {
-                        if stmts_have_yield(body) && stmts_have_value_return(body) {
+                        if stmts_have_yield(body) && stmts_have_value_return(body) && !lenient {
                             return Err(format!(
                                 "method '{}.{}': return inside a generator is not supported",
                                 cname, name
@@ -1206,6 +1235,19 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                                 || name == "__len__"
                                 || name == "__contains__"
                                 || name == "__hash__"
+                                || name == "__lt__"
+                                || name == "__le__"
+                                || name == "__gt__"
+                                || name == "__ge__"
+                                || name == "__ne__"
+                                || name == "__post_init__"
+                                || name == "__getattr__"
+                                || name == "__del__"
+                                || name == "__or__"
+                                || name == "__and__"
+                                || name == "__add__"
+                                || name == "__sub__"
+                                || name == "__mul__"
                                 || name == "__iter__"
                                 || name == "__next__"
                                 || name == "__bool__";
@@ -1272,7 +1314,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                                 cname, name
                             ));
                         }
-                        if stmts_have_yield(body) && stmts_have_value_return(body) {
+                        if stmts_have_yield(body) && stmts_have_value_return(body) && !lenient {
                             return Err(format!(
                                 "method '{}.{}': return inside a generator is not supported",
                                 cname, name
@@ -1293,6 +1335,16 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     }
                 }
                 Stmt::Pass => {}
+                Stmt::If { body: cbody, orelse, .. } => {
+                    for st2 in cbody.iter().chain(orelse.iter()) {
+                        if let Stmt::AnnAssign { name: fname, default: Some(d), .. } = st2 {
+                            rc.consts.push((fname.clone(), d.clone()));
+                        } else if let Stmt::Assign { name: kname, value } = st2 {
+                            rc.consts.push((kname.clone(), value.clone()));
+                        }
+                    }
+                }
+                Stmt::Try { .. } | Stmt::ExprStmt(_) | Stmt::Import { .. } | Stmt::FromImport { .. } => {}
                 Stmt::Assign { name: kname, value } => {
                     rc.consts.push((kname.clone(), value.clone()));
                 }
@@ -1390,12 +1442,19 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     let _ = is_exc;
                 }
                 if let Some(base_raw) = base_raw_opt {
+                let has_splat = super_args.iter().any(|a| {
+                    matches!(
+                        a,
+                        Expr::Call { name, .. }
+                            if name == "__qantara_kwargs_splat" || name == "__qantara_args_splat"
+                    )
+                });
                 let base_fixed = base_raw
                     .init_params
                     .len()
                     .saturating_sub(if base_raw.init_vararg.is_some() { 1 } else { 0 })
                     .saturating_sub(if base_raw.init_varkw.is_some() { 1 } else { 0 });
-                if super_args.len() > base_fixed {
+                if !has_splat && super_args.len() > base_fixed {
                     return Err(format!(
                         "class '{}': super().__init__() takes at most {} argument(s), got {}",
                         name,
@@ -1403,22 +1462,48 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                         super_args.len()
                     ));
                 }
+                let kwargs_name: Option<String> = raw
+                    .init_varkw
+                    .and_then(|vi| raw.init_params.get(vi).cloned());
                 let mut map: HashMap<String, Expr> = HashMap::new();
                 for (i, pn) in base_raw.init_params.iter().enumerate() {
                     if Some(i) == base_raw.init_vararg || Some(i) == base_raw.init_varkw {
                         continue;
                     }
-                    if let Some(a) = super_args.get(i) {
-                        map.insert(pn.clone(), substitute_expr(a, &HashMap::new()));
-                    } else if let Some(Some(d)) = base_raw.init_defaults.get(i) {
-                        map.insert(pn.clone(), def_val_to_expr(d));
-                    } else if base_raw.init_kwonly.get(i).copied().unwrap_or(false) {
-                        break;
+                    if !has_splat {
+                        if let Some(a) = super_args.get(i) {
+                            map.insert(pn.clone(), substitute_expr(a, &HashMap::new()));
+                        } else if let Some(Some(d)) = base_raw.init_defaults.get(i) {
+                            map.insert(pn.clone(), def_val_to_expr(d));
+                        } else if base_raw.init_kwonly.get(i).copied().unwrap_or(false) {
+                            break;
+                        } else {
+                            return Err(format!(
+                                "class '{}': super().__init__() is missing required argument '{}'",
+                                name, pn
+                            ));
+                        }
                     } else {
-                        return Err(format!(
-                            "class '{}': super().__init__() is missing required argument '{}'",
-                            name, pn
-                        ));
+                        if let Some(kw) = &kwargs_name {
+                            map.insert(
+                                pn.clone(),
+                                Expr::Call {
+                                    name: "__qantara_kwget".to_string(),
+                                    args: vec![
+                                        Expr::Name(kw.clone()),
+                                        Expr::Str(pn.clone()),
+                                    ],
+                                    kwargs: Vec::new(),
+                                },
+                            );
+                        } else if let Some(Some(d)) = base_raw.init_defaults.get(i) {
+                            map.insert(pn.clone(), def_val_to_expr(d));
+                        } else {
+                            return Err(format!(
+                                "class '{}': super().__init__() is missing required argument '{}'",
+                                name, pn
+                            ));
+                        }
                     }
                 }
                 for (f, init_e) in &base_raw.field_inits {
@@ -1431,7 +1516,8 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 }
                 }
             } else if let Some(bi) = &base_info {
-                if !bi.field_order.is_empty()
+                if !raw.is_dataclass
+                    && !bi.field_order.is_empty()
                     && bi
                         .field_order
                         .iter()
@@ -1483,14 +1569,39 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 consts.push((kname.clone(), kty, kexpr.clone()));
             }
         }
-        let init_params = if raw.init_own {
+        let init_params = if raw.init_own && raw.is_dataclass {
+            if let Some(bi) = &base_info {
+                let mut ps = bi.init_params.clone();
+                for p in &raw.init_params {
+                    if !ps.contains(p) {
+                        ps.push(p.clone());
+                    }
+                }
+                ps
+            } else {
+                raw.init_params.clone()
+            }
+        } else if raw.init_own {
             raw.init_params.clone()
         } else if let Some(bi) = &base_info {
             bi.init_params.clone()
         } else {
             Vec::new()
         };
-        let init_defaults = if raw.init_own {
+        let init_defaults = if raw.init_own && raw.is_dataclass {
+            if let Some(bi) = &base_info {
+                let mut ds = bi.init_defaults.clone();
+                for p in &raw.init_params {
+                    if !bi.init_params.contains(p) {
+                        let idx = raw.init_params.iter().position(|x| x == p).unwrap_or(0);
+                        ds.push(raw.init_defaults.get(idx).cloned().flatten());
+                    }
+                }
+                ds
+            } else {
+                raw.init_defaults.clone()
+            }
+        } else if raw.init_own {
             raw.init_defaults.clone()
         } else if let Some(bi) = &base_info {
             bi.init_defaults.clone()
@@ -1498,7 +1609,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
             Vec::new()
         };
         let init_vararg = if raw.init_own {
-            raw.init_vararg
+            raw.init_vararg.or_else(|| base_info.as_ref().and_then(|bi| bi.init_vararg.map(|v| v + base_info.as_ref().map(|b| b.init_params.len()).unwrap_or(0))))
         } else if let Some(bi) = &base_info {
             bi.init_vararg
         } else {
@@ -1511,7 +1622,20 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         } else {
             None
         };
-        let init_kwonly = if raw.init_own {
+        let init_kwonly = if raw.init_own && raw.is_dataclass {
+            if let Some(bi) = &base_info {
+                let mut ks = bi.init_kwonly.clone();
+                for p in &raw.init_params {
+                    if !bi.init_params.contains(p) {
+                        let idx = raw.init_params.iter().position(|x| x == p).unwrap_or(0);
+                        ks.push(raw.init_kwonly.get(idx).copied().unwrap_or(false));
+                    }
+                }
+                ks
+            } else {
+                raw.init_kwonly.clone()
+            }
+        } else if raw.init_own {
             raw.init_kwonly.clone()
         } else if let Some(bi) = &base_info {
             bi.init_kwonly.clone()
@@ -1667,18 +1791,22 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         for p in params.iter() {
             param_names.push(p.name.clone());
             kwonly.push(p.kwonly);
+            let annot_ty = p
+                .annot
+                .as_ref()
+                .and_then(|a| parse_annot_ty(a, &class_names));
             if p.varkw {
-                ptypes.push(Ty::Str);
+                ptypes.push(annot_ty.unwrap_or(Ty::Str));
                 defaults.push(None);
             } else if p.vararg {
-                ptypes.push(Ty::Int);
+                ptypes.push(annot_ty.unwrap_or(Ty::Int));
                 defaults.push(None);
             } else if let Some(d) = &p.default {
                 let dv = def_val_of(d)?;
-                ptypes.push(def_val_ty(&dv));
+                ptypes.push(annot_ty.unwrap_or_else(|| def_val_ty(&dv)));
                 defaults.push(Some(dv));
             } else {
-                ptypes.push(Ty::Int);
+                ptypes.push(annot_ty.unwrap_or(Ty::Int));
                 defaults.push(None);
             }
         }
@@ -1727,9 +1855,18 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                 kwonly: params.iter().map(|p| p.kwonly).collect(),
             });
             let mut ptypes = sig.params.clone();
+            let annot_flags: Vec<bool> = params
+                .iter()
+                .map(|p| {
+                    p.annot
+                        .as_ref()
+                        .and_then(|a| parse_annot_ty(a, &class_names))
+                        .is_some()
+                })
+                .collect();
             if let Some(tys) = scan.func_calls.get(name) {
                 for (i, t) in tys.iter().enumerate() {
-                    if i < ptypes.len() {
+                    if i < ptypes.len() && !annot_flags.get(i).copied().unwrap_or(false) {
                         if let Some(tt) = t {
                             ptypes[i] = tt.clone();
                         }
@@ -1890,7 +2027,11 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     .get(mname)
                     .map(|m| m.is_static)
                     .unwrap_or(false);
-                if mname == "__eq__" && ptypes.len() == 1 {
+                if matches!(
+                    mname.as_str(),
+                    "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__" | "__or__"
+                ) && ptypes.len() == 1
+                {
                     ptypes[0] = Ty::Class(cname.clone());
                 }
                 if let Some(vi) = def.varkw {
@@ -1930,7 +2071,10 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     menv.insert(n.clone(), pt);
                 }
                 let mut ret = infer_return(&def.body, &menv, &funcs_prev, &working, &modules);
-                if mname == "__eq__" {
+                if matches!(
+                    mname.as_str(),
+                    "__eq__" | "__ne__" | "__lt__" | "__le__" | "__gt__" | "__ge__"
+                ) {
                     ret = Ty::Bool;
                 }
                 let mutates = method_mutates(&def.body, cname, &working);
@@ -1980,6 +2124,103 @@ pub fn annotation_ty(annot: &str) -> Result<Ty, String> {
             "unsupported type annotation '{}' (supported: int, float, str, bool)",
             other
         )),
+    }
+}
+
+pub fn parse_annot_ty(annot: &str, class_names: &[String]) -> Option<Ty> {
+    let a = annot.trim();
+    if a.is_empty() {
+        return None;
+    }
+    if let Some(inner) = a.strip_prefix("list[").or_else(|| a.strip_prefix("List[")) {
+        if let Some(x) = inner.strip_suffix(']') {
+            let t = parse_annot_ty(x, class_names).unwrap_or(Ty::QVal);
+            return Some(Ty::List(Box::new(t)));
+        }
+    }
+    if a == "list" || a == "List" {
+        return None;
+    }
+    if let Some(inner) = a.strip_prefix("set[").or_else(|| a.strip_prefix("Set[")) {
+        if let Some(x) = inner.strip_suffix(']') {
+            if let Some(t) = parse_annot_ty(x, class_names) {
+                if !matches!(t, Ty::QVal) {
+                    return Some(Ty::Set(Box::new(t)));
+                }
+            }
+        }
+        return None;
+    }
+    if let Some(inner) = a.strip_prefix("dict[").or_else(|| a.strip_prefix("Dict[")) {
+        if let Some(x) = inner.strip_suffix(']') {
+            let mut depth = 0i32;
+            let mut split = None;
+            for (i, ch) in x.char_indices() {
+                match ch {
+                    '[' | '(' => depth += 1,
+                    ']' | ')' => depth -= 1,
+                    ',' if depth == 0 => {
+                        split = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(i) = split {
+                let k = parse_annot_ty(&x[..i], class_names).unwrap_or(Ty::QVal);
+                let v = parse_annot_ty(&x[i + 1..], class_names).unwrap_or(Ty::QVal);
+                let k = if matches!(k, Ty::QVal) { Ty::Str } else { k };
+                return Some(Ty::Dict(Box::new(k), Box::new(v)));
+            }
+        }
+        return None;
+    }
+    if a == "dict" || a == "Dict" {
+        return None;
+    }
+    if let Some(inner) = a.strip_prefix("tuple[").or_else(|| a.strip_prefix("Tuple[")) {
+        if let Some(x) = inner.strip_suffix(']') {
+            let mut parts: Vec<&str> = Vec::new();
+            let mut depth = 0i32;
+            let mut start = 0usize;
+            for (i, ch) in x.char_indices() {
+                match ch {
+                    '[' | '(' => depth += 1,
+                    ']' | ')' => depth -= 1,
+                    ',' if depth == 0 => {
+                        parts.push(&x[start..i]);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            parts.push(&x[start..]);
+            let mut ts = Vec::new();
+            for p in parts {
+                if p.trim().is_empty() {
+                    continue;
+                }
+                ts.push(parse_annot_ty(p, class_names)?);
+            }
+            if !ts.is_empty() {
+                return Some(Ty::Tuple(ts));
+            }
+        }
+        return None;
+    }
+    match a {
+        "int" => Some(Ty::Int),
+        "float" => Some(Ty::Float),
+        "str" => Some(Ty::Str),
+        "bool" => Some(Ty::Bool),
+        "Any" | "object" => Some(Ty::QVal),
+        other => {
+            if class_names.iter().any(|c| c == other) {
+                Some(Ty::Class(other.to_string()))
+            } else {
+                None
+            }
+        }
     }
 }
 

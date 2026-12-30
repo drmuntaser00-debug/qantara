@@ -122,6 +122,7 @@ fn enc_unop(op: UnOp) -> Json {
     s(match op {
         UnOp::Not => "not",
         UnOp::Neg => "neg",
+        UnOp::BitNot => "bitnot",
     })
 }
 
@@ -147,6 +148,7 @@ fn enc_param(p: &Param) -> Json {
         ("vararg", Json::Bool(p.vararg)),
         ("varkw", Json::Bool(p.varkw)),
         ("kwonly", Json::Bool(p.kwonly)),
+        ("annot", match &p.annot { Some(a) => Json::Str(a.clone()), None => Json::Null }),
     ])
 }
 
@@ -570,6 +572,7 @@ fn dec_unop(v: &Json) -> R<UnOp> {
     Ok(match v.as_str().unwrap_or("") {
         "not" => UnOp::Not,
         "neg" => UnOp::Neg,
+        "bitnot" => UnOp::BitNot,
         other => return Err(format!("bad unop '{}'", other)),
     })
 }
@@ -597,6 +600,7 @@ fn dec_param(v: &Json) -> R<Param> {
         vararg: gbool(v, "vararg")?,
         varkw: gbool(v, "varkw")?,
         kwonly: gbool(v, "kwonly")?,
+        annot: match v.get("annot") { Some(Json::Str(a)) => Some(a.clone()), _ => None },
     })
 }
 

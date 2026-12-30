@@ -595,6 +595,7 @@ pub fn expand_namedtuples(stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
                         vararg: false,
                         varkw: false,
                         kwonly: false,
+                        annot: None,
                     }];
                     let mut init_body: Vec<Stmt> = Vec::new();
                     for f in &fields {
@@ -604,6 +605,7 @@ pub fn expand_namedtuples(stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
                             vararg: false,
                             varkw: false,
                             kwonly: false,
+                            annot: None,
                         });
                         init_body.push(Stmt::AttrAssign {
                             obj: Expr::Name("self".to_string()),

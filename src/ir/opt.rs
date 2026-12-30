@@ -245,6 +245,7 @@ fn fold_str_repeat(out_ty: &Ty, l: &IrExpr, r: &IrExpr) -> Option<IrExpr> {
 
 fn fold_unary(out_ty: &Ty, op: UnOp, e: &IrExpr) -> Option<IrExpr> {
     match op {
+        UnOp::BitNot => None,
         UnOp::Not => {
             if *out_ty != Ty::Bool {
                 return None;

@@ -366,6 +366,10 @@ pub fn infer_ty(
                         Err("unary minus needs a number".to_string())
                     }
                 }
+                UnOp::BitNot => match t {
+                    Ty::Int | Ty::Bool => Ok(Ty::Int),
+                    _ => Err("~ needs an integer".to_string()),
+                },
             }
         }
         Expr::Compare { op, l, r } => match op {
@@ -458,7 +462,24 @@ pub fn infer_ty(
                         }
                     }
                     _ => {
-                        let ordered = (a.numeric() && b.numeric())
+                        let method = match op {
+                            CmpOp::Lt => "__lt__",
+                            CmpOp::Le => "__le__",
+                            CmpOp::Gt => "__gt__",
+                            CmpOp::Ge => "__ge__",
+                            _ => "",
+                        };
+                        let class_ordered = if let (Ty::Class(c1), Ty::Class(c2)) = (&a, &b) {
+                            c1 == c2
+                                && classes
+                                    .get(c1)
+                                    .map(|info| info.methods.contains_key(method))
+                                    .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        let ordered = class_ordered
+                            || (a.numeric() && b.numeric())
                             || (a == Ty::Str && b == Ty::Str)
                             || (a == Ty::Date && b == Ty::Date)
                             || (a == Ty::DateTime && b == Ty::DateTime)
@@ -477,7 +498,7 @@ pub fn infer_ty(
         },
         Expr::List(items) => {
             if items.is_empty() {
-                return Err("empty list literal is not supported yet (add at least one item)".to_string());
+                return Ok(Ty::List(Box::new(Ty::QVal)));
             }
             let mut elem: Option<Ty> = None;
             for item in items {
@@ -1985,6 +2006,62 @@ pub(crate) fn call_ty(
             "conditional expression branches have different types: {:?} and {:?}",
             a, b
         ));
+    }
+    if name == "__qantara_kwget" && kwargs.is_empty() && args.len() == 2 {
+        let dt = infer_ty(&args[0], env, funcs, classes, modules)?;
+        return match dt {
+            Ty::Dict(_, v) | Ty::DefaultDict(_, v) => Ok(*v),
+            _ => Err("keyword unpack needs a dict".to_string()),
+        };
+    }
+    if matches!(
+        name,
+        "__qantara_listcomp_chain" | "__qantara_dictcomp_chain" | "__qantara_setcomp_chain"
+    ) {
+        if !kwargs.is_empty() {
+            return Err("comprehension form is invalid".to_string());
+        }
+        let is_dict = name == "__qantara_dictcomp_chain";
+        let is_list = name == "__qantara_listcomp_chain";
+        let prefix = if is_dict { 2 } else { 1 };
+        if args.len() <= prefix || (args.len() - prefix) % 3 != 0 {
+            return Err("comprehension form is invalid".to_string());
+        }
+        let mut lenv = env.clone();
+        let mut i = prefix;
+        while i < args.len() {
+            let vars_s = match &args[i] {
+                Expr::Str(s) => s.clone(),
+                _ => return Err("comprehension variables form is invalid".to_string()),
+            };
+            let iter_e = &args[i + 1];
+            let cond_e = &args[i + 2];
+            let ity = infer_ty(iter_e, &lenv, funcs, classes, modules)?;
+            let et = elem_type_of_iter(&ity)
+                .ok_or_else(|| "comprehension needs an iterable".to_string())?;
+            bind_comp_vars(&mut lenv, &vars_s, &et)?;
+            let ct = infer_ty(cond_e, &lenv, funcs, classes, modules)?;
+            if ct == Ty::Unit {
+                return Err("comprehension condition has no value".to_string());
+            }
+            i += 3;
+        }
+        if is_dict {
+            let kt = infer_ty(&args[0], &lenv, funcs, classes, modules)?;
+            let vt = infer_ty(&args[1], &lenv, funcs, classes, modules)?;
+            if kt == Ty::Unit || vt == Ty::Unit {
+                return Err("comprehension expression has no value".to_string());
+            }
+            return Ok(Ty::Dict(Box::new(kt), Box::new(vt)));
+        }
+        let out = infer_ty(&args[0], &lenv, funcs, classes, modules)?;
+        if out == Ty::Unit {
+            return Err("comprehension expression has no value".to_string());
+        }
+        if is_list {
+            return Ok(Ty::List(Box::new(out)));
+        }
+        return Ok(Ty::Set(Box::new(out)));
     }
     if name == "__qantara_dictcomp" || name == "__qantara_setcomp" {
         if !kwargs.is_empty() {

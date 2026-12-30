@@ -541,7 +541,10 @@ impl<'a> Lowerer<'a> {
                 iter: self.lower_expr(iter),
                 body: body.iter().map(|x| self.lower_stmt(x)).collect(),
             },
-            Stmt::Return(opt) => IrStmt::Return(opt.as_ref().map(|e| self.lower_expr(e))),
+            Stmt::Return(opt) => IrStmt::Return(match opt {
+                Some(crate::ast::Expr::None) => None,
+                other => other.as_ref().map(|e| self.lower_expr(e)),
+            }),
             Stmt::Break => IrStmt::Break,
             Stmt::Continue => IrStmt::Continue,
             Stmt::Pass => IrStmt::Pass,
@@ -1276,6 +1279,7 @@ mod tests {
                         vararg: false,
                         varkw: false,
                         kwonly: false,
+                        annot: None,
                     }],
                     body: vec![Stmt::Return(Some(Expr::Bin {
                         op: BinOp::Mul,
@@ -1295,6 +1299,7 @@ mod tests {
                             vararg: false,
                             varkw: false,
                             kwonly: false,
+                            annot: None,
                         },
                         Param {
                             name: "x".to_string(),
@@ -1302,6 +1307,7 @@ mod tests {
                             vararg: false,
                             varkw: false,
                             kwonly: false,
+                            annot: None,
                         },
                     ],
                     body: vec![Stmt::AttrAssign {

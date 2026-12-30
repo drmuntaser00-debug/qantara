@@ -8,7 +8,7 @@ mod expr;
 mod stdlib;
 
 pub(crate) use classes::find_super_method;
-pub use collect::{annotation_ty, collect_program, parse_arg_spec, stmts_have_return, stmts_have_yield};
+pub use collect::{annotation_ty, collect_program, collect_program_with_lenient, parse_arg_spec, stmts_have_return, stmts_have_yield};
 pub use expr::{infer_ty, path_name};
 pub use stdlib::{is_builtin_exception, module_attr_ty, module_call_ty, SUPPORTED_MODULES, SUPPORTED_MODULES_TEXT};
 pub(crate) use classes::{method_mutates, method_param_spec, substitute_expr};
@@ -473,8 +473,10 @@ pub fn bind_call(
             }
         };
         let t = infer_ty(&e, env, funcs, classes, modules)?;
+        let empty_list = matches!(&e, Expr::List(items) if items.is_empty());
         let compatible = t == params[i]
-            || (params[i] == Ty::QVal && is_prim_or_qval(&t));
+            || (params[i] == Ty::QVal && is_prim_or_qval(&t))
+            || (empty_list && matches!(params[i], Ty::List(_)));
         if !compatible {
             return Err(format!(
                 "argument '{}' to {} has type {:?}, expected {:?}",
