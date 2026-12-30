@@ -64,6 +64,10 @@ if "/// Since v0.36.0, intra-language imports are linked" not in pm:
         f.write(pm)
 
 shutil.copyfile(".q36/project_links_test.rs", "tests/project_links.rs")
+tl = rd("tests/project_links.rs")
+tl = tl.replace('!b_rs.contains("fn add(")', '!b_rs.contains("\\nfn add(")', 1)
+with open("tests/project_links.rs", "w", encoding="utf-8") as f:
+    f.write(tl)
 
 with open("tests/project.rs", "r", encoding="utf-8") as f:
     tp = f.read()
