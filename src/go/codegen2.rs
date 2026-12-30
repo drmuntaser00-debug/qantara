@@ -178,7 +178,7 @@ impl Codegen {
                     }
                     return Ok(());
                 }
-                Err(self.err_at(st.line, st.col, "unsupported assignment form"))
+                return Err(self.err_at(st.line, st.col, "unsupported assignment form"));
             }
             StmtKind::IncDec { target, inc } => {
                 let (lcode, lty) = self.lvalue(target)?;
