@@ -1,4 +1,4 @@
-//! Hand-written lexer for the JavaScript subset (no external crates).
+//! Hand-written lexer for the JavaScript subset (no external crates, v0.25.0).
 //!
 //! Produces tokens with 1-based line and column so diagnostics can point at
 //! the exact place in the source. Template literals carry their `${...}`
@@ -67,7 +67,9 @@ pub enum Tok {
     Semi,
     Comma,
     Dot,
+    Ellipsis,
     Colon,
+    Question,
     Arrow,
     Eof,
 }
@@ -536,8 +538,17 @@ impl Lexer {
             ']' => Tok::RBracket,
             ';' => Tok::Semi,
             ',' => Tok::Comma,
-            '.' => Tok::Dot,
+            '.' => {
+                if self.peek() == '.' && self.peek_at(1) == '.' {
+                    self.bump();
+                    self.bump();
+                    Tok::Ellipsis
+                } else {
+                    Tok::Dot
+                }
+            }
             ':' => Tok::Colon,
+            '?' => Tok::Question,
             other => {
                 return self.fail(line, col, &format!("unexpected character '{}'", other));
             }
