@@ -1,5 +1,19 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.39.0 — المكتبات الخارجية: requests وrich وpygments وclick + `qantara verify` (2026-12-30)
+
+- **شيمات مكتبات خارجية في الـruntime المولّد** (`src/codegen/runtime3.rs`، تُختار حيًّا حسب الاستخدام):
+  - `requests`: `get/post/put/delete/request(url, headers=, params=, json=, data=, timeout=)` و`Session` (headers ثابتة بـ`headers.update(...)` و`headers[k]=v`) و`Response`: `status_code`، `text`، `content`، `headers`، `ok`، `json()`، `raise_for_status()`. HTTP/HTTPS عبر `ureq`.
+  - `rich`: `from rich import print`، `Console.print/rule`، `Table.add_column/add_row` برسم جدول نصي، `progress.track` (passthrough)، `Panel`، وإزالة وسوم markup بسيطة.
+  - `pygments`: `highlight(code, lexer, formatter)` بيرجع الكود زي ما هو، و`lexers`/`formatters` أنواع no-op.
+  - `click`: `@click.command/@click.option/@click.argument` (default/type=int|float|str|bool/`click.Choice`/is_flag/required) بتتحول لمحلل وسائط بـ`sys.argv`، و`click.echo` → `print`؛ غير المدعوم رفض واضح.
+  - `typing`/`typing_extensions`: `import typing` و`from typing import ...` والأنواع في التعليقات النوعية متجاهلة، و`typing.cast` و`TYPE_CHECKING` مدعومان.
+- **HTTPS والاعتماديات**: `Cargo.toml` المولّد (وضع المشروع و`--emit-dir`) يضيف سطر واحد `ureq = { version = "2", default-features = false, features = ["tls"] }` مع ملاحظة لما يُستخدم `requests`؛ قنطرة نفسها تبقى std-only بدون تبعيات.
+- **وضع lenient**: الاستيرادات الخارجية غير المعروفة بتتسجل في `report.json` تحت `"third_party"` بسبب `"third-party library not supported"` مع تحذير، وملخص على stderr بعدد الملفات اللي بقت stubs والتنبيه إن التشغيل هيفشل لو الكود ده اتنفذ.
+- **وضع المشروع**: مجلدات `docs/` و`examples/` و`scripts/` مستبعدة من الـentry، والـstubs مش بتتنادى في `src/main.rs`؛ `report.json` فيه `"dependencies"` و`"stubs"`.
+- **CLI**: أمر `qantara verify <file> [--expected <text>]` ظاهر في `--help` يشغّل التحقق (rustc + تشغيل + مقارنة python3/node/go) ويطبع ملخص JSON.
+- **اختبارات**: `tests/v039.rs` (8 اختبارات: typing، requests تحويل + Cargo.toml لـhttps + جولة HTTP محلية بسيرفر TcpListener، rich، pygments، click، lenient/project، verify).
+
 ## v0.38.0 — بايثون: تقريب الاختبار الحقيقي ehsan-social من 100% (2026-12-30)
 
 - **`__init__` المركّب**: `class` بقى يقبل جسم `__init__` كامل (شروط، نداءات، تحقق، حسابات) ويتحوّل لميثود `__q_init` مع إعادة السمات كما هي؛ `super().__init__()` بدون أب متجاهل في المدى المدعوم.

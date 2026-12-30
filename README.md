@@ -4,13 +4,29 @@
 
 ## الحالة
 
-نسخة v0.38.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.39.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
 3. **Go (نطاق معلن) → Rust** (من v0.28.0، وموسّعة في v0.29.0، في `src/go/`): lexer وparser وAST وcodegen مكتوبين من الصفر، وبما إن Go ذات أنواع ثابتة فالكود المولّد يستخدم **أنواع Rust حقيقية** (`int -> i64`، `string -> String`، `[]T -> Vec<T>`، `map[K]V -> HashMap`، `struct` → struct)، ومساعدات طباعة `GoStr` تطبع الشرائح والمصفوفات بنفس شكل Go (`[1 2 3]`). ومن v0.29.0 بيدعم قيم الرجوع المتعددة و`error` و`defer` ومكتبات إضافية.
 
 الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن تصريفه بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`. الاختيار بين الواجهات تلقائي من الامتداد: `.js`/`.mjs` → JavaScript، `.ts`/`.mts` → TypeScript، `.go` → Go، وأي حاجة تانية (`.py`) → Python، ويمكن تجبر اللغة بـ `--lang js|ts|go|py`.
+
+## المكتبات الخارجية المدعومة (v0.39.0)
+
+| المكتبة | المدعوم |
+|---|---|
+| `requests` | `get/post/put/delete/request(url, headers=, params=, json=, data=, timeout=)`، `Session` (headers ثابتة بـ`update` و`headers[k]=v`)، و`Response`: `status_code`، `text`، `content`، `headers`، `ok`، `json()`، `raise_for_status()` |
+| `rich` | `from rich import print`، `Console.print/rule`، `Table` (`add_column`/`add_row`) برسم جدول نصي، `progress.track` (passthrough)، `Panel` |
+| `pygments` | `highlight(code, lexer, formatter)` بيرجع الكود زي ما هو؛ `lexers` و`formatters` no-op |
+| `click` | `@click.command()`، `@click.option(...)` (default/type=int|float|str|bool/`click.Choice`/is_flag/required)، `@click.argument(...)`، `click.echo` → `print` |
+| `typing` / `typing_extensions` | `import typing` و`from typing import ...` (الأنواع في التعليقات النوعية متجاهلة)، `typing.cast`، `TYPE_CHECKING` |
+
+**ملاحظة HTTPS والاعتماديات**: `requests` بيشتغل على HTTP وHTTPS عبر مكتبة `ureq`، فلما البرنامج المولّد يستخدم `requests` بيتضاف لـ`Cargo.toml` المولّد سطر واحد:
+
+`ureq = { version = "2", default-features = false, features = ["tls"] }`
+
+قنطرة نفسها تفضل std-only بدون أي تبعيات؛ الاعتمادية الوحيدة بتبقى في المشروع المولّد لما يحتاج HTTPS. `response.headers` خريطة `HashMap<String,String>` بأسماء الحروف صغيرة حسب ما رجّعها السيرفر.
 
 ## بنية المشروع
 
@@ -423,6 +439,13 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.39.0
+
+- دعم مكتبات خارجية شائعة: `requests` (HTTP/HTTPS + Session)، `rich` (print/Console/Table/progress/Panel)، `pygments` (highlight passthrough)، `click` (command/option/argument/echo/Choice)، و`typing`.
+- أمر `qantara verify <file>` يستدعي التحقق (rustc + تشغيل + مقارنة python3/node/go) ويطبع JSON.
+- وضع المشروع: `docs/` و`examples/` و`scripts/` مش بتتنادى كـentry، والـstubs مش بتشتغل في `src/main.rs`؛ وتحذير واضح بعدد الملفات اللي بقت stubs في `--lenient` مع تسجيل الاستيرادات الخارجية غير المدعومة في `report.json`.
+- `Cargo.toml` المولّد يضيف اعتمادية `ureq` (مع ملاحظة) فقط لما يُستخدم `requests`.
 
 ## ما الجديد في v0.38.0
 
