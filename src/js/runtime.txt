@@ -1,0 +1,792 @@
+#[derive(Clone, Debug)]
+enum JsVal {
+    Undef,
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsVal>),
+    Obj(Vec<(String, JsVal)>),
+}
+
+fn js_num_to_str(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_string();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity".to_string() } else { "-Infinity".to_string() };
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    if n.fract() == 0.0 && n.abs() < 1e21 {
+        return format!("{}", n);
+    }
+    if n.abs() >= 1e21 || n.abs() < 1e-6 {
+        let s = format!("{:e}", n);
+        if let Some(pos) = s.find('e') {
+            let m = &s[..pos];
+            let exp = &s[pos + 1..];
+            if exp.starts_with('-') {
+                return format!("{}e{}", m, exp);
+            }
+            return format!("{}e+{}", m, exp);
+        }
+        return s;
+    }
+    format!("{}", n)
+}
+
+fn js_num(v: &JsVal) -> f64 {
+    match v {
+        JsVal::Num(n) => *n,
+        JsVal::Bool(b) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        JsVal::Null => 0.0,
+        JsVal::Undef => f64::NAN,
+        JsVal::Str(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                0.0
+            } else {
+                t.parse::<f64>().unwrap_or(f64::NAN)
+            }
+        }
+        _ => f64::NAN,
+    }
+}
+
+fn js_truthy(v: &JsVal) -> bool {
+    match v {
+        JsVal::Undef => false,
+        JsVal::Null => false,
+        JsVal::Bool(b) => *b,
+        JsVal::Num(n) => *n != 0.0 && !n.is_nan(),
+        JsVal::Str(s) => !s.is_empty(),
+        _ => true,
+    }
+}
+
+fn js_str(v: &JsVal) -> String {
+    match v {
+        JsVal::Undef => "undefined".to_string(),
+        JsVal::Null => "null".to_string(),
+        JsVal::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
+        JsVal::Num(n) => js_num_to_str(*n),
+        JsVal::Str(s) => s.clone(),
+        JsVal::Arr(a) => {
+            let mut parts: Vec<String> = Vec::new();
+            for x in a {
+                match x {
+                    JsVal::Undef | JsVal::Null => parts.push(String::new()),
+                    _ => parts.push(js_str(x)),
+                }
+            }
+            parts.join(",")
+        }
+        JsVal::Obj(_) => "[object Object]".to_string(),
+    }
+}
+
+fn js_quote(s: &str) -> String {
+    let mut out = String::new();
+    out.push('\'');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn js_key_fmt(k: &str) -> String {
+    let mut ok = !k.is_empty();
+    let mut first = true;
+    for c in k.chars() {
+        if first {
+            if !(c.is_ascii_alphabetic() || c == '_' || c == '$') {
+                ok = false;
+            }
+            first = false;
+        } else if !(c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+            ok = false;
+        }
+    }
+    if ok {
+        k.to_string()
+    } else {
+        js_quote(k)
+    }
+}
+
+fn js_inspect(v: &JsVal, depth: usize) -> String {
+    match v {
+        JsVal::Undef => "undefined".to_string(),
+        JsVal::Null => "null".to_string(),
+        JsVal::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
+        JsVal::Num(n) => js_num_to_str(*n),
+        JsVal::Str(s) => js_quote(s),
+        JsVal::Arr(a) => {
+            if a.is_empty() {
+                return "[]".to_string();
+            }
+            if depth > 2 {
+                return "[Array]".to_string();
+            }
+            let mut parts: Vec<String> = Vec::new();
+            for x in a {
+                parts.push(js_inspect(x, depth + 1));
+            }
+            format!("[ {} ]", parts.join(", "))
+        }
+        JsVal::Obj(m) => {
+            if m.is_empty() {
+                return "{}".to_string();
+            }
+            if depth > 2 {
+                return "[Object]".to_string();
+            }
+            let mut parts: Vec<String> = Vec::new();
+            for (k, x) in m {
+                parts.push(format!("{}: {}", js_key_fmt(k), js_inspect(x, depth + 1)));
+            }
+            format!("{{ {} }}", parts.join(", "))
+        }
+    }
+}
+
+fn js_log(args: &[JsVal]) -> JsVal {
+    let mut parts: Vec<String> = Vec::new();
+    for v in args {
+        match v {
+            JsVal::Str(s) => parts.push(s.clone()),
+            _ => parts.push(js_inspect(v, 0)),
+        }
+    }
+    println!("{}", parts.join(" "));
+    JsVal::Undef
+}
+
+fn js_add(a: &JsVal, b: &JsVal) -> JsVal {
+    match (a, b) {
+        (JsVal::Str(_), _) | (_, JsVal::Str(_)) => {
+            JsVal::Str(format!("{}{}", js_str(a), js_str(b)))
+        }
+        _ => JsVal::Num(js_num(a) + js_num(b)),
+    }
+}
+
+fn js_strict_eq(a: &JsVal, b: &JsVal) -> bool {
+    match (a, b) {
+        (JsVal::Undef, JsVal::Undef) => true,
+        (JsVal::Null, JsVal::Null) => true,
+        (JsVal::Bool(x), JsVal::Bool(y)) => x == y,
+        (JsVal::Num(x), JsVal::Num(y)) => x == y,
+        (JsVal::Str(x), JsVal::Str(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn js_loose_eq(a: &JsVal, b: &JsVal) -> bool {
+    match (a, b) {
+        (JsVal::Undef, JsVal::Undef)
+        | (JsVal::Undef, JsVal::Null)
+        | (JsVal::Null, JsVal::Undef)
+        | (JsVal::Null, JsVal::Null) => true,
+        (JsVal::Bool(_), _) | (_, JsVal::Bool(_)) => js_num(a) == js_num(b),
+        (JsVal::Num(_), JsVal::Str(_)) | (JsVal::Str(_), JsVal::Num(_)) => js_num(a) == js_num(b),
+        _ => js_strict_eq(a, b),
+    }
+}
+
+fn js_cmp(a: &JsVal, b: &JsVal) -> Option<std::cmp::Ordering> {
+    match (a, b) {
+        (JsVal::Str(x), JsVal::Str(y)) => Some(x.cmp(y)),
+        _ => {
+            let x = js_num(a);
+            let y = js_num(b);
+            if x.is_nan() || y.is_nan() {
+                None
+            } else {
+                x.partial_cmp(&y)
+            }
+        }
+    }
+}
+
+fn js_lt(a: &JsVal, b: &JsVal) -> bool {
+    matches!(js_cmp(a, b), Some(std::cmp::Ordering::Less))
+}
+
+fn js_le(a: &JsVal, b: &JsVal) -> bool {
+    matches!(
+        js_cmp(a, b),
+        Some(std::cmp::Ordering::Less) | Some(std::cmp::Ordering::Equal)
+    )
+}
+
+fn js_gt(a: &JsVal, b: &JsVal) -> bool {
+    matches!(js_cmp(a, b), Some(std::cmp::Ordering::Greater))
+}
+
+fn js_ge(a: &JsVal, b: &JsVal) -> bool {
+    matches!(
+        js_cmp(a, b),
+        Some(std::cmp::Ordering::Greater) | Some(std::cmp::Ordering::Equal)
+    )
+}
+
+fn js_prop_key(k: &JsVal) -> String {
+    match k {
+        JsVal::Str(s) => s.clone(),
+        JsVal::Num(n) => js_num_to_str(*n),
+        JsVal::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
+        JsVal::Null => "null".to_string(),
+        JsVal::Undef => "undefined".to_string(),
+        _ => js_str(k),
+    }
+}
+
+fn js_get(obj: &JsVal, key: &JsVal) -> JsVal {
+    match obj {
+        JsVal::Arr(a) => {
+            if let JsVal::Str(s) = key {
+                if s.as_str() == "length" {
+                    return JsVal::Num(a.len() as f64);
+                }
+                if let Ok(i) = s.parse::<usize>() {
+                    return a.get(i).cloned().unwrap_or(JsVal::Undef);
+                }
+                return JsVal::Undef;
+            }
+            let n = js_num(key);
+            if n.is_nan() || n < 0.0 {
+                return JsVal::Undef;
+            }
+            a.get(n as usize).cloned().unwrap_or(JsVal::Undef)
+        }
+        JsVal::Obj(m) => {
+            let k = js_prop_key(key);
+            for (kk, vv) in m {
+                if kk == &k {
+                    return vv.clone();
+                }
+            }
+            JsVal::Undef
+        }
+        JsVal::Str(s) => {
+            let chars: Vec<char> = s.chars().collect();
+            if let JsVal::Str(k) = key {
+                if k.as_str() == "length" {
+                    return JsVal::Num(chars.len() as f64);
+                }
+                if let Ok(i) = k.parse::<usize>() {
+                    return chars
+                        .get(i)
+                        .map(|c| JsVal::Str(c.to_string()))
+                        .unwrap_or(JsVal::Undef);
+                }
+                return JsVal::Undef;
+            }
+            let n = js_num(key);
+            if n.is_nan() || n < 0.0 || n.fract() != 0.0 {
+                return JsVal::Undef;
+            }
+            chars
+                .get(n as usize)
+                .map(|c| JsVal::Str(c.to_string()))
+                .unwrap_or(JsVal::Undef)
+        }
+        _ => JsVal::Undef,
+    }
+}
+
+fn js_set_member(obj: &mut JsVal, key: &JsVal, val: JsVal) {
+    match obj {
+        JsVal::Arr(a) => {
+            let n = js_num(key);
+            if n.is_nan() || n < 0.0 || n.fract() != 0.0 {
+                return;
+            }
+            let idx = n as usize;
+            while a.len() <= idx {
+                a.push(JsVal::Undef);
+            }
+            a[idx] = val;
+        }
+        JsVal::Obj(m) => {
+            let k = js_prop_key(key);
+            let mut found = false;
+            for item in m.iter_mut() {
+                if item.0 == k {
+                    item.1 = val.clone();
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                m.push((k, val));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn js_arg(args: &[JsVal], i: usize) -> JsVal {
+    args.get(i).cloned().unwrap_or(JsVal::Undef)
+}
+
+fn js_index_of_chars(chars: &[char], from: f64, default_start: f64) -> usize {
+    let len = chars.len() as f64;
+    let mut v = if from.is_nan() { default_start } else { from };
+    if v < 0.0 {
+        v = len + v;
+    }
+    if v < 0.0 {
+        v = 0.0;
+    }
+    if v > len {
+        v = len;
+    }
+    v.trunc() as usize
+}
+
+fn js_str_method(s: &str, name: &str, args: &[JsVal]) -> JsVal {
+    let chars: Vec<char> = s.chars().collect();
+    match name {
+        "toUpperCase" => JsVal::Str(s.to_uppercase()),
+        "toLowerCase" => JsVal::Str(s.to_lowercase()),
+        "trim" => JsVal::Str(s.trim().to_string()),
+        "trimStart" => JsVal::Str(s.trim_start().to_string()),
+        "trimEnd" => JsVal::Str(s.trim_end().to_string()),
+        "charAt" => {
+            let i = js_num(&js_arg(args, 0));
+            if i.is_nan() || i < 0.0 {
+                JsVal::Str(String::new())
+            } else {
+                chars
+                    .get(i as usize)
+                    .map(|c| JsVal::Str(c.to_string()))
+                    .unwrap_or(JsVal::Str(String::new()))
+            }
+        }
+        "charCodeAt" => {
+            let i = js_num(&js_arg(args, 0));
+            if i.is_nan() || i < 0.0 {
+                JsVal::Num(f64::NAN)
+            } else {
+                chars
+                    .get(i as usize)
+                    .map(|c| JsVal::Num(*c as u32 as f64))
+                    .unwrap_or(JsVal::Num(f64::NAN))
+            }
+        }
+        "indexOf" => {
+            let needle = js_str(&js_arg(args, 0));
+            let start = if args.len() > 1 {
+                js_index_of_chars(&chars, js_num(&js_arg(args, 1)), 0.0)
+            } else {
+                0
+            };
+            if start > chars.len() {
+                return JsVal::Num(-1.0);
+            }
+            let tail: String = chars[start..].iter().collect();
+            match tail.find(&needle) {
+                Some(byte_idx) => {
+                    let prefix_chars = tail[..byte_idx].chars().count();
+                    JsVal::Num((start + prefix_chars) as f64)
+                }
+                None => JsVal::Num(-1.0),
+            }
+        }
+        "includes" => {
+            let needle = js_str(&js_arg(args, 0));
+            JsVal::Bool(s.contains(needle.as_str()))
+        }
+        "startsWith" => {
+            let needle = js_str(&js_arg(args, 0));
+            JsVal::Bool(s.starts_with(needle.as_str()))
+        }
+        "endsWith" => {
+            let needle = js_str(&js_arg(args, 0));
+            JsVal::Bool(s.ends_with(needle.as_str()))
+        }
+        "slice" => {
+            let len = chars.len() as f64;
+            let a = js_index_of_chars(&chars, js_num(&js_arg(args, 0)), 0.0);
+            let b = if args.len() > 1 && !matches!(args.get(1), Some(JsVal::Undef)) {
+                js_index_of_chars(&chars, js_num(&js_arg(args, 1)), len)
+            } else {
+                chars.len()
+            };
+            if a >= b {
+                JsVal::Str(String::new())
+            } else {
+                JsVal::Str(chars[a..b].iter().collect())
+            }
+        }
+        "substring" => {
+            let len = chars.len() as f64;
+            let mut a = js_num(&js_arg(args, 0));
+            if a.is_nan() {
+                a = 0.0;
+            }
+            let mut b = if args.len() > 1 && !matches!(args.get(1), Some(JsVal::Undef)) {
+                js_num(&js_arg(args, 1))
+            } else {
+                len
+            };
+            if b.is_nan() {
+                b = 0.0;
+            }
+            if a < 0.0 {
+                a = 0.0;
+            }
+            if b < 0.0 {
+                b = 0.0;
+            }
+            if a > len {
+                a = len;
+            }
+            if b > len {
+                b = len;
+            }
+            let mut ia = a.trunc() as usize;
+            let mut ib = b.trunc() as usize;
+            if ia > ib {
+                let t = ia;
+                ia = ib;
+                ib = t;
+            }
+            JsVal::Str(chars[ia..ib].iter().collect())
+        }
+        "split" => {
+            let sep = js_arg(args, 0);
+            if matches!(sep, JsVal::Undef) {
+                return JsVal::Arr(vec![JsVal::Str(s.to_string())]);
+            }
+            let sep_s = js_str(&sep);
+            if sep_s.is_empty() {
+                return JsVal::Arr(
+                    chars
+                        .iter()
+                        .map(|c| JsVal::Str(c.to_string()))
+                        .collect(),
+                );
+            }
+            JsVal::Arr(
+                s.split(sep_s.as_str())
+                    .map(|p| JsVal::Str(p.to_string()))
+                    .collect(),
+            )
+        }
+        "repeat" => {
+            let n = js_num(&js_arg(args, 0));
+            if n.is_nan() || n < 0.0 {
+                return JsVal::Str(String::new());
+            }
+            JsVal::Str(s.repeat(n as usize))
+        }
+        "concat" => {
+            let mut out = s.to_string();
+            for a in args {
+                out.push_str(&js_str(a));
+            }
+            JsVal::Str(out)
+        }
+        "replace" => {
+            let from = js_str(&js_arg(args, 0));
+            let to = js_str(&js_arg(args, 1));
+            JsVal::Str(s.replacen(from.as_str(), to.as_str(), 1))
+        }
+        "toString" => JsVal::Str(s.to_string()),
+        _ => JsVal::Undef,
+    }
+}
+
+fn js_arr_method(a: &mut Vec<JsVal>, name: &str, args: &[JsVal]) -> JsVal {
+    match name {
+        "push" => {
+            for v in args {
+                a.push(v.clone());
+            }
+            JsVal::Num(a.len() as f64)
+        }
+        "pop" => a.pop().unwrap_or(JsVal::Undef),
+        "shift" => {
+            if a.is_empty() {
+                JsVal::Undef
+            } else {
+                a.remove(0)
+            }
+        }
+        "unshift" => {
+            let mut i = 0;
+            for v in args {
+                a.insert(i, v.clone());
+                i += 1;
+            }
+            JsVal::Num(a.len() as f64)
+        }
+        "join" => {
+            let sep = if args.is_empty() || matches!(args.get(0), Some(JsVal::Undef)) {
+                ",".to_string()
+            } else {
+                js_str(&js_arg(args, 0))
+            };
+            let mut parts: Vec<String> = Vec::new();
+            for x in a.iter() {
+                match x {
+                    JsVal::Undef | JsVal::Null => parts.push(String::new()),
+                    _ => parts.push(js_str(x)),
+                }
+            }
+            JsVal::Str(parts.join(&sep))
+        }
+        "indexOf" => {
+            let target = js_arg(args, 0);
+            let mut res = -1.0;
+            for (i, x) in a.iter().enumerate() {
+                if js_strict_eq(x, &target) {
+                    res = i as f64;
+                    break;
+                }
+            }
+            JsVal::Num(res)
+        }
+        "includes" => {
+            let target = js_arg(args, 0);
+            JsVal::Bool(a.iter().any(|x| js_strict_eq(x, &target)))
+        }
+        "slice" => {
+            let len = a.len() as f64;
+            let mut sa = js_num(&js_arg(args, 0));
+            if sa.is_nan() {
+                sa = 0.0;
+            }
+            let mut sb = if args.len() > 1 && !matches!(args.get(1), Some(JsVal::Undef)) {
+                js_num(&js_arg(args, 1))
+            } else {
+                len
+            };
+            if sb.is_nan() {
+                sb = 0.0;
+            }
+            let mut ia = if sa < 0.0 { len + sa } else { sa };
+            let mut ib = if sb < 0.0 { len + sb } else { sb };
+            if ia < 0.0 {
+                ia = 0.0;
+            }
+            if ib < 0.0 {
+                ib = 0.0;
+            }
+            if ia > len {
+                ia = len;
+            }
+            if ib > len {
+                ib = len;
+            }
+            let x = ia.trunc() as usize;
+            let y = ib.trunc() as usize;
+            if x >= y {
+                JsVal::Arr(Vec::new())
+            } else {
+                JsVal::Arr(a[x..y].to_vec())
+            }
+        }
+        "reverse" => {
+            a.reverse();
+            JsVal::Arr(a.clone())
+        }
+        "sort" => {
+            a.sort_by(|x, y| js_str(x).cmp(&js_str(y)));
+            JsVal::Arr(a.clone())
+        }
+        "concat" => {
+            let mut out = a.clone();
+            for v in args {
+                match v {
+                    JsVal::Arr(other) => out.extend(other.iter().cloned()),
+                    other => out.push(other.clone()),
+                }
+            }
+            JsVal::Arr(out)
+        }
+        "toString" => JsVal::Str(js_str(&JsVal::Arr(a.clone()))),
+        _ => JsVal::Undef,
+    }
+}
+
+fn js_obj_method(m: &mut Vec<(String, JsVal)>, name: &str, args: &[JsVal]) -> JsVal {
+    match name {
+        "hasOwnProperty" => {
+            let k = js_prop_key(&js_arg(args, 0));
+            JsVal::Bool(m.iter().any(|(kk, _)| kk == &k))
+        }
+        "toString" => JsVal::Str("[object Object]".to_string()),
+        _ => JsVal::Undef,
+    }
+}
+
+fn js_method(recv: &mut JsVal, name: &str, args: &[JsVal]) -> JsVal {
+    match recv {
+        JsVal::Str(s) => js_str_method(s.as_str(), name, args),
+        JsVal::Arr(a) => js_arr_method(a, name, args),
+        JsVal::Obj(m) => js_obj_method(m, name, args),
+        other => {
+            if name == "toString" {
+                JsVal::Str(js_str(&*other))
+            } else {
+                JsVal::Undef
+            }
+        }
+    }
+}
+
+fn js_math(name: &str, args: &[JsVal]) -> JsVal {
+    let x = js_num(&js_arg(args, 0));
+    let y = js_num(&js_arg(args, 1));
+    match name {
+        "floor" => JsVal::Num(x.floor()),
+        "ceil" => JsVal::Num(x.ceil()),
+        "round" => {
+            if x.is_nan() || x.is_infinite() {
+                JsVal::Num(x)
+            } else {
+                JsVal::Num((x + 0.5).floor())
+            }
+        }
+        "trunc" => JsVal::Num(x.trunc()),
+        "abs" => JsVal::Num(x.abs()),
+        "sign" => JsVal::Num(if x.is_nan() {
+            f64::NAN
+        } else if x > 0.0 {
+            1.0
+        } else if x < 0.0 {
+            -1.0
+        } else {
+            x
+        }),
+        "sqrt" => JsVal::Num(x.sqrt()),
+        "pow" => JsVal::Num(x.powf(y)),
+        "min" => {
+            let mut m = f64::INFINITY;
+            for v in args {
+                let n = js_num(v);
+                if n.is_nan() {
+                    return JsVal::Num(f64::NAN);
+                }
+                if n < m {
+                    m = n;
+                }
+            }
+            JsVal::Num(m)
+        }
+        "max" => {
+            let mut m = f64::NEG_INFINITY;
+            for v in args {
+                let n = js_num(v);
+                if n.is_nan() {
+                    return JsVal::Num(f64::NAN);
+                }
+                if n > m {
+                    m = n;
+                }
+            }
+            JsVal::Num(m)
+        }
+        _ => JsVal::Undef,
+    }
+}
+
+fn js_parse_int(args: &[JsVal]) -> JsVal {
+    let s = js_str(&js_arg(args, 0));
+    let t = s.trim();
+    let mut digits = String::new();
+    let mut rest = t;
+    if let Some(r) = rest.strip_prefix('+') {
+        rest = r;
+    } else if let Some(r) = rest.strip_prefix('-') {
+        digits.push('-');
+        rest = r;
+    }
+    for c in rest.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            break;
+        }
+    }
+    let body = digits.trim_start_matches('-');
+    if body.is_empty() {
+        return JsVal::Num(f64::NAN);
+    }
+    match digits.parse::<f64>() {
+        Ok(n) => JsVal::Num(n),
+        Err(_) => JsVal::Num(f64::NAN),
+    }
+}
+
+fn js_parse_float(args: &[JsVal]) -> JsVal {
+    let s = js_str(&js_arg(args, 0));
+    let t = s.trim();
+    let bytes = t.as_bytes();
+    let mut i = 0usize;
+    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+        i += 1;
+    }
+    let mut seen_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+        seen_digit = true;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+            seen_digit = true;
+        }
+    }
+    if seen_digit && i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        let save = i;
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let start_exp = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start_exp {
+            i = save;
+        }
+    }
+    if !seen_digit {
+        return JsVal::Num(f64::NAN);
+    }
+    match t[..i].parse::<f64>() {
+        Ok(n) => JsVal::Num(n),
+        Err(_) => JsVal::Num(f64::NAN),
+    }
+}
+
+fn js_iter(v: &JsVal) -> Vec<JsVal> {
+    match v {
+        JsVal::Arr(a) => a.clone(),
+        JsVal::Str(s) => s.chars().map(|c| JsVal::Str(c.to_string())).collect(),
+        _ => Vec::new(),
+    }
+}
+
