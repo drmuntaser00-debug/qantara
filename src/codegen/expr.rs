@@ -396,7 +396,9 @@ impl Gen {
             Expr::Tuple(items) => {
                 let mut parts = Vec::new();
                 for it in items {
-                    parts.push(self.gen_expr(it)?);
+                    let t = self.expr_ty(it)?;
+                    let code = self.gen_expr(it)?;
+                    parts.push(self.copy_val(&t, code));
                 }
                 if parts.is_empty() {
                     Ok("()".to_string())

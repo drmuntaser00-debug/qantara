@@ -135,7 +135,7 @@ impl Gen {
                         }
                     })
                     .collect();
-                self.line(&format!("fn {}({}) -> {} {{", f.name, ps.join(", "), sig.ret.rust()));
+                self.line(&format!("fn {}({}) -> {} {{", rust_ident(&f.name), ps.join(", "), sig.ret.rust()));
                 let saved_env = std::mem::take(&mut self.env);
                 let saved_decl = std::mem::take(&mut self.declared);
                 let old_ret = self.cur_ret.clone();

@@ -14,6 +14,8 @@ impl Gen {
             ("math", "pi") => Ok("std::f64::consts::PI".to_string()),
             ("math", "e") => Ok("std::f64::consts::E".to_string()),
             ("math", "tau") => Ok("std::f64::consts::TAU".to_string()),
+            ("math", "inf") => Ok("f64::INFINITY".to_string()),
+            ("math", "nan") => Ok("f64::NAN".to_string()),
             ("sys", "argv") => Ok("__qargv()".to_string()),
             ("sys", "version") => Ok("String::from(\"3.12.0\")".to_string()),
             ("os.path", "sep") | ("os.path", "pathsep") => {

@@ -21,7 +21,7 @@ impl Gen {
                 let parts = self.gen_args_typed(args, &rest)?;
                 let mut all = pd.bound.clone();
                 all.extend(parts);
-                return Ok(format!("{}({})", pd.fname, all.join(", ")));
+                return Ok(format!("{}({})", rust_ident(&pd.fname), all.join(", ")));
             }
         }
         if let Some((module, symbol)) = self.modules.symbols.get(name).cloned() {
@@ -482,7 +482,7 @@ impl Gen {
                         &self.modules,
                     )?;
                     let parts = self.gen_bound(&sig.params, &bound)?;
-                    Ok(format!("{}({})", name, parts.join(", ")))
+                    Ok(format!("{}({})", rust_ident(name), parts.join(", ")))
                 }
                 None => Err(format!("unknown function '{}'", name)),
             },
@@ -512,7 +512,7 @@ impl Gen {
             }
             Expr::Name(fname) => {
                 if self.funcs.contains_key(fname) {
-                    Ok(format!("{}({})", fname, arg))
+                    Ok(format!("{}({})", rust_ident(fname), arg))
                 } else {
                     match fname.as_str() {
                         "len" => {

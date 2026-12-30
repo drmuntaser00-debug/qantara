@@ -416,7 +416,7 @@ impl Gen {
                 ps.push(format!("mut {}: {}", pn, t.rust()));
             }
         }
-        self.line(&format!("fn {}({}) -> {} {{", emit_name, ps.join(", "), mi.ret.rust()));
+        self.line(&format!("fn {}({}) -> {} {{", rust_ident(emit_name), ps.join(", "), mi.ret.rust()));
         self.indent += 1;
         let saved_env = std::mem::take(&mut self.env);
         let saved_decl = std::mem::take(&mut self.declared);
@@ -640,7 +640,7 @@ impl Gen {
         );
         self.line(&format!(
             "fn {}({}) -> {} {{",
-            name,
+            rust_ident(name),
             ps.join(", "),
             sig.ret.rust()
         ));
@@ -728,12 +728,13 @@ impl Gen {
             ps.push(self_param.to_string());
         }
         for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
+            let pn = safe_param_name(n);
             if Some(i) == mi.def.vararg {
-                ps.push(format!("mut {}: Vec<{}>", n, t.rust()));
+                ps.push(format!("mut {}: Vec<{}>", pn, t.rust()));
             } else if Some(i) == mi.def.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", n, t.rust()));
+                ps.push(format!("mut {}: HashMap<String, {}>", pn, t.rust()));
             } else {
-                ps.push(format!("mut {}: {}", n, t.rust()));
+                ps.push(format!("mut {}: {}", pn, t.rust()));
             }
         }
         let msg = format!(
@@ -742,7 +743,7 @@ impl Gen {
         );
         self.line(&format!(
             "fn {}({}) -> {} {{",
-            emit_name,
+            rust_ident(emit_name),
             ps.join(", "),
             mi.ret.rust()
         ));

@@ -38,6 +38,16 @@ pub(crate) fn safe_param_name(n: &str) -> String {
     }
 }
 
+pub(crate) fn rust_ident(n: &str) -> String {
+    if is_rust_keyword_ident(n)
+        && !matches!(n, "self" | "Self" | "super" | "crate" | "true" | "false")
+    {
+        format!("r#{}", n)
+    } else {
+        n.to_string()
+    }
+}
+
 fn strip_unsupported_defaults(stmts: &mut [Stmt]) {
     fn fix_params(params: &mut [crate::ast::Param]) {
         for p in params.iter_mut() {

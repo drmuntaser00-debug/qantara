@@ -144,7 +144,7 @@ pub fn is_builtin_exception(name: &str) -> bool {
 
 pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
     match (module, symbol) {
-        ("math", "pi") | ("math", "e") | ("math", "tau") => Ok(Ty::Float),
+        ("math", "pi") | ("math", "e") | ("math", "tau") | ("math", "inf") | ("math", "nan") => Ok(Ty::Float),
         ("sys", "argv") => Ok(Ty::List(Box::new(Ty::Str))),
         ("sys", "version") => Ok(Ty::Str),
         ("sys", "stderr") => Ok(Ty::Stderr),

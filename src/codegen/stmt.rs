@@ -373,6 +373,11 @@ impl Gen {
                 Ok(())
             }
             Stmt::FuncDef { name, params, body, is_lru_cache, .. } => {
+                for p in params {
+                    if is_rust_keyword_ident(&p.name) {
+                        return Err(format!("parameter '{}' is a Rust keyword", p.name));
+                    }
+                }
                 let sig = self
                     .funcs
                     .get(name)
@@ -432,7 +437,7 @@ impl Gen {
                 } else {
                     name.clone()
                 };
-                self.line(&format!("fn {}({}) -> {} {{", emit_name, ps.join(", "), sig.ret.rust()));
+                self.line(&format!("fn {}({}) -> {} {{", rust_ident(&emit_name), ps.join(", "), sig.ret.rust()));
                 let saved_env = std::mem::take(&mut self.env);
                 let saved_decl = std::mem::take(&mut self.declared);
                 let old_ret = self.cur_ret.clone();
@@ -514,7 +519,7 @@ impl Gen {
                     let cache_name = format!("__QCACHE_{}", name);
                     self.line(&format!(
                         "fn {}({}) -> {} {{",
-                        name,
+                        rust_ident(name),
                         ps_plain.join(", "),
                         sig.ret.rust()
                     ));
