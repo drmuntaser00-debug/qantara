@@ -1,0 +1,237 @@
+diff --git a/src/codegen/runtime.rs b/src/codegen/runtime.rs
+--- a/src/codegen/runtime.rs
++++ b/src/codegen/runtime.rs
+@@ -1177,19 +1177,37 @@
+     }
+ }
+ 
+-fn qre_class_match(neg: bool, ranges: &[(char, char)], c: char) -> bool {
++fn qre_lower(c: char) -> char {
++    if c.is_ascii_uppercase() { ((c as u8) + 32) as char } else { c }
++}
++
++fn qre_class_match(neg: bool, ranges: &[(char, char)], c: char, ci: bool) -> bool {
+     let mut hit = false;
+     for (a, b) in ranges {
+         if c >= *a && c <= *b { hit = true; break; }
+     }
++    if !hit && ci {
++        let alt = if c.is_ascii_lowercase() {
++            c.to_ascii_uppercase()
++        } else if c.is_ascii_uppercase() {
++            c.to_ascii_lowercase()
++        } else {
++            c
++        };
++        if alt != c {
++            for (a, b) in ranges {
++                if alt >= *a && alt <= *b { hit = true; break; }
++            }
++        }
++    }
+     if neg { !hit } else { hit }
+ }
+ 
+-fn qre_ends(node: &QReNode, cs: &[char], pos: usize) -> Vec<usize> {
++fn qre_ends(node: &QReNode, cs: &[char], pos: usize, ci: bool) -> Vec<usize> {
+     match node {
+-        QReNode::Lit(c) => if pos < cs.len() && cs[pos] == *c { vec![pos + 1] } else { Vec::new() },
++        QReNode::Lit(c) => if pos < cs.len() && (cs[pos] == *c || (ci && qre_lower(cs[pos]) == qre_lower(*c))) { vec![pos + 1] } else { Vec::new() },
+         QReNode::Any => if pos < cs.len() && cs[pos] != '\n' { vec![pos + 1] } else { Vec::new() },
+-        QReNode::Class(neg, ranges) => if pos < cs.len() && qre_class_match(*neg, ranges, cs[pos]) { vec![pos + 1] } else { Vec::new() },
++        QReNode::Class(neg, ranges) => if pos < cs.len() && qre_class_match(*neg, ranges, cs[pos], ci) { vec![pos + 1] } else { Vec::new() },
+         QReNode::Start => if pos == 0 { vec![pos] } else { Vec::new() },
+         QReNode::End => if pos == cs.len() { vec![pos] } else { Vec::new() },
+         QReNode::Seq(items) => {
+@@ -1197,7 +1215,7 @@
+             for it in items {
+                 let mut next = Vec::new();
+                 for p in positions {
+-                    for e in qre_ends(it, cs, p) {
++                    for e in qre_ends(it, cs, p, ci) {
+                         if !next.contains(&e) { next.push(e); }
+                     }
+                 }
+@@ -1209,13 +1227,13 @@
+         QReNode::Alt(alts) => {
+             let mut out = Vec::new();
+             for a in alts {
+-                for e in qre_ends(a, cs, pos) {
++                for e in qre_ends(a, cs, pos, ci) {
+                     if !out.contains(&e) { out.push(e); }
+                 }
+             }
+             out
+         }
+-        QReNode::Group(_, inner) => qre_ends(inner, cs, pos),
++        QReNode::Group(_, inner) => qre_ends(inner, cs, pos, ci),
+         QReNode::Repeat(inner, min, max) => {
+             let mut out: Vec<usize> = Vec::new();
+             let mut frontier = vec![pos];
+@@ -1227,7 +1245,7 @@
+                 }
+                 let mut next = Vec::new();
+                 for p in &frontier {
+-                    for e in qre_ends(inner, cs, *p) {
++                    for e in qre_ends(inner, cs, *p, ci) {
+                         if !next.contains(&e) { next.push(e); }
+                     }
+                 }
+@@ -1249,7 +1267,7 @@
+ 
+ fn qre_find_at(node: &QReNode, cs: &[char], start: usize) -> Option<(usize, usize)> {
+     if start > cs.len() { return None; }
+-    let ends = qre_ends(node, cs, start);
++    let ends = qre_ends(node, cs, start, false);
+     if ends.is_empty() { return None; }
+     let end = *ends.iter().max().unwrap();
+     Some((start, end))
+@@ -1269,22 +1287,22 @@
+     QMatch { matched: true, start: start as i64, text: cs[start..end].iter().collect(), groups }
+ }
+ 
+-fn qre_ends_caps(node: &QReNode, cs: &[char], pos: usize, caps: &Vec<Option<(usize, usize)>>) -> Vec<(usize, Vec<Option<(usize, usize)>>)> {
++fn qre_ends_caps(node: &QReNode, cs: &[char], pos: usize, caps: &Vec<Option<(usize, usize)>>, ci: bool) -> Vec<(usize, Vec<Option<(usize, usize)>>)> {
+     match node {
+         QReNode::Lit(c) => {
+-            if pos < cs.len() && cs[pos] == *c { vec![(pos + 1, caps.clone())] } else { Vec::new() }
++            if pos < cs.len() && (cs[pos] == *c || (ci && qre_lower(cs[pos]) == qre_lower(*c))) { vec![(pos + 1, caps.clone())] } else { Vec::new() }
+         }
+         QReNode::Any => {
+             if pos < cs.len() && cs[pos] != '\n' { vec![(pos + 1, caps.clone())] } else { Vec::new() }
+         }
+         QReNode::Class(neg, ranges) => {
+-            if pos < cs.len() && qre_class_match(*neg, ranges, cs[pos]) { vec![(pos + 1, caps.clone())] } else { Vec::new() }
++            if pos < cs.len() && qre_class_match(*neg, ranges, cs[pos], ci) { vec![(pos + 1, caps.clone())] } else { Vec::new() }
+         }
+         QReNode::Start => { if pos == 0 { vec![(pos, caps.clone())] } else { Vec::new() } }
+         QReNode::End => { if pos == cs.len() { vec![(pos, caps.clone())] } else { Vec::new() } }
+         QReNode::Group(idx, inner) => {
+             let mut out = Vec::new();
+-            for (e, mut c) in qre_ends_caps(inner, cs, pos, caps) {
++            for (e, mut c) in qre_ends_caps(inner, cs, pos, caps, ci) {
+                 if *idx >= 1 && *idx <= c.len() {
+                     c[*idx - 1] = Some((pos, e));
+                 }
+@@ -1297,7 +1315,7 @@
+             for it in items {
+                 let mut next: Vec<(usize, Vec<Option<(usize, usize)>>)> = Vec::new();
+                 for (p, c) in states {
+-                    for (e, c2) in qre_ends_caps(it, cs, p, &c) {
++                    for (e, c2) in qre_ends_caps(it, cs, p, &c, ci) {
+                         if !next.iter().any(|(ee, cc)| *ee == e && *cc == c2) {
+                             next.push((e, c2));
+                         }
+@@ -1313,7 +1331,7 @@
+         QReNode::Alt(alts) => {
+             let mut out: Vec<(usize, Vec<Option<(usize, usize)>>)> = Vec::new();
+             for a in alts {
+-                for (e, c) in qre_ends_caps(a, cs, pos, caps) {
++                for (e, c) in qre_ends_caps(a, cs, pos, caps, ci) {
+                     if !out.iter().any(|(ee, cc)| *ee == e && *cc == c) {
+                         out.push((e, c));
+                     }
+@@ -1331,7 +1349,7 @@
+                 if let Some(mx) = max { if count >= *mx { break; } }
+                 let mut next: Vec<(usize, Vec<Option<(usize, usize)>>)> = Vec::new();
+                 for (p, c) in &frontier {
+-                    for (e, c2) in qre_ends_caps(inner, cs, *p, c) {
++                    for (e, c2) in qre_ends_caps(inner, cs, *p, c, ci) {
+                         if !next.iter().any(|(ee, cc)| *ee == e && *cc == c2) {
+                             next.push((e, c2));
+                         }
+@@ -1358,10 +1376,10 @@
+     }
+ }
+ 
+-fn qre_find_caps_at(ast: &QReNode, cs: &[char], start: usize, ngroups: usize) -> Option<(usize, Vec<Option<(usize, usize)>>)> {
++fn qre_find_caps_at(ast: &QReNode, cs: &[char], start: usize, ngroups: usize, ci: bool) -> Option<(usize, Vec<Option<(usize, usize)>>)> {
+     if start > cs.len() { return None; }
+     let caps: Vec<Option<(usize, usize)>> = vec![None; ngroups];
+-    let ends = qre_ends_caps(ast, cs, start, &caps);
++    let ends = qre_ends_caps(ast, cs, start, &caps, ci);
+     if ends.is_empty() { return None; }
+     let mut best = 0usize;
+     for i in 1..ends.len() {
+@@ -1376,27 +1394,59 @@
+     (ast, p.groups)
+ }
+ 
+-fn __qre_search(pat: &str, text: &str) -> QMatch {
++fn __qre_search_f(pat: &str, text: &str, ci: bool) -> QMatch {
+     let (ast, ng) = qre_parse(pat);
+     let cs: Vec<char> = text.chars().collect();
+     for start in 0..=cs.len() {
+-        if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng) {
++        if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng, ci) {
+             return qre_build_match(&cs, start, e, &caps);
+         }
+     }
+     QMatch { matched: false, start: -1, text: String::new(), groups: Vec::new() }
+ }
+ 
+-fn __qre_match_start(pat: &str, text: &str) -> QMatch {
++fn __qre_search(pat: &str, text: &str) -> QMatch {
++    __qre_search_f(pat, text, false)
++}
++
++fn __qre_match_start_f(pat: &str, text: &str, ci: bool) -> QMatch {
+     let (ast, ng) = qre_parse(pat);
+     let cs: Vec<char> = text.chars().collect();
+-    if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, 0, ng) {
++    if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, 0, ng, ci) {
+         qre_build_match(&cs, 0, e, &caps)
+     } else {
+         QMatch { matched: false, start: -1, text: String::new(), groups: Vec::new() }
+     }
+ }
+ 
++fn __qre_match_start(pat: &str, text: &str) -> QMatch {
++    __qre_match_start_f(pat, text, false)
++}
++
++fn __qre_fullmatch_f(pat: &str, text: &str, ci: bool) -> QMatch {
++    let (ast, ng) = qre_parse(pat);
++    let cs: Vec<char> = text.chars().collect();
++    if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, 0, ng, ci) {
++        if e == cs.len() {
++            return qre_build_match(&cs, 0, e, &caps);
++        }
++    }
++    QMatch { matched: false, start: -1, text: String::new(), groups: Vec::new() }
++}
++
++fn __qre_escape(text: &str) -> String {
++    let mut out = String::new();
++    for c in text.chars() {
++        if c.is_ascii_alphanumeric() || c == '_' {
++            out.push(c);
++        } else {
++            out.push('\\');
++            out.push(c);
++        }
++    }
++    out
++}
++
+ fn __qre_findall(pat: &str, text: &str) -> Vec<String> {
+     let (ast, ng) = qre_parse(pat);
+     let cs: Vec<char> = text.chars().collect();
+@@ -1405,7 +1455,7 @@
+     while pos <= cs.len() {
+         let mut found = None;
+         for start in pos..=cs.len() {
+-            if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng) {
++            if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng, false) {
+                 found = Some((start, e, caps));
+                 break;
+             }
+@@ -1430,7 +1480,7 @@
+     while pos <= cs.len() {
+         let mut found = None;
+         for start in pos..=cs.len() {
+-            if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng) {
++            if let Some((e, caps)) = qre_find_caps_at(&ast, &cs, start, ng, false) {
+                 found = Some((start, e, caps));
+                 break;
+             }
