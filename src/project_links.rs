@@ -52,6 +52,8 @@ pub struct PyFilePlan {
     pub new_source: Option<String>,
     /// Top-level generated Rust `fn` names to delete (synthetic stubs).
     pub delete_fns: Vec<String>,
+    pub delete_classes: Vec<String>,
+    pub class_imports: Vec<(String, String)>,
     /// (call token, replacement path) pairs, e.g. ("add", "crate::py::a::add").
     pub call_rewrites: Vec<(String, String)>,
     pub links: Vec<LinkEntry>,
@@ -1128,6 +1130,86 @@ struct PyModule {
     fn_order: Vec<String>,
     classes: HashSet<String>,
     consts: HashSet<String>,
+    class_src: HashMap<String, String>,
+    const_vals: HashMap<String, String>,
+    rust_classes: HashSet<String>,
+}
+
+
+fn extract_class_source(source: &str, cname: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut idx = None;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if line.len() - t.len() == 0 {
+            if t.starts_with(&format!("class {}(", cname))
+                || t.starts_with(&format!("class {}:", cname))
+            {
+                idx = Some(i);
+                break;
+            }
+        }
+    }
+    let start = idx?;
+    let mut i = start;
+    let mut out: Vec<String> = Vec::new();
+    let mut dec = i;
+    while dec > 0 {
+        let prev = lines[dec - 1].trim();
+        if prev.is_empty() {
+            break;
+        }
+        if prev.starts_with('@') {
+            dec -= 1;
+        } else {
+            break;
+        }
+    }
+    for k in dec..i {
+        out.push(lines[k].to_string());
+    }
+    let mut had_body = false;
+    while i < lines.len() {
+        let line = lines[i];
+        if i != start {
+            let t = line.trim_start();
+            if !line.is_empty() && line.len() - t.len() == 0 {
+                break;
+            }
+            if !t.is_empty() {
+                had_body = true;
+            }
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    if !had_body {
+        return None;
+    }
+    Some(out.join("\n"))
+}
+
+fn py_lit_source(e: &crate::ast::Expr) -> Option<String> {
+    use crate::ast::Expr;
+    Some(match e {
+        Expr::Int(v) => v.to_string(),
+        Expr::Float(v) => format!("{:?}", v),
+        Expr::Str(s) => format!("{:?}", s),
+        Expr::Bool(b) => if *b { "True".to_string() } else { "False".to_string() },
+        Expr::None => "None".to_string(),
+        Expr::Unary { op: crate::ast::UnOp::Neg, e } => format!("-{}", py_lit_source(e)?),
+        Expr::List(items) => {
+            let mut ps = Vec::new();
+            for it in items { ps.push(py_lit_source(it)?); }
+            format!("[{}]", ps.join(", "))
+        }
+        Expr::Tuple(items) => {
+            let mut ps = Vec::new();
+            for it in items { ps.push(py_lit_source(it)?); }
+            format!("({})", ps.join(", "))
+        }
+        _ => return None,
+    })
 }
 
 fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
@@ -1198,8 +1280,30 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                     }
                     Stmt::ClassDef { name, .. } => {
                         m.classes.insert(name.clone());
+                        if let Some(src) = extract_class_source(&inp.source, name) {
+                            m.class_src.insert(name.clone(), src);
+                        }
+                        let rn = rust_ident_for(name);
+                        if rust.contains(&format!("struct {} {{", rn))
+                            || rust.contains(&format!("struct {} {{}}", rn))
+                            || rust.contains(&format!("struct {} {{ ", rn))
+                        {
+                            m.rust_classes.insert(name.clone());
+                        }
                     }
-                    Stmt::Assign { name, .. } | Stmt::AnnAssign { name, .. } => {
+                    Stmt::Assign { name, value } => {
+                        m.consts.insert(name.clone());
+                        if let Some(v) = py_lit_source(value) {
+                            m.const_vals.insert(name.clone(), v);
+                        }
+                    }
+                    Stmt::AnnAssign { name, default: Some(value), .. } => {
+                        m.consts.insert(name.clone());
+                        if let Some(v) = py_lit_source(value) {
+                            m.const_vals.insert(name.clone(), v);
+                        }
+                    }
+                    Stmt::AnnAssign { name, .. } => {
                         m.consts.insert(name.clone());
                     }
                     _ => {}
@@ -1284,6 +1388,7 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
             }
         }
         let mut stubs_src = String::new();
+        let mut pre_stubs = String::new();
         let mut direct_done: HashSet<String> = HashSet::new();
         let mut attr_done: HashSet<String> = HashSet::new();
         let mut cross_strip: HashSet<String> = HashSet::new();
@@ -1514,21 +1619,65 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                                         );
                                     }
                                 } else if target.classes.contains(n) {
-                                    stub_link(
-                                        &mut plan,
-                                        &inp.rel,
-                                        &target.rel,
-                                        n,
-                                        "class linking is not supported yet",
-                                    );
+                                    let mut linked = false;
+                                    if local == *n && target.rust_classes.contains(n) {
+                                        if let Some(csrc) = target.class_src.get(n) {
+                                            stubs_src.push_str("\n\n");
+                                            stubs_src.push_str(csrc);
+                                            stubs_src.push_str("\n");
+                                            let rust_cls = rust_ident_for(n);
+                                            plan.delete_classes.push(rust_cls.clone());
+                                            plan.class_imports.push((
+                                                rust_cls.clone(),
+                                                format!("crate::{}::{}", target.full, rust_cls),
+                                            ));
+                                            direct_done.insert(local.clone());
+                                            plan.links.push(LinkEntry {
+                                                from_file: inp.rel.clone(),
+                                                to_file: target.rel.clone(),
+                                                symbol: n.clone(),
+                                                status: "linked".to_string(),
+                                                reason: None,
+                                                from_lang: "py".to_string(),
+                                                to_lang: "py".to_string(),
+                                            });
+                                            linked = true;
+                                        }
+                                    }
+                                    if !linked {
+                                        stub_link(
+                                            &mut plan,
+                                            &inp.rel,
+                                            &target.rel,
+                                            n,
+                                            "class linking is not supported yet",
+                                        );
+                                    }
                                 } else if target.consts.contains(n) {
-                                    stub_link(
-                                        &mut plan,
-                                        &inp.rel,
-                                        &target.rel,
-                                        n,
-                                        "constant linking is not supported yet",
-                                    );
+                                    let mut linked = false;
+                                    if let Some(v) = target.const_vals.get(n) {
+                                        pre_stubs.push_str(&format!("{} = {}\n", local, v));
+                                        direct_done.insert(local.clone());
+                                        plan.links.push(LinkEntry {
+                                            from_file: inp.rel.clone(),
+                                            to_file: target.rel.clone(),
+                                            symbol: n.clone(),
+                                            status: "linked".to_string(),
+                                            reason: None,
+                                            from_lang: "py".to_string(),
+                                            to_lang: "py".to_string(),
+                                        });
+                                        linked = true;
+                                    }
+                                    if !linked {
+                                        stub_link(
+                                            &mut plan,
+                                            &inp.rel,
+                                            &target.rel,
+                                            n,
+                                            "constant linking is not supported yet",
+                                        );
+                                    }
                                 } else {
                                     let why =
                                         format!("symbol '{}' not found in module", n);
@@ -1657,12 +1806,15 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                 _ => {}
             }
         }
-        if !stubs_src.is_empty() || !cross_strip.is_empty() {
+        if !stubs_src.is_empty() || !cross_strip.is_empty() || !pre_stubs.is_empty() {
             let mut src = if cross_strip.is_empty() {
                 inp.source.clone()
             } else {
                 strip_python_import_lines(&inp.source, &cross_strip)
             };
+            if !pre_stubs.is_empty() {
+                src = format!("{}{}", pre_stubs, src);
+            }
             if !src.ends_with('\n') {
                 src.push('\n');
             }
@@ -1769,15 +1921,166 @@ fn make_top_fns_pub(rust: &str) -> String {
 /// Post-process a converted Python module according to its link plan: delete
 /// synthetic stub functions, rewrite linked calls to fully qualified paths,
 /// and make top-level functions public so other modules can call them.
+fn delete_top_class(s: &str, name: &str) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..4 {
+        let lines: Vec<&str> = cur.split_inclusive('\n').collect();
+        let n1 = format!("struct {} {{", name);
+        let n2 = format!("struct {} {{}}", name);
+        let n3 = format!("impl {} {{", name);
+        let mut out = String::with_capacity(cur.len());
+        let mut i = 0usize;
+        let mut changed = false;
+        while i < lines.len() {
+            let t = lines[i].trim_start();
+            if t.starts_with(&n1) || t.starts_with(&n2) || t.starts_with(&n3) || t.starts_with(&format!("impl {} {{}}", name)) {
+                changed = true;
+                let mut depth = 0i32;
+                let mut started = false;
+                let mut j = i;
+                while j < lines.len() {
+                    for ch in lines[j].chars() {
+                        if ch == '{' { depth += 1; started = true; }
+                        else if ch == '}' { depth -= 1; }
+                    }
+                    j += 1;
+                    if started && depth <= 0 { break; }
+                }
+                i = j;
+                continue;
+            }
+            out.push_str(lines[i]);
+            i += 1;
+        }
+        if !changed {
+            return out;
+        }
+        cur = out;
+    }
+    cur
+}
+
+fn make_classes_pub(rust: &str) -> String {
+    let mut out = String::with_capacity(rust.len() + 128);
+    let mut in_inherent = false;
+    let mut impl_depth = 0i32;
+    for line in rust.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let indent_len = line.len() - trimmed.len();
+        let starts_impl = trimmed.starts_with("impl ") || trimmed.starts_with("impl<");
+        if starts_impl && !trimmed.contains(" for ") {
+            in_inherent = true;
+            impl_depth = 0;
+        } else if starts_impl {
+            in_inherent = false;
+            impl_depth = 0;
+        } else if trimmed.starts_with("trait ") {
+            in_inherent = false;
+            impl_depth = 0;
+        }
+        if in_inherent {
+            for ch in trimmed.chars() {
+                if ch == '{' { impl_depth += 1; }
+                else if ch == '}' { impl_depth -= 1; }
+            }
+        }
+        if trimmed.starts_with("struct ") {
+            if let Some(brace) = trimmed.find('{') {
+                let after = &trimmed[brace + 1..];
+                if let Some(close) = after.rfind('}') {
+                    let fields = &after[..close];
+                    let mut new_fields = String::new();
+                    if !fields.trim().is_empty() {
+                        let mut depth = 0i32;
+                        let mut part_start = 0usize;
+                        let mut parts: Vec<&str> = Vec::new();
+                        for (i, ch) in fields.char_indices() {
+                            match ch {
+                                '(' | '[' | '<' => depth += 1,
+                                ')' | ']' | '>' => depth -= 1,
+                                ',' if depth == 0 => {
+                                    parts.push(&fields[part_start..i]);
+                                    part_start = i + 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        parts.push(&fields[part_start..]);
+                        let mut fp: Vec<String> = Vec::new();
+                        for p in parts {
+                            let t = p.trim();
+                            if t.is_empty() { continue; }
+                            if t.starts_with("pub ") { fp.push(t.to_string()); }
+                            else { fp.push(format!("pub {}", t)); }
+                        }
+                        new_fields = fp.join(", ");
+                    }
+                    for _ in 0..indent_len { out.push(' '); }
+                    out.push_str("pub ");
+                    out.push_str(&trimmed[..brace + 1]);
+                    out.push(' ');
+                    out.push_str(&new_fields);
+                    out.push_str(" }");
+                    if line.ends_with('\n') { out.push('\n'); }
+                    continue;
+                }
+            }
+            for _ in 0..indent_len { out.push(' '); }
+            out.push_str("pub ");
+            out.push_str(trimmed);
+            continue;
+        }
+        if in_inherent && indent_len > 0 && trimmed.starts_with("fn ") {
+            for _ in 0..indent_len { out.push(' '); }
+            out.push_str("pub ");
+            out.push_str(trimmed);
+        } else {
+            out.push_str(line);
+        }
+        if in_inherent && impl_depth <= 0 && trimmed.contains('}') {
+            in_inherent = false;
+        }
+    }
+    out
+}
+
+fn inject_use(rust: &str, uses: &[String]) -> String {
+    if uses.is_empty() {
+        return rust.to_string();
+    }
+    let mut prefix = String::new();
+    for u in uses {
+        prefix.push_str("use ");
+        prefix.push_str(u);
+        prefix.push_str(";\n");
+    }
+    if rust.starts_with("#![") {
+        if let Some(nl) = rust.find('\n') {
+            let mut out = String::new();
+            out.push_str(&rust[..=nl]);
+            out.push_str(&prefix);
+            out.push_str(&rust[nl + 1..]);
+            return out;
+        }
+    }
+    format!("{}{}", prefix, rust)
+}
+
 pub fn apply_python_plan(rust: &str, plan: &PyFilePlan) -> String {
     let mut s = rust.to_string();
     for f in &plan.delete_fns {
         s = delete_top_fn(&s, f);
     }
+    for c in &plan.delete_classes {
+        s = delete_top_class(&s, c);
+    }
     for (tok, repl) in &plan.call_rewrites {
         s = replace_call_token(&s, tok, repl);
     }
-    make_top_fns_pub(&s)
+    let s = make_top_fns_pub(&s);
+    let s = make_classes_pub(&s);
+    let uses: Vec<String> = plan.class_imports.iter().map(|(_, path)| path.clone()).collect();
+    inject_use(&s, &uses)
 }
 
 /// Topological order of module paths: dependencies before dependents.

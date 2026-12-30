@@ -227,7 +227,7 @@ fn rename_expr(e: &mut Expr, map: &HashMap<String, String>, call_target: Option<
         Expr::Bin { l, r, .. } | Expr::BoolOp { l, r, .. } | Expr::Compare { l, r, .. } => { rename_expr(l, map, call_target); rename_expr(r, map, call_target); }
         Expr::Unary { e, .. } => rename_expr(e, map, call_target),
         Expr::Call { name, args, kwargs } => {
-            if let Some((target, caps)) = call_target { if name == target { for c in caps { args.push(Expr::Name(c.clone())); } } }
+            if let Some((target, caps)) = call_target { if name == target { for c in caps.iter().rev() { args.insert(0, Expr::Name(c.clone())); } } }
             for a in args.iter_mut() { rename_expr(a, map, call_target); }
             for (_, v) in kwargs.iter_mut() { rename_expr(v, map, call_target); }
         }
@@ -315,8 +315,8 @@ fn lift_body_with_outer(
                 let cap_param_names: Vec<String> = cap_params.iter().map(|p| p.name.clone()).collect();
                 rename_stmts(&mut new_fbody, &rename_map, Some((name.as_str(), cap_param_names.as_slice())));
             }
-            let mut all_params = params.clone();
-            all_params.extend(cap_params);
+            let mut all_params = cap_params.clone();
+            all_params.extend(params.clone());
             let mut nested_outer: HashSet<String> = all_params.iter().map(|p| p.name.clone()).collect();
             let mut assigned_nested: HashSet<String> = HashSet::new();
             collect_assigned_stmts(&new_fbody, &mut assigned_nested);

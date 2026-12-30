@@ -886,15 +886,22 @@ impl Parser {
                 let base_stmt = if pre.is_empty() {
                     Stmt::While { cond, body }
                 } else {
-                    let mut stmts: Vec<Stmt> = pre
+                    let mut inner: Vec<Stmt> = pre
                         .into_iter()
                         .map(|(n, v)| Stmt::Assign { name: n, value: v })
                         .collect();
-                    stmts.push(Stmt::While { cond, body });
-                    Stmt::If {
-                        cond: Expr::Bool(true),
-                        body: stmts,
+                    inner.push(Stmt::If {
+                        cond: Expr::Unary {
+                            op: UnOp::Not,
+                            e: Box::new(cond),
+                        },
+                        body: vec![Stmt::Break],
                         orelse: Vec::new(),
+                    });
+                    inner.extend(body);
+                    Stmt::While {
+                        cond: Expr::Bool(true),
+                        body: inner,
                     }
                 };
                 if let Some((flag, eb)) = else_info {
