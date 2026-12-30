@@ -647,9 +647,15 @@ impl Gen {
             }
             Stmt::Return(opt) => match opt {
                 Some(e) => {
+                    if let Some(buf) = self.gen_buf.clone() {
+                        self.line(&format!("return {};", buf));
+                        return Ok(());
+                    }
                     let t = self.expr_ty(e)?;
+                    let empty_list = matches!(e, Expr::List(items) if items.is_empty());
                     let ok = t == self.cur_ret
-                        || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t));
+                        || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t))
+                        || (empty_list && matches!(self.cur_ret, Ty::List(_)));
                     if !ok {
                         return Err(format!(
                             "return type {:?} does not match function return type {:?}",

@@ -443,6 +443,233 @@ impl Gen {
         }
     }
 
+    pub(crate) fn gen_comp_chain(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<String, String> {
+        let is_dict = name == "__qantara_dictcomp_chain";
+        let is_list = name == "__qantara_listcomp_chain";
+        let prefix = if is_dict { 2 } else { 1 };
+        if args.len() <= prefix || (args.len() - prefix) % 3 != 0 {
+            return Err("comprehension form is invalid".to_string());
+        }
+        struct ClauseCode {
+            pat: String,
+            iter_code: String,
+            cond_part: String,
+        }
+        let mut code_clauses: Vec<ClauseCode> = Vec::new();
+        let mut saved_all: Vec<(String, Option<Ty>)> = Vec::new();
+        let mut i = prefix;
+        let mut build_err: Option<String> = None;
+        while i < args.len() {
+            let vars_s = match &args[i] {
+                Expr::Str(s) => s.clone(),
+                _ => {
+                    build_err = Some("comprehension variables form is invalid".to_string());
+                    break;
+                }
+            };
+            let iter_e = &args[i + 1];
+            let cond_e = &args[i + 2];
+            let is_range = matches!(iter_e, Expr::Call { name, kwargs, .. } if name == "range" && kwargs.is_empty());
+            let iter_res: Result<(Ty, String), String> = if is_range {
+                let rargs = match iter_e {
+                    Expr::Call { args, .. } => args.clone(),
+                    _ => Vec::new(),
+                };
+                let mut c = Vec::new();
+                let mut rerr = None;
+                for a in &rargs {
+                    match self.expr_ty(a) {
+                        Ok(t) if t == Ty::Int => {}
+                        _ => {
+                            rerr = Some("range() bounds must be integers".to_string());
+                            break;
+                        }
+                    }
+                    match self.gen_expr(a) {
+                        Ok(x) => c.push(x),
+                        Err(e) => {
+                            rerr = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = rerr {
+                    Err(e)
+                } else {
+                    let code = match c.len() {
+                        1 => format!("__qrange(0, {}, 1)", c[0]),
+                        2 => format!("__qrange({}, {}, 1)", c[0], c[1]),
+                        3 => format!("__qrange({}, {}, {})", c[0], c[1], c[2]),
+                        _ => return Err("range() takes 1 to 3 arguments".to_string()),
+                    };
+                    Ok((Ty::Int, code))
+                }
+            } else {
+                match self.expr_ty(iter_e) {
+                    Ok(ity) => match elem_type_of_iter(&ity) {
+                        Some(et) => match self.to_vec_expr(iter_e, &ity) {
+                            Ok(code) => Ok((et, code)),
+                            Err(e) => Err(e),
+                        },
+                        None => Err("comprehension needs an iterable".to_string()),
+                    },
+                    Err(e) => Err(e),
+                }
+            };
+            let (e_ty, iter_code) = match iter_res {
+                Ok(v) => v,
+                Err(e) => {
+                    build_err = Some(e);
+                    break;
+                }
+            };
+            let vars: Vec<String> = vars_s
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if vars.is_empty() {
+                build_err = Some("comprehension needs a loop variable".to_string());
+                break;
+            }
+            let mut bound: Vec<(String, Ty)> = Vec::new();
+            if vars.len() == 1 {
+                bound.push((vars[0].clone(), e_ty.clone()));
+            } else if let Ty::Tuple(ts) = &e_ty {
+                if ts.len() != vars.len() {
+                    build_err = Some(format!(
+                        "comprehension unpacks {} names from a {}-tuple",
+                        vars.len(),
+                        ts.len()
+                    ));
+                    break;
+                }
+                for (v, t) in vars.iter().zip(ts.iter()) {
+                    bound.push((v.clone(), t.clone()));
+                }
+            } else {
+                build_err = Some("comprehension tuple unpacking needs a tuple element".to_string());
+                break;
+            }
+            for (v, t) in &bound {
+                saved_all.push((v.clone(), self.env.get(v).cloned()));
+                self.env.insert(v.clone(), t.clone());
+            }
+            let cond_part = match self.gen_cond(cond_e) {
+                Ok(cc) => format!("if !({}) {{ continue; }} ", cc),
+                Err(e) => {
+                    build_err = Some(e);
+                    break;
+                }
+            };
+            let pat = if vars.len() == 1 {
+                vars[0].clone()
+            } else {
+                format!("({})", vars.join(", "))
+            };
+            code_clauses.push(ClauseCode {
+                pat,
+                iter_code,
+                cond_part,
+            });
+            i += 3;
+        }
+        let res: Result<String, String> = if let Some(e) = build_err {
+            Err(e)
+        } else if is_dict {
+            (|| -> Result<String, String> {
+                let kt = self.expr_ty(&args[0])?;
+                let vt = self.expr_ty(&args[1])?;
+                if kt == Ty::Unit || vt == Ty::Unit {
+                    return Err("comprehension expression has no value".to_string());
+                }
+                let kc = self.gen_expr(&args[0])?;
+                let vc = self.gen_expr(&args[1])?;
+                let kk = self.copy_val(&kt, kc);
+                let vv = self.copy_val(&vt, vc);
+                let d = self.fresh("__dc");
+                let mut inner = format!("{}.insert({}, {});", d, kk, vv);
+                for c in code_clauses.iter().rev() {
+                    inner = format!(
+                        "for {} in {} {{ {} {} }}",
+                        c.pat, c.iter_code, c.cond_part, inner
+                    );
+                }
+                Ok(format!(
+                    "{{ let mut {}: HashMap<{}, {}> = HashMap::new(); {} {} }}",
+                    d,
+                    kt.rust(),
+                    vt.rust(),
+                    inner,
+                    d
+                ))
+            })()
+        } else if is_list {
+            (|| -> Result<String, String> {
+                let et_out = self.expr_ty(&args[0])?;
+                if et_out == Ty::Unit {
+                    return Err("comprehension expression has no value".to_string());
+                }
+                let ec = self.gen_expr(&args[0])?;
+                let ev = self.copy_val(&et_out, ec);
+                let d = self.fresh("__lc");
+                let mut inner = format!("{}.push({});", d, ev);
+                for c in code_clauses.iter().rev() {
+                    inner = format!(
+                        "for {} in {} {{ {} {} }}",
+                        c.pat, c.iter_code, c.cond_part, inner
+                    );
+                }
+                Ok(format!(
+                    "{{ let mut {}: Vec<{}> = Vec::new(); {} {} }}",
+                    d,
+                    et_out.rust(),
+                    inner,
+                    d
+                ))
+            })()
+        } else {
+            (|| -> Result<String, String> {
+                let et_out = self.expr_ty(&args[0])?;
+                if et_out == Ty::Unit {
+                    return Err("comprehension expression has no value".to_string());
+                }
+                let ec = self.gen_expr(&args[0])?;
+                let ev = self.copy_val(&et_out, ec);
+                let d = self.fresh("__dc");
+                let mut inner = format!("{}.insert({});", d, ev);
+                for c in code_clauses.iter().rev() {
+                    inner = format!(
+                        "for {} in {} {{ {} {} }}",
+                        c.pat, c.iter_code, c.cond_part, inner
+                    );
+                }
+                Ok(format!(
+                    "{{ let mut {}: BTreeSet<{}> = BTreeSet::new(); {} {} }}",
+                    d,
+                    et_out.rust(),
+                    inner,
+                    d
+                ))
+            })()
+        };
+        for (v, old) in saved_all.into_iter().rev() {
+            match old {
+                Some(t) => {
+                    self.env.insert(v, t);
+                }
+                None => {
+                    self.env.remove(&v);
+                }
+            }
+        }
+        res
+    }
+
     pub(crate) fn gen_expr(&mut self, e: &Expr) -> Result<String, String> {
         match e {
             Expr::Int(n) => Ok(format!("{}", n)),
@@ -976,6 +1203,15 @@ impl Gen {
                         _ => Ok(format!("(-({}))", v)),
                     }
                 }
+                UnOp::BitNot => {
+                    let t = self.expr_ty(e)?;
+                    let v = self.gen_expr(e)?;
+                    match t {
+                        Ty::Int => Ok(format!("(!({}))", v)),
+                        Ty::Bool => Ok(format!("(!(({}) as i64))", v)),
+                        _ => Err("~ needs an integer".to_string()),
+                    }
+                }
             },
             Expr::Compare { op, l, r } => self.gen_compare(*op, l, r),
             Expr::Index { obj, idx } => {
@@ -1347,10 +1583,32 @@ impl Gen {
                     let b = self.gen_expr(&args[2])?;
                     let b = self.copy_val(&ty, b);
                     Ok(format!("(if {} {{ {} }} else {{ {} }})", cond, a, b))
+                } else if kwargs.is_empty() && name == "__qantara_kwget" && args.len() == 2 {
+                    let dt = self.expr_ty(&args[0])?;
+                    let vt = match dt {
+                        Ty::Dict(_, v) | Ty::DefaultDict(_, v) => *v,
+                        _ => return Err("keyword unpack needs a dict".to_string()),
+                    };
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    let expr = format!(
+                        "({}).get(&({})).cloned().unwrap_or_else(|| panic!(\"KeyError\"))",
+                        a, b
+                    );
+                    Ok(self.copy_val(&vt, expr))
                 } else if kwargs.is_empty() && name == "__qantara_dictcomp" {
                     self.gen_synthetic_comp("dict", args)
                 } else if kwargs.is_empty() && name == "__qantara_setcomp" {
                     self.gen_synthetic_comp("set", args)
+                } else if kwargs.is_empty()
+                    && matches!(
+                        name.as_str(),
+                        "__qantara_listcomp_chain"
+                            | "__qantara_dictcomp_chain"
+                            | "__qantara_setcomp_chain"
+                    )
+                {
+                    self.gen_comp_chain(name, args)
                 } else {
                     self.gen_call(name, args, kwargs)
                 }
@@ -1432,11 +1690,30 @@ impl Gen {
                         _ => Err("unsupported comparison on dynamic values (QVal)".to_string()),
                     };
                 }
-                if matches!(op, CmpOp::Eq | CmpOp::Ne) {
-                    if let (Ty::Class(c1), Ty::Class(c2)) = (&lt, &rt) {
-                        if c1 == c2 {
-                            let cname = c1.clone();
-                            if let Some(info) = self.classes.get(&cname).cloned() {
+                if let (Ty::Class(c1), Ty::Class(c2)) = (&lt, &rt) {
+                    if c1 == c2 {
+                        let cname = c1.clone();
+                        if let Some(info) = self.classes.get(&cname).cloned() {
+                            let method_name = match op {
+                                CmpOp::Eq => Some("__eq__"),
+                                CmpOp::Ne => Some("__ne__"),
+                                CmpOp::Lt => Some("__lt__"),
+                                CmpOp::Le => Some("__le__"),
+                                CmpOp::Gt => Some("__gt__"),
+                                CmpOp::Ge => Some("__ge__"),
+                                _ => None,
+                            };
+                            if let Some(mn) = method_name {
+                                if let Some(m) = info.methods.get(mn).cloned() {
+                                    let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
+                                    let call = format!(
+                                        "({}).{}().{}(({}).clone())",
+                                        a, borrow, mn, b
+                                    );
+                                    return Ok(call);
+                                }
+                            }
+                            if matches!(op, CmpOp::Eq | CmpOp::Ne) {
                                 if let Some(m) = info.methods.get("__eq__").cloned() {
                                     let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
                                     let call = format!("({}).{}().__eq__(({}).clone())", a, borrow, b);
@@ -1456,6 +1733,10 @@ impl Gen {
                                     Ok(base)
                                 };
                             }
+                            return Err(format!(
+                                "class '{}' needs a comparison method for this operator",
+                                cname
+                            ));
                         }
                     }
                 }

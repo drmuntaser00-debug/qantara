@@ -164,6 +164,9 @@ impl Gen {
                 .map(|p| safe_param_name(p))
                 .collect();
             self.line(&format!("__qself.__q_init({});", call_args.join(", ")));
+            if info.methods.contains_key("__post_init__") {
+                self.line("__qself.__post_init__();");
+            }
             self.line("__qself");
             self.indent -= 1;
             self.line("}");
@@ -244,7 +247,16 @@ impl Gen {
             .iter()
             .map(|(n, v)| format!("{}: {}", n, v))
             .collect();
-        self.line(&format!("{} {{ {} }}", info.name, init_text.join(", ")));
+        if info.methods.contains_key("__post_init__") {
+            self.line(&format!(
+                "let mut __qself: Self = Self {{ {} }};",
+                init_text.join(", ")
+            ));
+            self.line("__qself.__post_init__();");
+            self.line("__qself");
+        } else {
+            self.line(&format!("{} {{ {} }}", info.name, init_text.join(", ")));
+        }
         self.indent -= 1;
         self.line("}");
         self.env = saved_env;

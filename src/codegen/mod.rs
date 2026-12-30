@@ -612,7 +612,7 @@ pub fn generate_collect_full(
     } else {
         &expanded
     };
-    let info = match collect_program(stmts) {
+    let info = match crate::types::collect_program_with_lenient(stmts, lenient) {
         Ok(i) => i,
         Err(e) => return Err(vec![e]),
     };
@@ -974,8 +974,10 @@ impl Gen {
 
     pub(crate) fn block(&mut self, body: &[Stmt]) -> Result<(), String> {
         self.indent += 1;
+        let mut first_err: Option<String> = None;
         for s in body {
-            if !self.try_stmt(s) {
+            if let Err(e) = self.gen_stmt(s) {
+                first_err = Some(e);
                 break;
             }
             if self.optimize && is_dead_after(s) {
@@ -983,7 +985,10 @@ impl Gen {
             }
         }
         self.indent -= 1;
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn expr_ty(&self, e: &Expr) -> Result<Ty, String> {

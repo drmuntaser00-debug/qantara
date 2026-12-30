@@ -65,13 +65,18 @@ impl Gen {
 
     pub(crate) fn block_ir(&mut self, body: &[IrStmt]) -> Result<(), String> {
         self.indent += 1;
+        let mut first_err: Option<String> = None;
         for s in body {
-            if !self.try_stmt_ir(s) {
+            if let Err(e) = self.gen_stmt_ir(s) {
+                first_err = Some(e);
                 break;
             }
         }
         self.indent -= 1;
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn ir_ty(&mut self, e: &IrExpr) -> Result<Ty, String> {
@@ -98,6 +103,23 @@ impl Gen {
     }
 
     pub(crate) fn gen_stmt_ir(&mut self, s: &IrStmt) -> Result<(), String> {
+        let saved_out = self.out.len();
+        let saved_indent = self.indent;
+        let saved_env = self.env.clone();
+        let saved_decl = self.declared.clone();
+        let saved_exc = self.exc_stack.clone();
+        let res = self.gen_stmt_ir_impl(s);
+        if res.is_err() {
+            self.out.truncate(saved_out);
+            self.indent = saved_indent;
+            self.env = saved_env;
+            self.declared = saved_decl;
+            self.exc_stack = saved_exc;
+        }
+        res
+    }
+
+    fn gen_stmt_ir_impl(&mut self, s: &IrStmt) -> Result<(), String> {
         match s {
             IrStmt::Legacy(st) => self.gen_stmt_legacy(st),
             IrStmt::FuncDef(f) => {
@@ -455,9 +477,15 @@ impl Gen {
             }
             IrStmt::Return(opt) => match opt {
                 Some(e) => {
+                    if let Some(buf) = self.gen_buf.clone() {
+                        self.line(&format!("return {};", buf));
+                        return Ok(());
+                    }
                     let t = self.ir_ty(e)?;
+                    let empty_list = matches!(&e.kind, IrExprKind::List(items) if items.is_empty());
                     let ok = t == self.cur_ret
-                        || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t));
+                        || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t))
+                        || (empty_list && matches!(self.cur_ret, Ty::List(_)));
                     if !ok {
                         return Err(format!(
                             "return type {:?} does not match function return type {:?}",
@@ -930,6 +958,15 @@ impl Gen {
                 Ok(n.clone())
             }
             IrExprKind::Unary { op, e: inner } => match op {
+                UnOp::BitNot => {
+                    let t = self.ir_ty(inner)?;
+                    let v = self.gen_expr_ir(inner)?;
+                    match t {
+                        Ty::Int => Ok(format!("(!({}))", v)),
+                        Ty::Bool => Ok(format!("(!(({}) as i64))", v)),
+                        _ => Err("~ needs an integer".to_string()),
+                    }
+                }
                 UnOp::Not => {
                     let v = self.gen_cond_ir(inner)?;
                     Ok(format!("(!({}))", v))
