@@ -1,0 +1,66 @@
+name: httpie-check-tmp
+
+on:
+  push:
+    paths:
+      - '.github/workflows/httpie-check-tmp.yml'
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release
+      - name: Clone HTTPie
+        run: git clone --depth 1 https://github.com/httpie/cli /tmp/httpie
+      - name: Build lenient
+        run: |
+          set +e
+          ./target/release/qantara build /tmp/httpie -o /tmp/httpie_out --lenient > /tmp/build.log 2>&1
+          echo build_exit=$?
+          tail -20 /tmp/build.log
+          python3 - <<'EOF'
+          import json, collections
+          r=json.load(open('/tmp/httpie_out/report.json'))
+          print('SUMMARY', r['summary'])
+          errs=[f for f in r['files'] if f['status']=='error']
+          print('ERRORS', len(errs))
+          reasons=collections.Counter()
+          for f in errs:
+              why=(f.get('reason') or '')
+              if why.startswith('stubbed: '): why=why[9:]
+              first=why.split('; ')[0]
+              first=first.split(': ', 1)[-1] if ': ' in first else first
+              reasons[first[:90]] += 1
+              print('ERR', f['path'], '::', why[:240])
+          print('TOP_REASONS')
+          for k,v in reasons.most_common(10): print(v, k)
+          print('ENTRY_COUNT', sum(1 for f in r['files'] if f.get('entry')))
+          EOF
+      - name: Verify small file
+        run: |
+          set +e
+          printf 'print(2 + 2)\n' > /tmp/small.py
+          ./target/release/qantara verify /tmp/small.py > /tmp/vsmall.log 2>&1
+          echo verify_small_exit=$?
+          head -c 600 /tmp/vsmall.log
+      - name: Verify __main__
+        run: |
+          set +e
+          cd /tmp/httpie
+          /home/runner/work/qantara/qantara/target/release/qantara verify httpie/__main__.py > /tmp/verify.log 2>&1
+          echo verify_httpie_exit=$?
+          head -c 2000 /tmp/verify.log
+      - name: Generated crate check
+        run: |
+          set +e
+          cd /tmp/httpie_out
+          cargo build 2>&1 | tail -10
+          echo build_exit=${PIPESTATUS[0]}
+          ./target/debug/httpie --help > /tmp/help.out 2> /tmp/help.err
+          echo help_exit=$?
+          head -20 /tmp/help.out
+          head -20 /tmp/help.err
