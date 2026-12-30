@@ -584,7 +584,20 @@ fn tests_rs(plan: &Plan) -> String {
             s.push_str(&template.replace("__CRATE__", c));
         }
     }
-    s
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = String::new();
+    for line in s.lines() {
+        if line.starts_with("use ") {
+            if seen.iter().any(|u| u == line) {
+                continue;
+            }
+            seen.push(line.to_string());
+        }
+        out.push_str(line);
+        out.push('
+');
+    }
+    out
 }
 
 fn readme_md(plan: &Plan) -> String {

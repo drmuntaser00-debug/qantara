@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.33.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.34.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
@@ -29,6 +29,7 @@
 | `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
 | `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/repair_request/try_fix/version |
 | **`src/repair.rs`** | **الإصلاح بالـAI (v0.32.0)**: بناء JSON الـrepair hook، تشغيل `--repair-cmd`/`--repair-rounds`، وأدوات MCP |
+| **`src/plan/`** | **العقل المنطقي (v0.34.0)**: `knowledge` (كتالوج الوحدات)، `planner` (اختيار/ترتيب/`plan.json`/تحقق)، `templates` + `sources` (توليد المشروع)، `cli` (`qantara new`/`qantara plan`) |
 | `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo و`tests/project.rs` لوضع المشروع |
 | `fixtures_go/` | fixtures للـGo (16) |
 | `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (94) وللـJavaScript (22) وللـTypeScript (10) |
@@ -267,6 +268,55 @@ rustc out.rs -o out && ./out
 - **ملفات اللغات غير المدعومة بتتخطّى**: `.dart`، `.html`/`.css`، `.java`، `.rb`، `.rs`، `.json`/`.yaml`/`.md` وغيرها بتتسجّل `skipped` بسبب واضح (مش error).
 - الملفات المدعومة بتاخد نفس نطاق الواجهة بتاعتها؛ أي حاجة خارج النطاق بترجع خطأ للملف (أو stub مع `--lenient`).
 
+## العقل المنطقي: qantara new
+
+من v0.34.0 قنطرة عندها **مخطّط حتمي (planner)** يبني مشروع Rust كامل من جملة هدف قصيرة، من غير أي تبعيات خارجية:
+
+    qantara new "todo cli app"
+    qantara new "rest api with auth and sqlite-ish storage" --out shop_api
+    qantara new "تطبيق قائمة مهام بسيط" --out todo_ar
+    qantara plan "calculator" --json
+    qantara new "calculator" --no-verify
+
+- الأمر بيقرأ الهدف (كلمات إنجليزي أو عربي)، يختار الوحدات (capabilities) المناسبة من كتالوج، يكمّل الوحدات المطلوبة تلقائيًا، يحلّ أي تعارض، يرتّبها طوبولوجيًا (الاعتماديات الأول)، وبعدين يكتب مشروع Cargo كامل: `Cargo.toml` (edition 2021، صفر تبعيات)، `src/main.rs` أو `src/lib.rs`، ملفات الوحدات، `tests/`، `README.md`، و`plan.json` فيه القرارات (الوحدات المختارة وسبب كل واحدة والكلمات المطابقة والمستبعدة بسببها).
+- الحتمية: نفس الهدف → نفس المخرجات بالبايت. `--json` بيطبع كائن الخطة على stdout، والملخص على stderr.
+- التحقق الذاتي: `cargo build` (و`cargo test` لو وحدة الاختبارات متختارة) بيتشغّلوا تلقائيًا لو cargo متاح؛ `--no-verify` بيتخطاهم و`--verify` بيجبر التحقق (ويفشل لو cargo مش موجود).
+- `--out <dir>` يحدد مجلد الخرج (الافتراضي `./<crate_name>`)، و`--name <crate>` بيغيّر اسم الـcrate.
+
+أمثلة:
+
+    $ qantara new "todo cli app"
+    $ cd todo_app && cargo run -- add "اشتري لبن" && cargo run -- list
+    #1 [ ] اشتري لبن
+
+    $ qantara new "rest api with auth and sqlite-ish storage" --out shop_api
+    $ cd shop_api && cargo run
+    # POST /api/register {"user":"...","password":"..."}
+    # POST /api/login    {"user":"...","password":"..."} -> token
+    # GET/POST/PUT/DELETE /api/items  (Authorization: Bearer <token>)
+
+جدول الوحدات (capabilities):
+
+| id | بيعمل إيه | ملفات | كلمات مفتاحية (مختصر) |
+|---|---|---|---|
+| `cli_app` | قراءة الأرجومنتس من `std::env::args` + help/version | `src/cli.rs` | cli, command line, terminal, أوامر |
+| `file_store` | مخزن مفتاح/قيمة على ملف نصي (TSV) مع حفظ/تحميل | `src/store.rs` | storage, store, sqlite, database, تخزين |
+| `http_server` | سيرفر HTTP بسيط بـ`TcpListener` مع `/health` و`/items` CRUD | `src/server.rs` | http, server, listen, سيرفر |
+| `auth` | هاش كلمة السر بملح + جلسات في الذاكرة + توكنات | `src/auth.rs` | auth, login, password, token, مصادقة |
+| `rest_api` | JSON encoder/parser يدوي + endpoints `/api/*` فوق `http_server` (ومع `auth` تسجيل/دخول وBearer) | `src/json.rs`, `src/api.rs` | rest, api, endpoint, ريست |
+| `crud` | Repository (create/read/update/delete) فوق `file_store` | `src/repo.rs` | crud, repository, مستودع |
+| `todo_cli` | تطبيق مهام: add/list/done/remove/clear (يحتاج `file_store` و`readme`) | `src/todo.rs` | todo, task, مهام |
+| `calculator` | مفسّر تعابير (+ - * / % ^ أقواس) مع REPL | `src/calculator.rs` | calculator, math, حاسبة |
+| `unit_tests` | اختبارات `tests/generated.rs` تغطي الوحدات المختارة (بتخلي المشروع lib + bin) | `tests/generated.rs` | test, unit tests, اختبار |
+| `readme` | `README.md` للمشروع المولّد | `README.md` | readme, docs, توثيق |
+
+الحدود (معلنة):
+
+- **حتمي ومبني على كتالوج**: العقل المنطقي مش AI — بيطابق الكلمات المفتاحية (إنجليزي/عربي) + إغلاق الاعتماديات + التعارضات (مثلًا `todo_cli` مع `rest_api`/`http_server`/`calculator`: الأول في الكتالوج بيكسب والتاني يتسجل مستبعد بسببه). أي هدف خارج الكتالوج بيترفض برسالة واضحة فيها قائمة الوحدات المدعومة.
+- **std فقط**: كل الكود المولّد بدون أي crate خارجي، ولا تبعيات في `Cargo.toml`.
+- **AI اختياري للحاجات الجديدة**: لسه مفيش توليد حر بالـAI؛ الحاجة الجديدة تمامًا محتاجة تُضاف كوحدة للكتالوج أو عبر repair hook/AI خارجي.
+- **مفيش نداءات بين اللغات في وضع المشروع** (لسه)؛ و`qantara new` بيكتب مشروع جديد مستقل.
+
 ## التوسّع والأداء
 
 - **جدول الرموز الموحّد (`src/symtab.rs`)**: فهرسة واحدة لكل الموديولات المحلية (الدوال والأصناف والثوابت مع الموديول والسطر والتوقيع)، وحل الاستيرادات منها، وكشف الاستيراد الدائري والتعريف المكرر.
@@ -343,6 +393,11 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.34.0
+
+- **العقل المنطقي (`qantara new` / `qantara plan`)**: مخطّط حتمي في `src/plan/` يبني مشروع Rust كامل (std فقط) من جملة هدف بالإنجليزي أو العربي: يختار من 10 وحدات (`cli_app`, `file_store`, `http_server`, `auth`, `rest_api`, `crud`, `todo_cli`, `calculator`, `unit_tests`, `readme`)، يكمّل الاعتماديات، يحلّ التعارضات، يرتّب طوبولوجيًا، ويكتب `Cargo.toml` + `src/main.rs` أو `src/lib.rs` + الوحدات + `tests/` + `README.md` + `plan.json` (أسباب الاختيار والاستبعاد والكلمات المطابقة). تحقق ذاتي افتراضي بـ`cargo build` (+`cargo test` لو `unit_tests`)، `--json` للخطة، رفض واضح للهدف الفاضي/غير المعروف بقائمة الوحدات المدعومة.
+- **اختبارات**: `tests/plan.rs` (9 اختبارات بما فيها بناء واختبار 5 مشاريع مولّدة بـcargo) + README قسم «العقل المنطقي: qantara new» + CHANGELOG.
 
 ## ما الجديد في v0.33.0
 

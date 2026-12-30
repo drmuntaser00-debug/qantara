@@ -1,5 +1,14 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.34.0 (2026-12-30) — العقل المنطقي: qantara new
+
+- **مخطط حتمي جديد في `src/plan/`**: `knowledge.rs` (كتالوج 10 وحدات بكلمات إنجليزي/عربي، اعتماديات، تعارضات، ملفات)، `planner.rs` (اختيار + إغلاق الاعتماديات + حل التعارضات + ترتيب طوبولوجي + `plan.json` + توليد الملفات + التحقق بـcargo)، `templates.rs` + `sources.rs`/`sources2.rs` (قوالب كود std-only)، و`cli.rs` (`qantara new` و`qantara plan`).
+- **الوحدات**: `cli_app`, `file_store`, `http_server`, `auth`, `rest_api`, `crud`, `todo_cli`, `calculator`, `unit_tests`, `readme` — كلها std-only وبتبني وتشتغل، مع `plan.json` فيه سبب كل وحدة والكلمات المطابقة والمستبعدة.
+- **CLI**: `qantara new "<goal>" [--out dir] [--json] [--verify|--no-verify] [--name crate]` و`qantara plan "<goal>" [--json]`؛ ملخص القرارات على stderr، الخطة JSON على stdout مع `--json`، تحقق ذاتي افتراضي بـ`cargo build` (+`cargo test` لو `unit_tests`) لما cargo متاح، ورفض واضح بهدف فاضي/غير معروف مع قائمة الوحدات المدعومة.
+- **أمثلة**: "todo cli app" → `cli_app`+`file_store`+`todo_cli`+`readme`؛ "rest api with auth and sqlite-ish storage" → `file_store`+`http_server`+`auth`+`rest_api`؛ "calculator" → `calculator`؛ «تطبيق قائمة مهام بسيط» → `todo_cli`+`file_store`+`readme`.
+- **اختبارات**: `tests/plan.rs` (9 اختبارات: اختيار الوحدات للحالات الأربعة، رفض الفراغ/المجهول، حل التعارض، الحتمية بالبايت، تطابق `plan.json` مع القرارات، وبناء+اختبار 5 مشاريع مولّدة بـcargo).
+- **توثيق**: قسم README «العقل المنطقي: qantara new» (أمثلة + جدول الوحدات + الحدود) وCargo.toml/Cargo.lock إلى 0.34.0.
+
 ## v0.33.0 (2026-12-30) — Python: إصلاحات من الاختبار الحقيقي على ehsan-social
 
 - **نتيجة الاختبار الحقيقي**: 317/437 ملف اتحوّلوا في الوضع المتسامح (كان 2/366 في v0.32.0 و160 بعد أول دفعة إصلاحات) — 69 متخطى و51 خطأ متبقي؛ الأسباب الأولى: `**kwargs`/`*args` في الاستدعاءات، `__enter__`/`__exit__`، `__init__` معقّد، وافتراضيات حقول dataclass.

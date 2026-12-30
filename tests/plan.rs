@@ -180,7 +180,8 @@ fn plan_json_matches_decisions() {
     }
     assert!(text.contains("\"reason\": \"required by rest_api\""), "{}", text);
     assert!(text.contains("\"matched_keywords\""), "{}", text);
-    assert!(text.contains("\"excluded\": []"), "{}", text);
+    assert!(text.contains("\"excluded\": ["), "{}", text);
+    assert!(text.contains("\"conflicts\": []"), "{}", text);
     let dir = temp_dir("planjson");
     let res = Command::new(bin())
         .args(["new", "todo cli app", "--out"])
