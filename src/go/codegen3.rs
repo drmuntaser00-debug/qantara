@@ -700,3 +700,4 @@ impl Codegen {
             ExprKind::Call(name, args) => self.gen_call(e, name, args),
         }
     }
+}
