@@ -436,8 +436,15 @@ impl Parser {
                 if self.eat_punct(")") {
                     break;
                 }
-                let t = self.parse_type()?;
-                // optional parameter name like (n int) in result lists is not supported
+                let t = match self.parse_type() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        if !types.is_empty() {
+                            return Err(self.err_at(rl, rc, "multiple return values are not supported"));
+                        }
+                        return Err(e);
+                    }
+                };
                 types.push(t);
                 if !self.eat_punct(",") {
                     self.expect_punct(")")?;
