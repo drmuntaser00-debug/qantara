@@ -1,41 +1,842 @@
-//! JavaScript (subset) → standalone Rust codegen.
+//! JavaScript (subset) → standalone Rust codegen (v0.25.0).
 //!
 //! Every JavaScript value is represented by the generated `JsVal` runtime
-//! enum (numbers as f64, strings, booleans, null/undefined, arrays and
-//! plain objects), so the generated program follows JavaScript semantics:
-//! `+` concatenates when either side is a string, `console.log` prints
-//! `true`/`false`, numbers print like `String(n)`, and objects/arrays print
-//! like Node's `console.log` (util.inspect).
-//!
-//! Functions (declarations and arrow functions assigned to const/let) become
-//! top-level Rust functions taking `&[JsVal]`; top-level code becomes `main`.
+//! enum, so the generated program follows JavaScript semantics. Functions
+//! and arrows become entries of a generated function table; closures are
+//! `JsVal::Fn` values carrying the captured free variables. Classes become
+//! constructor functions that build a plain object (`Rc<RefCell<..>>`) and
+//! attach method closures. Exceptions use unwinding with a tiny marker
+//! payload, so `throw`/`try`/`catch`/`finally` work through any call depth.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::ast::*;
 
 const RUNTIME: &str = include_str!("runtime.txt");
 
+const BUILTINS: &[&str] = &[
+    "console",
+    "Math",
+    "JSON",
+    "Array",
+    "Number",
+    "String",
+    "Boolean",
+    "parseInt",
+    "parseFloat",
+    "isNaN",
+    "isFinite",
+    "Error",
+    "TypeError",
+    "RangeError",
+    "undefined",
+];
+
 #[derive(Clone)]
 struct FnDef {
-    name: String,
     params: Vec<String>,
+    rest: Option<String>,
     body: Vec<JsStmt>,
+    free: Vec<String>,
+    extra_used: HashSet<String>,
+    extra_edges: Vec<usize>,
+    is_ctor: bool,
+}
+
+#[derive(Clone)]
+struct ClassShape {
+    fields: Vec<(String, JsExpr)>,
+    inst_methods: Vec<JsMethod>,
+    ctor: Option<JsMethod>,
+    statics: Vec<JsMethod>,
+}
+
+struct Lower {
+    defs: Vec<FnDef>,
+    fn_ids: HashMap<String, usize>,
+    class_ids: HashMap<String, usize>,
+    class_shapes: HashMap<String, ClassShape>,
+    class_fields: HashMap<usize, Vec<(String, JsExpr)>>,
+    class_attached: HashMap<usize, Vec<(String, usize)>>,
+    errors: Vec<String>,
+    declared: HashSet<String>,
+}
+
+struct Walk {
+    locals: HashSet<String>,
+    used: HashSet<String>,
+    edges: Vec<usize>,
+}
+
+fn collect_locals(stmts: &[JsStmt], out: &mut HashSet<String>) {
+    for s in stmts {
+        match s {
+            JsStmt::VarDecl { name, .. } => {
+                out.insert(name.clone());
+            }
+            JsStmt::FuncDecl { name, .. } => {
+                out.insert(name.clone());
+            }
+            JsStmt::ClassDecl { name, .. } => {
+                out.insert(name.clone());
+            }
+            JsStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_locals(then_body, out);
+                collect_locals(else_body, out);
+            }
+            JsStmt::While { body, .. } => collect_locals(body, out),
+            JsStmt::For { init, body, .. } => {
+                if let Some(i) = init {
+                    collect_locals(std::slice::from_ref(i.as_ref()), out);
+                }
+                collect_locals(body, out);
+            }
+            JsStmt::ForOf { name, body, .. } => {
+                out.insert(name.clone());
+                collect_locals(body, out);
+            }
+            JsStmt::Switch { cases, .. } => {
+                for c in cases {
+                    collect_locals(&c.body, out);
+                }
+            }
+            JsStmt::Try {
+                body,
+                catch_name,
+                catch_body,
+                finally_body,
+            } => {
+                if let Some(n) = catch_name {
+                    out.insert(n.clone());
+                }
+                collect_locals(body, out);
+                collect_locals(catch_body, out);
+                collect_locals(finally_body, out);
+            }
+            JsStmt::Block(b) => collect_locals(b, out),
+            _ => {}
+        }
+    }
+}
+
+impl Walk {
+    fn ident(&mut self, name: &str, fn_ids: &HashMap<String, usize>) {
+        if BUILTINS.contains(&name) {
+            return;
+        }
+        if fn_ids.contains_key(name) {
+            return;
+        }
+        if self.locals.contains(name) {
+            return;
+        }
+        self.used.insert(name.to_string());
+    }
+
+    fn expr(
+        &mut self,
+        e: &JsExpr,
+        fn_ids: &HashMap<String, usize>,
+        class_ids: &HashMap<String, usize>,
+    ) {
+        match e {
+            JsExpr::Ident(name) => self.ident(name, fn_ids),
+            JsExpr::Template(parts) => {
+                for p in parts {
+                    if let TplPart::Expr(x) = p {
+                        self.expr(x, fn_ids, class_ids);
+                    }
+                }
+            }
+            JsExpr::Array(items) => {
+                for x in items {
+                    self.expr(x, fn_ids, class_ids);
+                }
+            }
+            JsExpr::Object(items) => {
+                for it in items {
+                    match it {
+                        ObjItem::Prop(_, x) => self.expr(x, fn_ids, class_ids),
+                        ObjItem::Spread(x) => self.expr(x, fn_ids, class_ids),
+                    }
+                }
+            }
+            JsExpr::Unary { expr, .. } => self.expr(expr, fn_ids, class_ids),
+            JsExpr::Update { target, .. } => self.expr(target, fn_ids, class_ids),
+            JsExpr::Binary { left, right, .. } => {
+                self.expr(left, fn_ids, class_ids);
+                self.expr(right, fn_ids, class_ids);
+            }
+            JsExpr::Logical { left, right, .. } => {
+                self.expr(left, fn_ids, class_ids);
+                self.expr(right, fn_ids, class_ids);
+            }
+            JsExpr::Cond {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                self.expr(cond, fn_ids, class_ids);
+                self.expr(then_e, fn_ids, class_ids);
+                self.expr(else_e, fn_ids, class_ids);
+            }
+            JsExpr::Assign { target, value, .. } => {
+                self.expr(target, fn_ids, class_ids);
+                self.expr(value, fn_ids, class_ids);
+            }
+            JsExpr::Call { callee, args, .. } => {
+                match &**callee {
+                    JsExpr::Ident(name) => {
+                        if let Some(&id) = fn_ids.get(name) {
+                            self.edges.push(id);
+                        } else {
+                            self.ident(name, fn_ids);
+                        }
+                    }
+                    other => self.expr(other, fn_ids, class_ids),
+                }
+                for a in args {
+                    self.expr(a, fn_ids, class_ids);
+                }
+            }
+            JsExpr::New { callee, args, .. } => {
+                if let JsExpr::Ident(name) = &**callee {
+                    if let Some(&id) = class_ids.get(name) {
+                        self.edges.push(id);
+                    }
+                }
+                for a in args {
+                    self.expr(a, fn_ids, class_ids);
+                }
+            }
+            JsExpr::Member { obj, .. } => self.expr(obj, fn_ids, class_ids),
+            JsExpr::Index { obj, index } => {
+                self.expr(obj, fn_ids, class_ids);
+                self.expr(index, fn_ids, class_ids);
+            }
+            JsExpr::Arrow { body, .. } => match body {
+                ArrowBody::Expr(x) => self.expr(x, fn_ids, class_ids),
+                ArrowBody::Block(b) => self.stmts(b, fn_ids, class_ids),
+            },
+            JsExpr::FnRef { id } => self.edges.push(*id),
+            JsExpr::Spread(inner) => self.expr(inner, fn_ids, class_ids),
+            _ => {}
+        }
+    }
+
+    fn stmts(
+        &mut self,
+        stmts: &[JsStmt],
+        fn_ids: &HashMap<String, usize>,
+        class_ids: &HashMap<String, usize>,
+    ) {
+        for s in stmts {
+            self.stmt(s, fn_ids, class_ids);
+        }
+    }
+
+    fn stmt(
+        &mut self,
+        s: &JsStmt,
+        fn_ids: &HashMap<String, usize>,
+        class_ids: &HashMap<String, usize>,
+    ) {
+        match s {
+            JsStmt::VarDecl { init, .. } => {
+                if let Some(e) = init {
+                    self.expr(e, fn_ids, class_ids);
+                }
+            }
+            JsStmt::FuncDecl { .. } => {}
+            JsStmt::ClassDecl { .. } => {}
+            JsStmt::ExprStmt(e) => self.expr(e, fn_ids, class_ids),
+            JsStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                self.expr(cond, fn_ids, class_ids);
+                self.stmts(then_body, fn_ids, class_ids);
+                self.stmts(else_body, fn_ids, class_ids);
+            }
+            JsStmt::While { cond, body } => {
+                self.expr(cond, fn_ids, class_ids);
+                self.stmts(body, fn_ids, class_ids);
+            }
+            JsStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(i) = init {
+                    self.stmt(i, fn_ids, class_ids);
+                }
+                if let Some(c) = cond {
+                    self.expr(c, fn_ids, class_ids);
+                }
+                if let Some(st) = step {
+                    self.expr(st, fn_ids, class_ids);
+                }
+                self.stmts(body, fn_ids, class_ids);
+            }
+            JsStmt::ForOf { iter, body, .. } => {
+                self.expr(iter, fn_ids, class_ids);
+                self.stmts(body, fn_ids, class_ids);
+            }
+            JsStmt::Switch { disc, cases } => {
+                self.expr(disc, fn_ids, class_ids);
+                for c in cases {
+                    if let Some(t) = &c.test {
+                        self.expr(t, fn_ids, class_ids);
+                    }
+                    self.stmts(&c.body, fn_ids, class_ids);
+                }
+            }
+            JsStmt::Try {
+                body,
+                catch_body,
+                finally_body,
+                ..
+            } => {
+                self.stmts(body, fn_ids, class_ids);
+                self.stmts(catch_body, fn_ids, class_ids);
+                self.stmts(finally_body, fn_ids, class_ids);
+            }
+            JsStmt::Throw(e) => self.expr(e, fn_ids, class_ids),
+            JsStmt::Return(v) => {
+                if let Some(e) = v {
+                    self.expr(e, fn_ids, class_ids);
+                }
+            }
+            JsStmt::Block(b) => self.stmts(b, fn_ids, class_ids),
+            _ => {}
+        }
+    }
+}
+
+fn compute_free(
+    defs: &mut Vec<FnDef>,
+    fn_ids: &HashMap<String, usize>,
+    class_ids: &HashMap<String, usize>,
+) {
+    let n = defs.len();
+    let mut frees: Vec<HashSet<String>> = vec![HashSet::new(); n];
+    let mut localsv: Vec<HashSet<String>> = vec![HashSet::new(); n];
+    let mut edgesv: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let mut w = Walk {
+            locals: HashSet::new(),
+            used: HashSet::new(),
+            edges: Vec::new(),
+        };
+        for p in defs[i].params.iter() {
+            w.locals.insert(p.clone());
+        }
+        if let Some(r) = &defs[i].rest {
+            w.locals.insert(r.clone());
+        }
+        collect_locals(&defs[i].body, &mut w.locals);
+        w.stmts(&defs[i].body, fn_ids, class_ids);
+        for u in defs[i].extra_used.iter() {
+            if !w.locals.contains(u) && !BUILTINS.contains(&u.as_str()) && !fn_ids.contains_key(u)
+            {
+                w.used.insert(u.clone());
+            }
+        }
+        edgesv[i].extend(defs[i].extra_edges.iter().cloned());
+        edgesv[i].extend(w.edges.iter().cloned());
+        localsv[i] = w.locals;
+        frees[i] = w.used;
+    }
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            let mut add: Vec<String> = Vec::new();
+            for &j in edgesv[i].iter() {
+                if j >= n {
+                    continue;
+                }
+                let fj = frees[j].clone();
+                for v in fj {
+                    if !localsv[i].contains(&v) && !frees[i].contains(&v) {
+                        add.push(v);
+                    }
+                }
+            }
+            for v in add {
+                if frees[i].insert(v) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for i in 0..n {
+        let mut v: Vec<String> = frees[i].iter().cloned().collect();
+        v.sort();
+        defs[i].free = v;
+    }
+}
+
+impl Lower {
+    fn new_def(&mut self) -> usize {
+        let id = self.defs.len();
+        self.defs.push(FnDef {
+            params: Vec::new(),
+            rest: None,
+            body: Vec::new(),
+            free: Vec::new(),
+            extra_used: HashSet::new(),
+            extra_edges: Vec::new(),
+            is_ctor: false,
+        });
+        id
+    }
+
+    fn note_params(&mut self, params: &[String], rest: &Option<String>) {
+        for p in params {
+            self.declared.insert(p.clone());
+        }
+        if let Some(r) = rest {
+            self.declared.insert(r.clone());
+        }
+    }
+
+    fn lower_stmts(&mut self, stmts: &[JsStmt]) -> Vec<JsStmt> {
+        let mut out = Vec::new();
+        for s in stmts {
+            out.push(self.lower_stmt(s));
+        }
+        out
+    }
+
+    fn lower_stmt(&mut self, s: &JsStmt) -> JsStmt {
+        match s {
+            JsStmt::VarDecl {
+                name,
+                init,
+                line,
+                col,
+            } => {
+                self.declared.insert(name.clone());
+                JsStmt::VarDecl {
+                    name: name.clone(),
+                    init: init.as_ref().map(|e| self.lower_expr(e)),
+                    line: *line,
+                    col: *col,
+                }
+            }
+            JsStmt::FuncDecl {
+                name,
+                params,
+                rest,
+                body,
+                line,
+                col,
+            } => {
+                self.note_params(params, rest);
+                let id = self.new_def();
+                self.fn_ids.insert(name.clone(), id);
+                let lb = self.lower_stmts(body);
+                let mut d = self.defs[id].clone();
+                d.params = params.clone();
+                d.rest = rest.clone();
+                d.body = lb.clone();
+                self.defs[id] = d;
+                JsStmt::FuncDecl {
+                    name: name.clone(),
+                    params: params.clone(),
+                    rest: rest.clone(),
+                    body: lb,
+                    line: *line,
+                    col: *col,
+                }
+            }
+            JsStmt::ClassDecl {
+                name,
+                parent,
+                fields,
+                methods,
+                line,
+                col,
+            } => self.lower_class(name, parent.as_deref(), fields, methods, *line, *col),
+            JsStmt::ExprStmt(e) => JsStmt::ExprStmt(self.lower_expr(e)),
+            JsStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => JsStmt::If {
+                cond: self.lower_expr(cond),
+                then_body: self.lower_stmts(then_body),
+                else_body: self.lower_stmts(else_body),
+            },
+            JsStmt::While { cond, body } => JsStmt::While {
+                cond: self.lower_expr(cond),
+                body: self.lower_stmts(body),
+            },
+            JsStmt::For {
+                init,
+                cond,
+                step,
+                body,
+            } => JsStmt::For {
+                init: init.as_ref().map(|i| Box::new(self.lower_stmt(i))),
+                cond: cond.as_ref().map(|c| self.lower_expr(c)),
+                step: step.as_ref().map(|c| self.lower_expr(c)),
+                body: self.lower_stmts(body),
+            },
+            JsStmt::ForOf { name, iter, body } => JsStmt::ForOf {
+                name: name.clone(),
+                iter: self.lower_expr(iter),
+                body: self.lower_stmts(body),
+            },
+            JsStmt::Switch { disc, cases } => JsStmt::Switch {
+                disc: self.lower_expr(disc),
+                cases: cases
+                    .iter()
+                    .map(|c| JsCase {
+                        test: c.test.as_ref().map(|t| self.lower_expr(t)),
+                        body: self.lower_stmts(&c.body),
+                    })
+                    .collect(),
+            },
+            JsStmt::Try {
+                body,
+                catch_name,
+                catch_body,
+                finally_body,
+            } => JsStmt::Try {
+                body: self.lower_stmts(body),
+                catch_name: catch_name.clone(),
+                catch_body: self.lower_stmts(catch_body),
+                finally_body: self.lower_stmts(finally_body),
+            },
+            JsStmt::Throw(e) => JsStmt::Throw(self.lower_expr(e)),
+            JsStmt::Return(v) => JsStmt::Return(v.as_ref().map(|e| self.lower_expr(e))),
+            JsStmt::Block(b) => JsStmt::Block(self.lower_stmts(b)),
+            JsStmt::Break => JsStmt::Break,
+            JsStmt::Continue => JsStmt::Continue,
+            JsStmt::Empty => JsStmt::Empty,
+        }
+    }
+
+    fn lower_expr(&mut self, e: &JsExpr) -> JsExpr {
+        match e {
+            JsExpr::Num(n) => JsExpr::Num(*n),
+            JsExpr::Str(s) => JsExpr::Str(s.clone()),
+            JsExpr::Bool(b) => JsExpr::Bool(*b),
+            JsExpr::Null => JsExpr::Null,
+            JsExpr::Undef => JsExpr::Undef,
+            JsExpr::Ident(s) => JsExpr::Ident(s.clone()),
+            JsExpr::Template(parts) => JsExpr::Template(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        TplPart::Text(t) => TplPart::Text(t.clone()),
+                        TplPart::Expr(x) => TplPart::Expr(self.lower_expr(x)),
+                    })
+                    .collect(),
+            ),
+            JsExpr::Array(items) => {
+                JsExpr::Array(items.iter().map(|x| self.lower_expr(x)).collect())
+            }
+            JsExpr::Object(items) => JsExpr::Object(
+                items
+                    .iter()
+                    .map(|it| match it {
+                        ObjItem::Prop(k, x) => ObjItem::Prop(k.clone(), self.lower_expr(x)),
+                        ObjItem::Spread(x) => ObjItem::Spread(self.lower_expr(x)),
+                    })
+                    .collect(),
+            ),
+            JsExpr::Unary { op, expr } => JsExpr::Unary {
+                op: *op,
+                expr: Box::new(self.lower_expr(expr)),
+            },
+            JsExpr::Binary { op, left, right } => JsExpr::Binary {
+                op: *op,
+                left: Box::new(self.lower_expr(left)),
+                right: Box::new(self.lower_expr(right)),
+            },
+            JsExpr::Logical { op, left, right } => JsExpr::Logical {
+                op: *op,
+                left: Box::new(self.lower_expr(left)),
+                right: Box::new(self.lower_expr(right)),
+            },
+            JsExpr::Cond {
+                cond,
+                then_e,
+                else_e,
+            } => JsExpr::Cond {
+                cond: Box::new(self.lower_expr(cond)),
+                then_e: Box::new(self.lower_expr(then_e)),
+                else_e: Box::new(self.lower_expr(else_e)),
+            },
+            JsExpr::Update {
+                inc,
+                prefix,
+                target,
+            } => JsExpr::Update {
+                inc: *inc,
+                prefix: *prefix,
+                target: Box::new(self.lower_expr(target)),
+            },
+            JsExpr::Assign { op, target, value } => JsExpr::Assign {
+                op: *op,
+                target: Box::new(self.lower_expr(target)),
+                value: Box::new(self.lower_expr(value)),
+            },
+            JsExpr::Call {
+                callee,
+                args,
+                line,
+                col,
+            } => JsExpr::Call {
+                callee: Box::new(self.lower_expr(callee)),
+                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                line: *line,
+                col: *col,
+            },
+            JsExpr::New {
+                callee,
+                args,
+                line,
+                col,
+            } => JsExpr::New {
+                callee: Box::new(self.lower_expr(callee)),
+                args: args.iter().map(|a| self.lower_expr(a)).collect(),
+                line: *line,
+                col: *col,
+            },
+            JsExpr::Member { obj, prop } => JsExpr::Member {
+                obj: Box::new(self.lower_expr(obj)),
+                prop: prop.clone(),
+            },
+            JsExpr::Index { obj, index } => JsExpr::Index {
+                obj: Box::new(self.lower_expr(obj)),
+                index: Box::new(self.lower_expr(index)),
+            },
+            JsExpr::Arrow { params, rest, body } => {
+                self.note_params(params, rest);
+                let id = self.new_def();
+                let body_stmts = match body {
+                    ArrowBody::Expr(x) => vec![JsStmt::Return(Some((**x).clone()))],
+                    ArrowBody::Block(b) => b.clone(),
+                };
+                let lb = self.lower_stmts(&body_stmts);
+                let mut d = self.defs[id].clone();
+                d.params = params.clone();
+                d.rest = rest.clone();
+                d.body = lb;
+                self.defs[id] = d;
+                JsExpr::FnRef { id }
+            }
+            JsExpr::FnRef { id } => JsExpr::FnRef { id: *id },
+            JsExpr::Spread(inner) => JsExpr::Spread(Box::new(self.lower_expr(inner))),
+        }
+    }
+
+    fn lower_class(
+        &mut self,
+        name: &str,
+        parent: Option<&str>,
+        fields: &[(String, JsExpr)],
+        methods: &[JsMethod],
+        line: usize,
+        col: usize,
+    ) -> JsStmt {
+        self.declared.insert(name.to_string());
+        let mut shape = ClassShape {
+            fields: Vec::new(),
+            inst_methods: Vec::new(),
+            ctor: None,
+            statics: Vec::new(),
+        };
+        if let Some(p) = parent {
+            let pshape = self.class_shapes.get(p).cloned();
+            match pshape {
+                Some(ps) => {
+                    shape.fields = ps.fields.clone();
+                    shape.inst_methods = ps.inst_methods.clone();
+                    shape.ctor = ps.ctor.clone();
+                }
+                None => self
+                    .errors
+                    .push(format!("unknown parent class '{}'", p)),
+            }
+        }
+        for (fname, fexpr) in fields {
+            let mut found = false;
+            for f in shape.fields.iter_mut() {
+                if f.0 == *fname {
+                    f.1 = fexpr.clone();
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                shape.fields.push((fname.clone(), fexpr.clone()));
+            }
+        }
+        let mut own_ctor: Option<JsMethod> = None;
+        for m in methods {
+            if m.is_static {
+                let mut found = false;
+                for sm in shape.statics.iter_mut() {
+                    if sm.name == m.name {
+                        *sm = m.clone();
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    shape.statics.push(m.clone());
+                }
+                continue;
+            }
+            if m.name == "constructor" {
+                own_ctor = Some(m.clone());
+                continue;
+            }
+            let mut found = false;
+            for im in shape.inst_methods.iter_mut() {
+                if im.name == m.name {
+                    *im = m.clone();
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                shape.inst_methods.push(m.clone());
+            }
+        }
+        let eff_ctor: JsMethod = match &own_ctor {
+            Some(c) => {
+                let mut body: Vec<JsStmt> = Vec::new();
+                if parent.is_some() {
+                    if let Some(pc) = &shape.ctor {
+                        body.extend(pc.body.clone());
+                    }
+                }
+                body.extend(c.body.clone());
+                JsMethod {
+                    name: "constructor".to_string(),
+                    params: c.params.clone(),
+                    rest: c.rest.clone(),
+                    body,
+                    is_static: false,
+                }
+            }
+            None => match &shape.ctor {
+                Some(pc) => pc.clone(),
+                None => JsMethod {
+                    name: "constructor".to_string(),
+                    params: Vec::new(),
+                    rest: None,
+                    body: Vec::new(),
+                    is_static: false,
+                },
+            },
+        };
+        shape.ctor = Some(eff_ctor.clone());
+        let lowered_fields: Vec<(String, JsExpr)> = shape
+            .fields
+            .iter()
+            .map(|(n, e)| (n.clone(), self.lower_expr(e)))
+            .collect();
+        let mut field_used: HashSet<String> = HashSet::new();
+        let mut field_edges: Vec<usize> = Vec::new();
+        for (_, fe) in lowered_fields.iter() {
+            let mut w = Walk {
+                locals: HashSet::new(),
+                used: HashSet::new(),
+                edges: Vec::new(),
+            };
+            w.expr(fe, &self.fn_ids, &self.class_ids);
+            field_used.extend(w.used);
+            field_edges.extend(w.edges);
+        }
+        let inst = shape.inst_methods.clone();
+        let mut attached: Vec<(String, usize)> = Vec::new();
+        let mut method_ids: Vec<usize> = Vec::new();
+        for m in inst.iter() {
+            self.note_params(&m.params, &m.rest);
+            let id = self.new_def();
+            let lb = self.lower_stmts(&m.body);
+            let mut d = self.defs[id].clone();
+            d.params = m.params.clone();
+            d.rest = m.rest.clone();
+            d.body = lb;
+            self.defs[id] = d;
+            attached.push((m.name.clone(), id));
+            method_ids.push(id);
+        }
+        self.note_params(&eff_ctor.params, &eff_ctor.rest);
+        let cid = self.new_def();
+        let lb = self.lower_stmts(&eff_ctor.body);
+        let mut d = self.defs[cid].clone();
+        d.params = eff_ctor.params.clone();
+        d.rest = eff_ctor.rest.clone();
+        d.body = lb;
+        d.is_ctor = true;
+        d.extra_used = field_used;
+        d.extra_edges = method_ids;
+        d.extra_edges.extend(field_edges);
+        self.defs[cid] = d;
+        self.class_ids.insert(name.to_string(), cid);
+        self.class_fields.insert(cid, lowered_fields);
+        self.class_attached.insert(cid, attached);
+        let statics = shape.statics.clone();
+        let mut static_entries: Vec<ObjItem> = Vec::new();
+        for m in statics.iter() {
+            self.note_params(&m.params, &m.rest);
+            let id = self.new_def();
+            let lb = self.lower_stmts(&m.body);
+            let mut d = self.defs[id].clone();
+            d.params = m.params.clone();
+            d.rest = m.rest.clone();
+            d.body = lb;
+            self.defs[id] = d;
+            static_entries.push(ObjItem::Prop(m.name.clone(), JsExpr::FnRef { id }));
+        }
+        self.class_shapes.insert(name.to_string(), shape);
+        JsStmt::VarDecl {
+            name: name.to_string(),
+            init: Some(JsExpr::Object(static_entries)),
+            line,
+            col,
+        }
+    }
 }
 
 #[derive(Clone)]
 enum LoopKind {
     Plain,
     Labeled { brk: String, cont: String },
+    Switch { label: String },
 }
 
 struct Gen {
     out: String,
     indent: usize,
     tmp: usize,
-    fn_names: HashSet<String>,
+    fn_ids: HashMap<String, usize>,
+    class_ids: HashMap<String, usize>,
+    var_names: HashSet<String>,
+    free: Vec<Vec<String>>,
     errors: Vec<String>,
     loop_stack: Vec<LoopKind>,
+    try_depth: usize,
+    class_fields: HashMap<usize, Vec<(String, JsExpr)>>,
+    class_attached: HashMap<usize, Vec<(String, usize)>>,
+    defs: Vec<FnDef>,
 }
 
 fn rname(name: &str) -> String {
@@ -77,158 +878,58 @@ fn rust_string(s: &str) -> String {
     out
 }
 
-fn collect_functions(stmts: &[JsStmt], out: &mut Vec<FnDef>, seen: &mut HashSet<String>) {
-    for s in stmts {
-        collect_stmt(s, out, seen);
-    }
-}
-
-fn collect_stmt(s: &JsStmt, out: &mut Vec<FnDef>, seen: &mut HashSet<String>) {
-    match s {
-        JsStmt::FuncDecl {
-            name, params, body, ..
-        } => {
-            if !seen.contains(name) {
-                seen.insert(name.clone());
-                out.push(FnDef {
-                    name: name.clone(),
-                    params: params.clone(),
-                    body: body.clone(),
-                });
-            }
-            collect_functions(body, out, seen);
-        }
-        JsStmt::VarDecl {
-            name,
-            init: Some(JsExpr::Arrow { params, body }),
-            ..
-        } => {
-            if !seen.contains(name) {
-                seen.insert(name.clone());
-                let body_stmts = match body {
-                    ArrowBody::Expr(e) => vec![JsStmt::Return(Some((**e).clone()))],
-                    ArrowBody::Block(b) => b.clone(),
-                };
-                let def = FnDef {
-                    name: name.clone(),
-                    params: params.clone(),
-                    body: body_stmts.clone(),
-                };
-                out.push(def);
-                collect_functions(&body_stmts, out, seen);
-            }
-        }
-        JsStmt::VarDecl { init: Some(e), .. } => collect_expr(e, out, seen),
-        JsStmt::VarDecl { init: None, .. } => {}
-        JsStmt::ExprStmt(e) => collect_expr(e, out, seen),
-        JsStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            collect_expr(cond, out, seen);
-            collect_functions(then_body, out, seen);
-            collect_functions(else_body, out, seen);
-        }
-        JsStmt::While { cond, body } => {
-            collect_expr(cond, out, seen);
-            collect_functions(body, out, seen);
-        }
-        JsStmt::For {
-            init,
-            cond,
-            step,
-            body,
-        } => {
-            if let Some(i) = init {
-                collect_stmt(i, out, seen);
-            }
-            if let Some(c) = cond {
-                collect_expr(c, out, seen);
-            }
-            if let Some(st) = step {
-                collect_expr(st, out, seen);
-            }
-            collect_functions(body, out, seen);
-        }
-        JsStmt::ForOf { iter, body, .. } => {
-            collect_expr(iter, out, seen);
-            collect_functions(body, out, seen);
-        }
-        JsStmt::Return(Some(e)) => collect_expr(e, out, seen),
-        JsStmt::Block(b) => collect_functions(b, out, seen),
-        _ => {}
-    }
-}
-
-fn collect_expr(e: &JsExpr, out: &mut Vec<FnDef>, seen: &mut HashSet<String>) {
-    match e {
-        JsExpr::Array(items) => {
-            for x in items {
-                collect_expr(x, out, seen);
-            }
-        }
-        JsExpr::Object(entries) => {
-            for (_, x) in entries {
-                collect_expr(x, out, seen);
-            }
-        }
-        JsExpr::Unary { expr, .. } => collect_expr(expr, out, seen),
-        JsExpr::Update { target, .. } => collect_expr(target, out, seen),
-        JsExpr::Binary { left, right, .. } => {
-            collect_expr(left, out, seen);
-            collect_expr(right, out, seen);
-        }
-        JsExpr::Logical { left, right, .. } => {
-            collect_expr(left, out, seen);
-            collect_expr(right, out, seen);
-        }
-        JsExpr::Assign { target, value, .. } => {
-            collect_expr(target, out, seen);
-            collect_expr(value, out, seen);
-        }
-        JsExpr::Call { callee, args, .. } => {
-            collect_expr(callee, out, seen);
-            for a in args {
-                collect_expr(a, out, seen);
-            }
-        }
-        JsExpr::Member { obj, .. } => collect_expr(obj, out, seen),
-        JsExpr::Index { obj, index } => {
-            collect_expr(obj, out, seen);
-            collect_expr(index, out, seen);
-        }
-        JsExpr::Template(parts) => {
-            for p in parts {
-                if let TplPart::Expr(x) = p {
-                    collect_expr(x, out, seen);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 pub fn generate(stmts: &[JsStmt], label: &str) -> Result<String, Vec<String>> {
-    let mut defs: Vec<FnDef> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    collect_functions(stmts, &mut defs, &mut seen);
+    let mut lower = Lower {
+        defs: Vec::new(),
+        fn_ids: HashMap::new(),
+        class_ids: HashMap::new(),
+        class_shapes: HashMap::new(),
+        class_fields: HashMap::new(),
+        class_attached: HashMap::new(),
+        errors: Vec::new(),
+        declared: HashSet::new(),
+    };
+    let lowered = lower.lower_stmts(stmts);
+    compute_free(&mut lower.defs, &lower.fn_ids, &lower.class_ids);
+    let defs_len = lower.defs.len();
+    let free: Vec<Vec<String>> = lower.defs.iter().map(|d| d.free.clone()).collect();
     let mut g = Gen {
         out: String::new(),
         indent: 0,
         tmp: 0,
-        fn_names: seen,
-        errors: Vec::new(),
+        fn_ids: lower.fn_ids,
+        class_ids: lower.class_ids,
+        var_names: lower.declared,
+        free,
+        errors: lower.errors,
         loop_stack: Vec::new(),
+        try_depth: 0,
+        class_fields: lower.class_fields,
+        class_attached: lower.class_attached,
+        defs: lower.defs,
     };
     g.emit_header(label);
-    for d in &defs {
-        g.emit_function(d);
+    g.indent = 0;
+    g.line("fn __js_dispatch(id: usize, env: &[(String, JsVal)], args: &[JsVal]) -> JsVal {");
+    g.indent += 1;
+    g.line("match id {");
+    for i in 0..defs_len {
+        g.line(&format!("{} => __f_{}(env, args),", i, i));
+    }
+    g.line("_ => JsVal::Undef,");
+    g.line("}");
+    g.indent -= 1;
+    g.line("}");
+    g.out.push('\n');
+    for i in 0..defs_len {
+        g.emit_function(i);
     }
     g.indent = 0;
     g.line("fn main() {");
     g.indent += 1;
-    g.emit_stmts(stmts);
+    g.line("std::panic::set_hook(Box::new(|_: &std::panic::PanicHookInfo| {}));");
+    g.line("let mut __v_this: JsVal = JsVal::Undef;");
+    g.emit_stmts(&lowered);
     g.indent -= 1;
     g.line("}");
     if !g.errors.is_empty() {
@@ -256,9 +957,12 @@ impl Gen {
     }
 
     fn emit_header(&mut self, label: &str) {
-        self.out.push_str("#![allow(dead_code, unused_variables, unused_mut, unused_assignments, non_snake_case, unused_parens, unreachable_code, unreachable_patterns)]\n");
+        self.out.push_str("#![allow(dead_code, unused_variables, unused_mut, unused_assignments, non_snake_case, unused_parens, unreachable_code, unreachable_patterns, unused_braces, unused_imports)]\n");
         self.out.push_str("// Generated by Qantara (JavaScript frontend) from ");
-        let clean: String = label.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+        let clean: String = label
+            .chars()
+            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+            .collect();
         self.out.push_str(&clean);
         self.out.push_str("\n\n");
         self.out.push_str(RUNTIME);
@@ -268,13 +972,69 @@ impl Gen {
         self.out.push('\n');
     }
 
-    fn emit_function(&mut self, def: &FnDef) {
+    fn env_expr(&mut self, fid: usize) -> String {
+        let vars = if fid < self.free.len() {
+            self.free[fid].clone()
+        } else {
+            Vec::new()
+        };
+        let mut parts: Vec<String> = Vec::new();
+        for v in vars {
+            parts.push(format!(
+                "({}.to_string(), __v_{}.clone())",
+                rust_string(&v),
+                rname(&v)
+            ));
+        }
+        format!("vec![{}]", parts.join(", "))
+    }
+
+    fn emit_function(&mut self, id: usize) {
+        let def = self.defs[id].clone();
         self.indent = 0;
         self.line(&format!(
-            "fn __f_{}(__args: &[JsVal]) -> JsVal {{",
-            rname(&def.name)
+            "fn __f_{}(__env: &[(String, JsVal)], __args: &[JsVal]) -> JsVal {{",
+            id
         ));
         self.indent += 1;
+        if def.is_ctor {
+            self.line("let mut __v_this: JsVal = js_obj(Vec::new());");
+        } else {
+            self.line("let mut __v_this: JsVal = js_env_get(__env, \"this\");");
+        }
+        for f in def.free.clone() {
+            if f == "this" {
+                continue;
+            }
+            self.line(&format!(
+                "let mut __v_{} = js_env_get(__env, {});",
+                rname(&f),
+                rust_string(&f)
+            ));
+        }
+        self.line("match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> JsVal {");
+        self.indent += 1;
+        if def.is_ctor {
+            let fields = self.class_fields.get(&id).cloned().unwrap_or_default();
+            for (fname, fexpr) in fields {
+                let v = self.emit_expr(&fexpr);
+                self.line(&format!(
+                    "js_set_member(&mut __v_this, &JsVal::Str({}.to_string()), {});",
+                    rust_string(&fname),
+                    v
+                ));
+            }
+            let attached = self.class_attached.get(&id).cloned().unwrap_or_default();
+            for (mname, mid) in attached {
+                let env = self.env_expr(mid);
+                self.line(&format!(
+                    "js_set_member(&mut __v_this, &JsVal::Str({}.to_string()), __make_fn({}, {}));",
+                    rust_string(&mname),
+                    mid,
+                    env
+                ));
+            }
+        }
         for (i, p) in def.params.iter().enumerate() {
             self.line(&format!(
                 "let mut __v_{} = __args.get({}).cloned().unwrap_or(JsVal::Undef);",
@@ -282,8 +1042,29 @@ impl Gen {
                 i
             ));
         }
+        if let Some(r) = &def.rest {
+            self.line(&format!(
+                "let mut __v_{} = js_rest(__args, {});",
+                rname(r),
+                def.params.len()
+            ));
+        }
+        let prev_try = self.try_depth;
+        self.try_depth = 0;
         self.emit_stmts(&def.body);
-        self.line("JsVal::Undef");
+        self.try_depth = prev_try;
+        if def.is_ctor {
+            self.line("__v_this.clone()");
+        } else {
+            self.line("JsVal::Undef");
+        }
+        self.indent -= 1;
+        self.line("})) {");
+        self.indent += 1;
+        self.line("Ok(v) => v,");
+        self.line("Err(p) => js_func_unwind(p),");
+        self.indent -= 1;
+        self.line("}");
         self.indent -= 1;
         self.line("}");
         self.out.push('\n');
@@ -299,10 +1080,8 @@ impl Gen {
         match s {
             JsStmt::Empty => {}
             JsStmt::FuncDecl { .. } => {}
+            JsStmt::ClassDecl { .. } => {}
             JsStmt::VarDecl { name, init, .. } => {
-                if let Some(JsExpr::Arrow { .. }) = init {
-                    return;
-                }
                 let val = match init {
                     Some(e) => self.emit_expr(e),
                     None => "JsVal::Undef".to_string(),
@@ -408,31 +1187,182 @@ impl Gen {
                 self.indent -= 1;
                 self.line("}");
             }
+            JsStmt::Switch { disc, cases } => {
+                let id = self.new_tmp();
+                let sv = format!("__sw{}", id);
+                let cv = format!("__sc{}", id);
+                let lbl = format!("'sw{}", id);
+                self.line("{");
+                self.indent += 1;
+                let d = self.emit_expr(disc);
+                self.line(&format!("let {} = {};", sv, d));
+                self.line(&format!("let mut {}: i64 = -1;", cv));
+                for (i, c) in cases.iter().enumerate() {
+                    if let Some(t) = &c.test {
+                        let tv = self.emit_expr(t);
+                        self.line(&format!(
+                            "if {} < 0 && js_strict_eq(&{}, &{}) {{ {} = {}; }}",
+                            cv, sv, tv, cv, i
+                        ));
+                    }
+                }
+                if let Some(di) = cases.iter().position(|c| c.test.is_none()) {
+                    self.line(&format!("if {} < 0 {{ {} = {}; }}", cv, cv, di));
+                }
+                self.line(&format!("{}: {{", lbl));
+                self.indent += 1;
+                self.loop_stack.push(LoopKind::Switch {
+                    label: lbl.clone(),
+                });
+                for (i, c) in cases.iter().enumerate() {
+                    self.line(&format!("if {} >= 0 && {} <= {} {{", cv, cv, i));
+                    self.indent += 1;
+                    self.emit_stmts(&c.body);
+                    self.indent -= 1;
+                    self.line("}");
+                }
+                self.loop_stack.pop();
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+            }
+            JsStmt::Try {
+                body,
+                catch_name,
+                catch_body,
+                finally_body,
+            } => {
+                let id = self.new_tmp();
+                let resv = format!("__tr{}", id);
+                let pv = format!("__tp{}", id);
+                let qv = format!("__tq{}", id);
+                let cv = format!("__tc{}", id);
+                let has_catch = catch_name.is_some() || !catch_body.is_empty();
+                self.line("{");
+                self.indent += 1;
+                self.line(&format!(
+                    "let {} = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{",
+                    resv
+                ));
+                self.indent += 1;
+                self.try_depth += 1;
+                self.emit_stmts(body);
+                self.try_depth -= 1;
+                self.indent -= 1;
+                self.line("}));");
+                self.line(&format!("match {} {{", resv));
+                self.indent += 1;
+                self.line("Ok(_) => {");
+                self.indent += 1;
+                self.emit_stmts(finally_body);
+                self.indent -= 1;
+                self.line("}");
+                self.line(&format!("Err({}) => {{", pv));
+                self.indent += 1;
+                if has_catch {
+                    self.line(&format!("if js_is_return_marker({}.as_ref()) {{", pv));
+                    self.indent += 1;
+                    self.emit_stmts(finally_body);
+                    self.line(&format!("std::panic::resume_unwind({});", pv));
+                    self.indent -= 1;
+                    self.line("}");
+                    if let Some(n) = catch_name {
+                        self.line(&format!(
+                            "let mut __v_{} = js_exc_value({}.as_ref());",
+                            rname(n),
+                            pv
+                        ));
+                    }
+                    self.line(&format!(
+                        "let {} = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{",
+                        cv
+                    ));
+                    self.indent += 1;
+                    self.try_depth += 1;
+                    self.emit_stmts(catch_body);
+                    self.try_depth -= 1;
+                    self.indent -= 1;
+                    self.line("}));");
+                    self.emit_stmts(finally_body);
+                    self.line(&format!(
+                        "if let Err({}) = {} {{ std::panic::resume_unwind({}); }}",
+                        qv, cv, qv
+                    ));
+                } else {
+                    self.emit_stmts(finally_body);
+                    self.line(&format!("std::panic::resume_unwind({});", pv));
+                }
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+                self.indent -= 1;
+                self.line("}");
+            }
+            JsStmt::Throw(e) => {
+                let v = self.emit_expr(e);
+                self.line(&format!("js_throw_val(&{});", v));
+            }
             JsStmt::Return(v) => {
                 let val = match v {
                     Some(e) => self.emit_expr(e),
                     None => "JsVal::Undef".to_string(),
                 };
-                self.line(&format!("return {};", val));
+                if self.try_depth > 0 {
+                    self.line(&format!("js_return({});", val));
+                } else {
+                    self.line(&format!("return {};", val));
+                }
             }
             JsStmt::Break => {
                 let code = match self.loop_stack.last() {
                     Some(LoopKind::Labeled { brk, .. }) => format!("break {};", brk),
+                    Some(LoopKind::Switch { label }) => format!("break {};", label),
                     _ => "break;".to_string(),
                 };
                 self.line(&code);
             }
             JsStmt::Continue => {
-                let code = match self.loop_stack.last() {
-                    Some(LoopKind::Labeled { cont, .. }) => format!("break {};", cont),
-                    _ => "continue;".to_string(),
-                };
+                let mut code = "continue;".to_string();
+                for k in self.loop_stack.iter().rev() {
+                    match k {
+                        LoopKind::Switch { .. } => continue,
+                        LoopKind::Labeled { cont, .. } => {
+                            code = format!("break {};", cont);
+                            break;
+                        }
+                        LoopKind::Plain => {
+                            code = "continue;".to_string();
+                            break;
+                        }
+                    }
+                }
                 self.line(&code);
             }
         }
     }
 
     fn emit_args(&mut self, args: &[JsExpr]) -> String {
+        if args.iter().any(|a| matches!(a, JsExpr::Spread(_))) {
+            let id = self.new_tmp();
+            let v = format!("__va{}", id);
+            let mut code = format!("&{{ let mut {}: Vec<JsVal> = Vec::new(); ", v);
+            for a in args {
+                match a {
+                    JsExpr::Spread(inner) => {
+                        let e = self.emit_expr(inner);
+                        code.push_str(&format!("{}.extend(js_iter(&{})); ", v, e));
+                    }
+                    other => {
+                        let e = self.emit_expr(other);
+                        code.push_str(&format!("{}.push({}); ", v, e));
+                    }
+                }
+            }
+            code.push_str(&format!("{} }}", v));
+            return code;
+        }
         let mut parts: Vec<String> = Vec::new();
         for a in args {
             parts.push(self.emit_expr(a));
@@ -466,8 +1396,10 @@ impl Gen {
             JsExpr::Null => "JsVal::Null".to_string(),
             JsExpr::Undef => "JsVal::Undef".to_string(),
             JsExpr::Ident(name) => {
-                if self.fn_names.contains(name) {
-                    "JsVal::Undef".to_string()
+                if name == "this" {
+                    "__v_this.clone()".to_string()
+                } else if let Some(&id) = self.fn_ids.get(name) {
+                    format!("__fn_val({})", id)
                 } else {
                     format!("__v_{}.clone()", rname(name))
                 }
@@ -491,19 +1423,68 @@ impl Gen {
                 code
             }
             JsExpr::Array(items) => {
+                if items.iter().any(|x| matches!(x, JsExpr::Spread(_))) {
+                    let id = self.new_tmp();
+                    let v = format!("__ar{}", id);
+                    let mut code = format!("{{ let mut {}: Vec<JsVal> = Vec::new(); ", v);
+                    for it in items {
+                        match it {
+                            JsExpr::Spread(inner) => {
+                                let e = self.emit_expr(inner);
+                                code.push_str(&format!("{}.extend(js_iter(&{})); ", v, e));
+                            }
+                            other => {
+                                let e = self.emit_expr(other);
+                                code.push_str(&format!("{}.push({}); ", v, e));
+                            }
+                        }
+                    }
+                    code.push_str(&format!("JsVal::Arr({}) }}", v));
+                    return code;
+                }
                 let mut parts: Vec<String> = Vec::new();
                 for it in items {
                     parts.push(self.emit_expr(it));
                 }
                 format!("JsVal::Arr(vec![{}])", parts.join(", "))
             }
-            JsExpr::Object(entries) => {
-                let mut parts: Vec<String> = Vec::new();
-                for (k, v) in entries {
-                    let ev = self.emit_expr(v);
-                    parts.push(format!("({}.to_string(), {})", rust_string(k), ev));
+            JsExpr::Object(items) => {
+                let has_spread = items.iter().any(|x| matches!(x, ObjItem::Spread(_)));
+                if has_spread {
+                    let id = self.new_tmp();
+                    let v = format!("__ob{}", id);
+                    let mut code = format!("{{ let mut {}: Vec<(String, JsVal)> = Vec::new(); ", v);
+                    for it in items {
+                        match it {
+                            ObjItem::Prop(k, ex) => {
+                                let e = self.emit_expr(ex);
+                                code.push_str(&format!(
+                                    "js_obj_set(&mut {}, {}, {}); ",
+                                    v,
+                                    rust_string(k),
+                                    e
+                                ));
+                            }
+                            ObjItem::Spread(inner) => {
+                                let e = self.emit_expr(inner);
+                                code.push_str(&format!(
+                                    "for (__ek{}, __ev{}) in js_obj_entries(&{}) {{ js_obj_set(&mut {}, &__ek{}, __ev{}); }} ",
+                                    id, id, e, v, id, id
+                                ));
+                            }
+                        }
+                    }
+                    code.push_str(&format!("JsVal::Obj(Rc::new(RefCell::new({}))) }}", v));
+                    return code;
                 }
-                format!("JsVal::Obj(vec![{}])", parts.join(", "))
+                let mut parts: Vec<String> = Vec::new();
+                for it in items {
+                    if let ObjItem::Prop(k, ex) = it {
+                        let ev = self.emit_expr(ex);
+                        parts.push(format!("({}.to_string(), {})", rust_string(k), ev));
+                    }
+                }
+                format!("js_obj(vec![{}])", parts.join(", "))
             }
             JsExpr::Unary { op, expr } => {
                 let v = self.emit_expr(expr);
@@ -553,6 +1534,19 @@ impl Gen {
                     ),
                 }
             }
+            JsExpr::Cond {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                let c = self.emit_expr(cond);
+                let a = self.emit_expr(then_e);
+                let b = self.emit_expr(else_e);
+                format!(
+                    "{{ if js_truthy(&{}) {{ {} }} else {{ {} }} }}",
+                    c, a, b
+                )
+            }
             JsExpr::Update {
                 inc,
                 prefix,
@@ -582,8 +1576,7 @@ impl Gen {
                     _ => {
                         let read = self.emit_expr(target);
                         if *prefix {
-                            let val =
-                                format!("JsVal::Num(js_num(&{}) {} 1.0)", read, delta);
+                            let val = format!("JsVal::Num(js_num(&{}) {} 1.0)", read, delta);
                             self.assign_block(target, &val)
                         } else {
                             let id = self.new_tmp();
@@ -608,10 +1601,18 @@ impl Gen {
                         let cur = self.emit_expr(target);
                         let combined = match op {
                             AssignOp::Add => format!("js_add(&{}, &{})", cur, rhs),
-                            AssignOp::Sub => format!("JsVal::Num(js_num(&{}) - js_num(&{}))", cur, rhs),
-                            AssignOp::Mul => format!("JsVal::Num(js_num(&{}) * js_num(&{}))", cur, rhs),
-                            AssignOp::Div => format!("JsVal::Num(js_num(&{}) / js_num(&{}))", cur, rhs),
-                            AssignOp::Rem => format!("JsVal::Num(js_num(&{}) % js_num(&{}))", cur, rhs),
+                            AssignOp::Sub => {
+                                format!("JsVal::Num(js_num(&{}) - js_num(&{}))", cur, rhs)
+                            }
+                            AssignOp::Mul => {
+                                format!("JsVal::Num(js_num(&{}) * js_num(&{}))", cur, rhs)
+                            }
+                            AssignOp::Div => {
+                                format!("JsVal::Num(js_num(&{}) / js_num(&{}))", cur, rhs)
+                            }
+                            AssignOp::Rem => {
+                                format!("JsVal::Num(js_num(&{}) % js_num(&{}))", cur, rhs)
+                            }
                             AssignOp::Assign => rhs.clone(),
                         };
                         self.assign_block(target, &combined)
@@ -624,6 +1625,35 @@ impl Gen {
                 line,
                 col,
             } => self.emit_call(callee, args, *line, *col),
+            JsExpr::New {
+                callee,
+                args,
+                line,
+                col,
+            } => {
+                let arr = self.emit_args(args);
+                match &**callee {
+                    JsExpr::Ident(name) => {
+                        if name == "Error" || name == "TypeError" || name == "RangeError" {
+                            return format!(
+                                "{{ let __na: &[JsVal] = {}; js_error({}, &js_str(&js_arg(__na, 0))) }}",
+                                arr,
+                                rust_string(name)
+                            );
+                        }
+                        if let Some(&cid) = self.class_ids.get(name) {
+                            let env = self.env_expr(cid);
+                            return format!("__f_{}(&{}, {})", cid, env, arr);
+                        }
+                        self.err(*line, *col, &format!("unknown class '{}'", name));
+                        "JsVal::Undef".to_string()
+                    }
+                    _ => {
+                        self.err(*line, *col, "unsupported new expression");
+                        "JsVal::Undef".to_string()
+                    }
+                }
+            }
             JsExpr::Member { obj, prop } => {
                 if let JsExpr::Ident(oname) = &**obj {
                     if oname == "Math" {
@@ -632,7 +1662,9 @@ impl Gen {
                             "E" => return "JsVal::Num(std::f64::consts::E)".to_string(),
                             "LN2" => return "JsVal::Num(std::f64::consts::LN_2)".to_string(),
                             "LN10" => return "JsVal::Num(std::f64::consts::LN_10)".to_string(),
-                            "SQRT2" => return "JsVal::Num(std::f64::consts::SQRT_2)".to_string(),
+                            "SQRT2" => {
+                                return "JsVal::Num(std::f64::consts::SQRT_2)".to_string()
+                            }
                             _ => {}
                         }
                     }
@@ -650,12 +1682,14 @@ impl Gen {
                 format!("js_get(&{}, &{})", o, i)
             }
             JsExpr::Arrow { .. } => {
-                self.errors.push(
-                    "arrow functions are only supported when assigned to const/let at statement level"
-                        .to_string(),
-                );
+                self.errors.push("internal: unlowered arrow function".to_string());
                 "JsVal::Undef".to_string()
             }
+            JsExpr::FnRef { id } => {
+                let env = self.env_expr(*id);
+                format!("__make_fn({}, {})", id, env)
+            }
+            JsExpr::Spread(inner) => self.emit_expr(inner),
         }
     }
 
@@ -669,8 +1703,12 @@ impl Gen {
         match callee {
             JsExpr::Ident(name) => {
                 let arr = self.emit_args(args);
-                if self.fn_names.contains(name) {
-                    return format!("__f_{}({})", rname(name), arr);
+                if let Some(&id) = self.fn_ids.get(name) {
+                    let env = self.env_expr(id);
+                    if env == "vec![]" {
+                        return format!("__f_{}(&[], {})", id, arr);
+                    }
+                    return format!("__f_{}(&{}, {})", id, env, arr);
                 }
                 match name.as_str() {
                     "parseInt" => format!("js_parse_int({})", arr),
@@ -679,8 +1717,17 @@ impl Gen {
                     "String" => format!("JsVal::Str(js_str(&js_arg({}, 0)))", arr),
                     "Boolean" => format!("JsVal::Bool(js_truthy(&js_arg({}, 0)))", arr),
                     "isNaN" => format!("JsVal::Bool(js_num(&js_arg({}, 0)).is_nan())", arr),
-                    "isFinite" => format!("JsVal::Bool(js_num(&js_arg({}, 0)).is_finite())", arr),
+                    "isFinite" => {
+                        format!("JsVal::Bool(js_num(&js_arg({}, 0)).is_finite())", arr)
+                    }
                     _ => {
+                        if self.var_names.contains(name) {
+                            return format!(
+                                "js_call(&__v_{}.clone(), {})",
+                                rname(name),
+                                arr
+                            );
+                        }
                         self.err(line, col, &format!("unknown function '{}'", name));
                         "JsVal::Undef".to_string()
                     }
@@ -704,6 +1751,16 @@ impl Gen {
                             "JsVal::Bool(matches!(js_arg({}, 0), JsVal::Arr(_)))",
                             arr
                         );
+                    }
+                    if oname == "JSON" {
+                        if prop == "stringify" {
+                            let arr = self.emit_args(args);
+                            return format!("js_json_stringify(&js_arg({}, 0))", arr);
+                        }
+                        if prop == "parse" {
+                            let arr = self.emit_args(args);
+                            return format!("js_json_parse(&js_str(&js_arg({}, 0)))");
+                        }
                     }
                 }
                 let mut arg_codes: Vec<String> = Vec::new();
@@ -758,11 +1815,7 @@ impl Gen {
         match target {
             JsExpr::Ident(name) => {
                 let n = rname(name);
-                format!(
-                    "{{ __v_{n} = {v}; __v_{n}.clone() }}",
-                    n = n,
-                    v = value
-                )
+                format!("{{ __v_{n} = {v}; __v_{n}.clone() }}", n = n, v = value)
             }
             JsExpr::Member { obj, prop } => {
                 let obj_code = self.emit_expr(obj);
