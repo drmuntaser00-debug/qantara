@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.34.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.35.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
@@ -29,7 +29,7 @@
 | `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
 | `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/repair_request/try_fix/version |
 | **`src/repair.rs`** | **الإصلاح بالـAI (v0.32.0)**: بناء JSON الـrepair hook، تشغيل `--repair-cmd`/`--repair-rounds`، وأدوات MCP |
-| **`src/plan/`** | **العقل المنطقي (v0.34.0)**: `knowledge` (كتالوج الوحدات)، `planner` (اختيار/ترتيب/`plan.json`/تحقق)، `templates` + `sources` (توليد المشروع)، `cli` (`qantara new`/`qantara plan`) |
+| **`src/plan/`** | **العقل المنطقي (v0.34.0، ومعاملات وتركيب v0.35.0)**: `knowledge` (كتالوج الوحدات)، `params` (`--set` والقيم الافتراضية)، `planner` (اختيار/ترتيب/`plan.json`/تحقق)، `templates` + `sources` + `webgen` (توليد المشروع وtheme/web_ui)، `cli` (`qantara new`/`qantara plan`) |
 | `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo و`tests/project.rs` لوضع المشروع |
 | `fixtures_go/` | fixtures للـGo (16) |
 | `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (94) وللـJavaScript (22) وللـTypeScript (10) |
@@ -309,6 +309,36 @@ rustc out.rs -o out && ./out
 | `calculator` | مفسّر تعابير (+ - * / % ^ أقواس) مع REPL | `src/calculator.rs` | calculator, math, حاسبة |
 | `unit_tests` | اختبارات `tests/generated.rs` تغطي الوحدات المختارة (بتخلي المشروع lib + bin) | `tests/generated.rs` | test, unit tests, اختبار |
 | `readme` | `README.md` للمشروع المولّد | `README.md` | readme, docs, توثيق |
+| `theme` | ثوابت الثيم (ألوان + حجم خط + dark/light) مع ألوان ANSI 24-bit للطرفية وCSS variables للويب | `src/theme.rs` | theme, color, dark, light, ثيم, ألوان |
+| `web_ui` | صفحات HTML/CSS مدمجة فوق `http_server`: هيدر + سايدبار اختياري + `/page/<name>` + `/static/app.css` (يحتاج `http_server` و`theme`) | `src/web.rs` | web ui, dashboard, html, css, موقع, لوحة تحكم |
+
+### المعاملات وقواعد التركيب (v0.35.0)
+
+من v0.35.0 المخطّط بياخد معاملات (`--set key=value` ويتكرر، أو `--set=key=value`) وكمان مواصفات مكتوبة جوه الهدف (`key=value` ككلمة مستقلة):
+
+    qantara new "web ui dashboard" --set primary=#FF6347 --set accent=#1E90FF --set theme=dark \
+      --set sidebar=true --set sidebar_items=home,tasks,settings --set font_size=14 \
+      --set app_name=shop --set currency=EGP --out shop_web
+
+    qantara new "تطبيق قائمة مهام" --set primary=#FF6347 --set accent=#1E90FF --out todo_ar
+    qantara new "لوحة تحكم ثيم داكن sidebar_items=home,tasks,settings primary=#FF6347 font_size=14" --out لوحتي
+    qantara plan "web ui" --set theme=dark --json
+
+| المفتاح | القيمة | الافتراضي | بيأثر على |
+|---|---|---|---|
+| `primary` | لون `#RRGGBB` (أو `#RGB`) | `#2563EB` | `theme` (ANSI + CSS) |
+| `accent` | لون `#RRGGBB` | `#F59E0B` | `theme` (CSS) |
+| `background` / `surface` / `text` | ألوان `#RRGGBB` | حسب `theme`: لايت `#FFFFFF`/`#F4F6F8`/`#1F2328`، دارك `#12141A`/`#1B2028`/`#E8EAED` | `theme` + `web_ui` |
+| `theme` | `dark` أو `light` | `light` | لوحة الألوان الافتراضية |
+| `sidebar` | `true` أو `false` | `false` | `web_ui` (سايدبار وصفحات) |
+| `sidebar_items` | عناصر مفصولة بفواصل (حد أقصى 10) | `home,settings` لو `sidebar=true` | `web_ui` (كل عنصر → صفحة ومسار `/page/<slug>`) |
+| `font_size` | رقم صحيح 8..48 | `16` | `theme` (CSS) |
+| `app_name` | نص 1..60 حرف | اسم الـcrate | العنوان والبانر |
+| `currency` | كود زي `EGP`/`USD` | `USD` | عرض العملة في صفحات الويب |
+
+- **وحدة `theme`** (تُختار تلقائيًا لو اتحدد أي معامل ثيم، أو بكلمة زي theme/color/dark): `src/theme.rs` فيه `ThemeTokens` وثوابت بألوانك، `ansi_fg`/`ansi_bg`/`paint`/`banner` بألوان ANSI 24-bit (التطبيقات الطرفية المولّدة بتطبع بانر ملوّن)، و`css_variables()`.
+- **وحدة `web_ui`** (تحتاج `http_server` و`theme`): `src/web.rs` بصفحات HTML/CSS مدمجة بدون أي أصول خارجية — هيدر، سايدبار اختياري فيه العناصر، صفحة لكل عنصر، ومسارات `/` و`/page/<name>` و`/static/app.css`، وكل الألوان متغيرات CSS من الثيم.
+- **قواعد التركيب**: السايدبار (`sidebar=true` أو `sidebar_items`) بيضيف `web_ui` (ومعاه `http_server` و`theme`)؛ ولو الهدف فيه `todo_cli` أو `calculator` بيرفض بخطأ واضح لأن `http_server` بيتعارض معاهم. الثيم بيتطبق على `cli_app` (ANSI) و`web_ui` (CSS vars)، ولو `theme` لوحده بيلتّف كـlib. كل حافة تركيب بتتسجل في `"composition"` في `plan.json`، والمعاملات المحلولة بقيمها و`default` في `"params"`.
 
 الحدود (معلنة):
 
@@ -393,6 +423,15 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.35.0
+
+- **معاملات المخطّط**: `--set key=value` (يتكرر) و`key=value` جوه الهدف (إنجليزي أو عربي): `primary`, `accent`, `background`, `surface`, `text`, `theme=dark|light`, `sidebar=true|false`, `sidebar_items=home,tasks,settings`, `font_size`, `app_name`, `currency`؛ مفتاح مجهول → رفض واضح بقائمة المفاتيح.
+- **`theme`**: `src/theme.rs` بثوابت الثيم و`ansi_fg`/`paint`/`banner` (ANSI 24-bit) و`css_variables()`؛ التطبيقات الطرفية المولّدة بتطبع بانر ملوّن.
+- **`web_ui`**: `src/web.rs` صفحات HTML/CSS مدمجة فوق `http_server`: هيدر + سايدبار اختياري (عناصر → صفحات) + `/` و`/page/<name>` و`/static/app.css` باستخدام متغيرات CSS من الثيم.
+- **قواعد تركيب**: سايدبار يحتاج `web_ui` (وليّس مع `todo_cli`/`calculator`)، الثيم على `cli_app` و`web_ui`، و`dark/light` يغيّر لوحة الألوان.
+- **`plan.json`**: قسم `params` (قيمة + `default`) وقسم `composition` (حافة `component` → `attaches_to` + قاعدة).
+- **اختبارات**: `tests/plan_v35.rs` (تحليل المعاملات، رفض المجهول، المواصفات داخل الهدف، فرق dark/light، عناصر السايدبار والصفحات والمسارات، الحتمية، `plan.json`، قواعد التركيب، وبناء+اختبار 3 مشاريع مولّدة بـcargo) + README «المعاملات وقواعد التركيب» + CHANGELOG.
 
 ## ما الجديد في v0.34.0
 

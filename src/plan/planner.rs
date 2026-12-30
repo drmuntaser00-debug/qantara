@@ -3,6 +3,7 @@
 use crate::plan::knowledge::{
     capabilities, catalogue_index, find_capability, matches_keyword, normalize,
 };
+use crate::plan::params::{self, Params};
 use std::path::Path;
 
 #[derive(Clone, Debug)]
@@ -30,6 +31,15 @@ pub struct Plan {
     pub order: Vec<String>,
     pub conflicts: Vec<(String, String)>,
     pub files: Vec<String>,
+    pub params: Params,
+    pub composition: Vec<Composition>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Composition {
+    pub component: String,
+    pub attaches_to: String,
+    pub rule: String,
 }
 
 fn refusal(goal: &str) -> String {
@@ -126,7 +136,20 @@ pub fn planned_files(plan: &Plan) -> Vec<String> {
 }
 
 pub fn plan_goal(goal: &str) -> Result<Plan, String> {
-    let goal_trim = goal.trim();
+    plan_goal_with_params(goal, &[])
+}
+
+pub fn plan_goal_with_params(
+    goal: &str,
+    cli_pairs: &[(String, String)],
+) -> Result<Plan, String> {
+    let (goal_only, inline_pairs) = params::split_inline(goal);
+    let mut all_pairs = inline_pairs;
+    for pair in cli_pairs {
+        all_pairs.push(pair.clone());
+    }
+    let mut resolved = params::resolve(&all_pairs)?;
+    let goal_trim = goal_only.trim();
     if goal_trim.is_empty() {
         return Err(refusal(goal_trim));
     }
@@ -181,6 +204,39 @@ pub fn plan_goal(goal: &str) -> Result<Plan, String> {
         } else {
             chosen.push(cand);
         }
+    }
+
+    let theme_configured = resolved
+        .explicit
+        .iter()
+        .any(|k| params::theme_related_key(k));
+    if theme_configured && !chosen.iter().any(|c| c.id == "theme") {
+        let key = resolved
+            .explicit
+            .iter()
+            .find(|k| params::theme_related_key(k))
+            .cloned()
+            .unwrap_or_else(|| "theme".to_string());
+        chosen.push(Chosen {
+            id: "theme".to_string(),
+            reason: format!("configured by parameter {}", key),
+            matched_keywords: Vec::new(),
+            required_by: Vec::new(),
+        });
+    }
+    if resolved.sidebar && !chosen.iter().any(|c| c.id == "web_ui") {
+        if let Some(blocker) = chosen.iter().find(|c| c.id == "todo_cli" || c.id == "calculator") {
+            return Err(format!(
+                "error: sidebar=true requires web_ui (http_server), which conflicts with {}",
+                blocker.id
+            ));
+        }
+        chosen.push(Chosen {
+            id: "web_ui".to_string(),
+            reason: "required by sidebar=true".to_string(),
+            matched_keywords: Vec::new(),
+            required_by: Vec::new(),
+        });
     }
 
     let mut changed = true;
@@ -239,7 +295,13 @@ pub fn plan_goal(goal: &str) -> Result<Plan, String> {
 
     chosen.sort_by_key(|c| catalogue_index(&c.id));
     let substantive = chosen.iter().any(|c| match find_capability(&c.id) {
-        Some(cap) => cap.binary || cap.id == "auth" || cap.id == "file_store",
+        Some(cap) => {
+            cap.binary
+                || cap.id == "auth"
+                || cap.id == "file_store"
+                || cap.id == "theme"
+                || cap.id == "web_ui"
+        }
         None => false,
     });
     if !substantive {
@@ -265,10 +327,55 @@ pub fn plan_goal(goal: &str) -> Result<Plan, String> {
         order,
         conflicts,
         files: Vec::new(),
+        params: resolved,
+        composition: Vec::new(),
     };
     plan.crate_name = default_crate_name(&plan);
+    plan.params.set_app_name_default(&plan.crate_name);
+    plan.composition = build_composition(&plan);
     plan.files = planned_files(&plan);
     Ok(plan)
+}
+
+fn build_composition(plan: &Plan) -> Vec<Composition> {
+    let mut out: Vec<Composition> = Vec::new();
+    let has = |id: &str| plan.chosen.iter().any(|c| c.id == id);
+    if has("theme") && has("cli_app") {
+        out.push(Composition {
+            component: "theme".to_string(),
+            attaches_to: "cli_app".to_string(),
+            rule: "ANSI 24-bit colors in CLI output".to_string(),
+        });
+    }
+    if has("theme") && has("web_ui") {
+        out.push(Composition {
+            component: "theme".to_string(),
+            attaches_to: "web_ui".to_string(),
+            rule: "CSS variables in HTML pages and /static/app.css".to_string(),
+        });
+    }
+    if plan.params.sidebar && has("web_ui") {
+        out.push(Composition {
+            component: "sidebar".to_string(),
+            attaches_to: "web_ui".to_string(),
+            rule: "sidebar only valid with web_ui; items become pages".to_string(),
+        });
+    }
+    if has("web_ui") && has("http_server") {
+        out.push(Composition {
+            component: "web_ui".to_string(),
+            attaches_to: "http_server".to_string(),
+            rule: "serves /, /page/<name> and /static/app.css".to_string(),
+        });
+    }
+    if has("theme") && !has("cli_app") && !has("web_ui") {
+        out.push(Composition {
+            component: "theme".to_string(),
+            attaches_to: "lib".to_string(),
+            rule: "standalone theme tokens".to_string(),
+        });
+    }
+    out
 }
 
 fn json_escape(s: &str) -> String {
@@ -392,6 +499,22 @@ impl Plan {
             ));
         }
         s.push_str("],\n");
+        s.push_str("  \"params\": ");
+        s.push_str(&self.params.to_json());
+        s.push_str(",\n");
+        s.push_str("  \"composition\": [");
+        for (i, edge) in self.composition.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            s.push_str(&format!(
+                "{{\"component\": \"{}\", \"attaches_to\": \"{}\", \"rule\": \"{}\"}}",
+                json_escape(&edge.component),
+                json_escape(&edge.attaches_to),
+                json_escape(&edge.rule)
+            ));
+        }
+        s.push_str("],\n");
         s.push_str(&format!("  \"files\": {}\n", json_str_array(&self.files)));
         s.push_str("}\n");
         s
@@ -411,6 +534,16 @@ pub fn summary(plan: &Plan) -> String {
         s.push_str(&format!("  - {} ({})\n", e.id, e.reason));
     }
     s.push_str(&format!("  order: {}\n", plan.order.join(" -> ")));
+    if !plan.params.explicit.is_empty() {
+        let pairs: Vec<String> = plan
+            .params
+            .resolved_pairs()
+            .into_iter()
+            .filter(|(k, _)| plan.params.is_explicit(k))
+            .map(|(k, v)| format!("{}={}", k, v))
+            .collect();
+        s.push_str(&format!("  params: {}\n", pairs.join(" ")));
+    }
     s
 }
 

@@ -1,10 +1,11 @@
 use crate::plan::planner::{
-    generate_project, plan_goal, render_text, sanitize_crate_name, summary, verify_project,
+    generate_project, plan_goal_with_params, render_text, sanitize_crate_name, summary,
+    verify_project,
 };
 use std::path::PathBuf;
 
 pub fn print_help() {
-    println!("qantara new <goal...> [-o <dir>] [--json] [--verify|--no-verify] [--name <crate>]");
+    println!("qantara new <goal...> [-o <dir>] [--json] [--verify|--no-verify] [--name <crate>] [--set key=value]...");
     println!("Build a complete std-only Rust project from a short goal description.");
     println!();
     println!("USAGE:");
@@ -17,6 +18,8 @@ pub fn print_help() {
     println!("    --verify          run cargo build (and cargo test) on the output (default when cargo is available)");
     println!("    --no-verify       skip cargo verification");
     println!("    --name <crate>    override the crate name");
+    println!("    --set key=value   set a parameter (repeatable); keys: {}", crate::plan::params::valid_keys_line());
+    println!("    inline specs      key=value tokens inside the goal text, e.g. \"web ui primary=#FF6347 sidebar=true\"");
     println!("    -h, --help        show this help");
 }
 
@@ -26,6 +29,7 @@ pub fn run(args: &[String], create: bool) -> i32 {
     let mut verify = true;
     let mut verify_explicit = false;
     let mut name_opt: Option<String> = None;
+    let mut set_pairs: Vec<(String, String)> = Vec::new();
     let mut goal_parts: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -63,6 +67,33 @@ pub fn run(args: &[String], create: bool) -> i32 {
         } else if let Some(v) = a.strip_prefix("--name=") {
             name_opt = Some(v.to_string());
             i += 1;
+        } else if a == "--set" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --set needs key=value");
+                return 2;
+            }
+            let spec = &args[i + 1];
+            match spec.split_once('=') {
+                Some((k, v)) if !k.trim().is_empty() => {
+                    set_pairs.push((k.trim().to_string(), v.to_string()));
+                }
+                _ => {
+                    eprintln!("error: --set needs key=value (got '{}')", spec);
+                    return 2;
+                }
+            }
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--set=") {
+            match v.split_once('=') {
+                Some((k, val)) if !k.trim().is_empty() => {
+                    set_pairs.push((k.trim().to_string(), val.to_string()));
+                }
+                _ => {
+                    eprintln!("error: --set needs key=value (got '{}')", v);
+                    return 2;
+                }
+            }
+            i += 1;
         } else if a.starts_with('-') && a.len() > 1 {
             eprintln!("error: unknown option '{}' (try `qantara new --help`)", a);
             return 2;
@@ -72,7 +103,7 @@ pub fn run(args: &[String], create: bool) -> i32 {
         }
     }
     let goal = goal_parts.join(" ");
-    let mut plan = match plan_goal(&goal) {
+    let mut plan = match plan_goal_with_params(&goal, &set_pairs) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{}", e);
@@ -88,6 +119,7 @@ pub fn run(args: &[String], create: bool) -> i32 {
             }
         }
     }
+    plan.params.set_app_name_default(&plan.crate_name);
     eprintln!("{}", summary(&plan));
     if json_out {
         println!("{}", plan.to_json());

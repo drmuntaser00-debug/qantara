@@ -172,6 +172,38 @@ pub const CAPABILITIES: &[Capability] = &[
         files: &["README.md"],
         binary: false,
     },
+    Capability {
+        id: "theme",
+        title: "Theme tokens",
+        summary: "theme.rs with color tokens (primary, accent, background, surface, text, font size, dark/light), ANSI 24-bit helpers for CLI apps and CSS variables for web pages",
+        keywords: &[
+            "theme", "themes", "color", "colors", "colours", "palette", "dark",
+            "light", "dark mode", "light mode", "styling", "style", "css variables",
+            "ثيم", "سمه", "سمة", "الوان", "ألوان", "لون", "داكن", "فاتح", "ليلي",
+            "ليلى", "نهاري", "نهار",
+        ],
+        requires: &[],
+        conflicts: &[],
+        modules: &["theme"],
+        files: &["src/theme.rs"],
+        binary: false,
+    },
+    Capability {
+        id: "web_ui",
+        title: "Web UI",
+        summary: "std-only HTML/CSS pages served by http_server: header, optional sidebar with pages, /page/<name> and /static/app.css using theme CSS variables",
+        keywords: &[
+            "web ui", "webui", "web page", "web pages", "website", "site", "html",
+            "css", "dashboard", "web interface", "ui", "واجهه ويب", "واجهة ويب",
+            "موقع", "صفحه", "صفحة", "صفحات", "داشبورد", "لوحه تحكم", "لوحة تحكم",
+            "ويب",
+        ],
+        requires: &["http_server", "theme"],
+        conflicts: &[],
+        modules: &["web"],
+        files: &["src/web.rs"],
+        binary: false,
+    },
 ];
 
 pub fn capabilities() -> &'static [Capability] {

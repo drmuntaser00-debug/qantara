@@ -1,5 +1,15 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.35.0 (2026-12-30) — معاملات وتركيب: ثيم وواجهة ويب
+
+- **معاملات المخطّط**: `qantara new "<goal>" --set key=value` (يتكرر) و`--set=key=value`، وأيضًا مواصفات مكتوبة جوه الهدف نفسه مثل `qantara new "web ui dashboard primary=#FF6347 accent=#1E90FF theme=dark sidebar=true sidebar_items=home,tasks,settings font_size=14 app_name=shop currency=EGP"`. المفاتيح الصالحة: `primary`, `accent`, `background`, `surface`, `text`, `theme` (`dark|light`), `sidebar` (`true|false`), `sidebar_items`, `font_size` (8..48), `app_name`, `currency`. مفتاح مجهول → رفض واضح فيه قائمة المفاتيح الصالحة. القيم الافتراضية: `primary=#2563EB`, `accent=#F59E0B`, `theme=light`، ولوحة `dark` (#12141A/#1B2028/#E8EAED) أو `light` (#FFFFFF/#F4F6F8/#1F2328)، `font_size=16`، `sidebar=false`، `currency=USD`.
+- **وحدة `theme` جديدة** (`src/theme.rs`): `ThemeTokens` + ثوابت من المعاملات، `ansi_fg`/`ansi_bg`/`paint`/`banner` (ألوان ANSI 24-bit للتطبيقات الطرفية)، و`css_variables()` لمتغيرات CSS؛ التطبيقات الطرفية المولّدة بتطبع بانر ملوّن بالثيم.
+- **وحدة `web_ui` جديدة** (`src/web.rs`، تحتاج `http_server` و`theme`): صفحات HTML/CSS مدمجة (بدون أصول خارجية) — لِيّاوت فيه هيدر وسايدبار اختياري فيه عناصر → صفحات، مسارات `/` و`/page/<name>` و`/static/app.css` بمتغيرات CSS من الثيم.
+- **قواعد تركيب**: السايدبار (`sidebar=true` أو `sidebar_items`) بيضيف/يحتاج `web_ui` تلقائيًا (وليّس مع `todo_cli`/`calculator` لتعارض `http_server` → رفض واضح)، والثيم بيتطبق على `cli_app` (ANSI) و`web_ui` (CSS vars)، و`dark/light` بيغيّر لوحة الألوان الافتراضية.
+- **`plan.json`**: قسم `"params"` (كل قيمة + `default: true/false`) وقسم `"composition"` (حافة `component` → `attaches_to` + القاعدة).
+- **اختبارات**: `tests/plan_v35.rs` (تحليل `--set`، رفض المفتاح المجهول، المواصفات داخل الهدف، فرق `theme.rs` بين dark/light، عناصر السايدبار والصفحات والمسارات، الحتمية، `plan.json`، قواعد التركيب، وبناء+اختبار 3 مشاريع مولّدة بـcargo تشمل web_ui/theme).
+- **توثيق**: README قسم «العقل المنطقي» اتوسّع بجدول المعاملات ومثالين (إنجليزي وعربي) وقواعد التركيب والحدود، وCargo.toml/Cargo.lock إلى 0.35.0.
+
 ## v0.34.0 (2026-12-30) — العقل المنطقي: qantara new
 
 - **مخطط حتمي جديد في `src/plan/`**: `knowledge.rs` (كتالوج 10 وحدات بكلمات إنجليزي/عربي، اعتماديات، تعارضات، ملفات)، `planner.rs` (اختيار + إغلاق الاعتماديات + حل التعارضات + ترتيب طوبولوجي + `plan.json` + توليد الملفات + التحقق بـcargo)، `templates.rs` + `sources.rs`/`sources2.rs` (قوالب كود std-only)، و`cli.rs` (`qantara new` و`qantara plan`).
