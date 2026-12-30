@@ -92,7 +92,7 @@ fn v040_entry_selection_and_stub_warning() {
     assert!(report.contains("\"entry\": false"), "{}", report);
     assert!(report.contains("excluded path segment"), "{}", report);
     let main_rs = fs::read_to_string(out.join("src/main.rs")).unwrap();
-    assert!(main_rs.contains("__main__::__qantara_entry"), "{}", main_rs);
+    assert!(main_rs.contains("py::main::__qantara_entry"), "{}", main_rs);
     assert!(!main_rs.contains("build::__qantara_entry"), "{}", main_rs);
     assert!(!main_rs.contains("helper::__qantara_entry"), "{}", main_rs);
     assert!(!main_rs.contains("bad::__qantara_entry"), "{}", main_rs);

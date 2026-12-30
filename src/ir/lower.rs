@@ -75,7 +75,20 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn lower_expr(&self, e: &Expr) -> IrExpr {
-        if let Expr::Call { name, .. } = e {
+        if let Expr::Call { name, args, kwargs } = e {
+            if name == "__qantara_yield_from" && args.len() == 1 && kwargs.is_empty() {
+                let inner = self.lower_expr(&args[0]);
+                let ty = self.expr_ty(&args[0]).unwrap_or(Ty::Unit);
+                return IrExpr {
+                    kind: IrExprKind::Call {
+                        name: name.clone(),
+                        args: vec![inner],
+                        kwargs: Vec::new(),
+                        callee: Callee::Other,
+                    },
+                    ty,
+                };
+            }
             if name.starts_with("__qantara_") {
                 return self.fallback(e);
             }
