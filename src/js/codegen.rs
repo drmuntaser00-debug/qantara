@@ -1098,11 +1098,7 @@ impl Gen {
                 self.line(&format!("let _ = {};", v));
             }
             JsStmt::Block(body) => {
-                self.line("{");
-                self.indent += 1;
                 self.emit_stmts(body);
-                self.indent -= 1;
-                self.line("}");
             }
             JsStmt::If {
                 cond,
