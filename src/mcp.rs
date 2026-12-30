@@ -15,7 +15,7 @@ pub use crate::json::{parse_json, to_json_string, Json};
 pub const SERVER_NAME: &str = "qantara-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const PROTOCOL_INSTRUCTIONS: &str = "Qantara translates a declared subset of Python to standalone Rust (std only). Use `convert` to translate Python to Rust, `check` to validate Python syntax, `verify` to compile the generated Rust with rustc and compare its output with python3 (or with expected_stdout), and `version` for the qantara version. Input can be a file path (`path`) or Python source text (`source`).";
+const PROTOCOL_INSTRUCTIONS: &str = "Qantara translates a declared subset of Python (or JavaScript) to standalone Rust (std only). Use `convert` to translate source to Rust, `check` to validate syntax, `verify` to compile the generated Rust with rustc and compare its output with python3 (Python) or node (JavaScript), or with expected_stdout, and `version` for the qantara version. Input can be a file path (`path`) or source text (`source`); the language is chosen by `lang` (py|js) or auto-detected from a .js/.mjs path or filename.";
 
 // ---------------------------------------------------------------------------
 // JSON-RPC 2.0 / MCP
@@ -185,7 +185,12 @@ fn source_schema(extra: Vec<(String, Json)>) -> Json {
         prop(
             "filename",
             "string",
-            "Optional filename for source text (default main.py); used to resolve relative imports.",
+            "Optional filename for source text (default main.py); used to resolve relative imports and detect the language (.js/.mjs selects the JavaScript frontend).",
+        ),
+        prop(
+            "lang",
+            "string",
+            "Source language: py (Python, default) or js (JavaScript subset). Auto-detected from a .js/.mjs path or filename when omitted.",
         ),
     ];
     props.extend(extra);
@@ -202,7 +207,7 @@ fn tool_definitions() -> Vec<Json> {
             (
                 "description".to_string(),
                 Json::Str(
-                    "Translate Python source (the supported subset) to standalone Rust (std only). Returns the generated Rust code as text.".to_string(),
+                    "Translate Python or JavaScript source (the supported subset) to standalone Rust (std only). Returns the generated Rust code as text. The language follows the lang argument or a .js/.mjs path/filename.".to_string(),
                 ),
             ),
             ("inputSchema".to_string(), source_schema(vec![])),
@@ -212,7 +217,7 @@ fn tool_definitions() -> Vec<Json> {
             (
                 "description".to_string(),
                 Json::Str(
-                    "Validate Python syntax (lexer + parser) without generating Rust. Returns ok or an error with the line number.".to_string(),
+                    "Validate Python or JavaScript syntax (lexer + parser) without generating Rust. Returns ok or an error with the line and column.".to_string(),
                 ),
             ),
             ("inputSchema".to_string(), source_schema(vec![])),
@@ -222,7 +227,7 @@ fn tool_definitions() -> Vec<Json> {
             (
                 "description".to_string(),
                 Json::Str(
-                    "Convert to Rust, compile the generated Rust with rustc, run it, and compare its stdout with python3 (and with expected_stdout when given). Returns a compact JSON summary (compiled, output_match, diffs).".to_string(),
+                    "Convert to Rust, compile the generated Rust with rustc, run it, and compare its stdout with python3 (Python) or node (JavaScript) and with expected_stdout when given. Returns a compact JSON summary (compiled, output_match, diffs).".to_string(),
                 ),
             ),
             (
@@ -262,6 +267,12 @@ fn call_tool(name: &str, args: &Json) -> (String, bool) {
                 Ok(v) => v,
                 Err(e) => return (e, true),
             };
+            if lang_of(args, &path_opt, &filename) == "js" {
+                return match crate::js::convert(&src) {
+                    Ok(code) => (code, false),
+                    Err(e) => (format!("error: {}", e), true),
+                };
+            }
             let result = match &path_opt {
                 Some(p) => convert_file(&src, Path::new(p)),
                 None => convert_file(&src, Path::new(&filename)),
@@ -272,10 +283,16 @@ fn call_tool(name: &str, args: &Json) -> (String, bool) {
             }
         }
         "check" => {
-            let (src, _path_opt, _filename) = match resolve_source(args) {
+            let (src, path_opt, filename) = match resolve_source(args) {
                 Ok(v) => v,
                 Err(e) => return (e, true),
             };
+            if lang_of(args, &path_opt, &filename) == "js" {
+                return match crate::js::check(&src) {
+                    Ok(()) => ("ok".to_string(), false),
+                    Err(e) => (format!("error: {}", e), true),
+                };
+            }
             match check(&src) {
                 Ok(()) => ("ok".to_string(), false),
                 Err(e) => (format!("error: {}", e), true),
@@ -284,6 +301,28 @@ fn call_tool(name: &str, args: &Json) -> (String, bool) {
         "verify" => verify_tool(args),
         "version" => (format!("qantara {}", SERVER_VERSION), false),
         other => (format!("unknown tool: {}", other), true),
+    }
+}
+
+/// Pick the frontend: explicit `lang` argument, else the path/filename extension.
+fn lang_of(args: &Json, path_opt: &Option<String>, filename: &str) -> String {
+    if let Some(l) = args.get("lang").and_then(|v| v.as_str()) {
+        let l = l.trim().to_ascii_lowercase();
+        if l == "js" || l == "javascript" {
+            return "js".to_string();
+        }
+        if l == "py" || l == "python" {
+            return "py".to_string();
+        }
+    }
+    let p = match path_opt {
+        Some(p) => p.clone(),
+        None => filename.to_string(),
+    };
+    if crate::js::is_js_path(Path::new(&p)) {
+        "js".to_string()
+    } else {
+        "py".to_string()
     }
 }
 
@@ -307,11 +346,199 @@ fn resolve_source(args: &Json) -> Result<(String, Option<String>, String), Strin
     Err("error: provide either \"path\" or \"source\"".to_string())
 }
 
+fn verify_js_tool(
+    src: &str,
+    path_opt: &Option<String>,
+    filename: &str,
+    args: &Json,
+) -> (String, bool) {
+    let expected = args
+        .get("expected_stdout")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let rust_code = match crate::js::convert_opts(src, filename) {
+        Ok(c) => c,
+        Err(es) => return (format!("conversion failed: {}", es.join("\n")), true),
+    };
+    let node_ok = Command::new("node")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let rustc_ok = Command::new("rustc")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !rustc_ok {
+        let summary = Json::Obj(vec![
+            ("compiled".to_string(), Json::Bool(false)),
+            (
+                "error".to_string(),
+                Json::Str(
+                    "rustc not found in PATH; cannot compile the generated Rust (install Rust: https://rustup.rs)"
+                        .to_string(),
+                ),
+            ),
+            ("node".to_string(), Json::Bool(node_ok)),
+        ]);
+        return (to_json_string(&summary), true);
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "qantara_verify_js_{}_{}",
+        std::process::id(),
+        unique_suffix()
+    ));
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        return (
+            format!("cannot create temp dir {}: {}", dir.display(), e),
+            true,
+        );
+    }
+    if let Err(e) = std::fs::write(dir.join("main.rs"), &rust_code) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return (format!("cannot write generated Rust: {}", e), true);
+    }
+    let bin_name = if cfg!(windows) {
+        "qantara_verify_bin.exe"
+    } else {
+        "qantara_verify_bin"
+    };
+    let mut compile = Command::new("rustc");
+    compile
+        .arg("--edition")
+        .arg("2021")
+        .arg("-C")
+        .arg("opt-level=0")
+        .arg("main.rs")
+        .arg("-o")
+        .arg(bin_name)
+        .current_dir(&dir);
+    let (compile_code, _ct, _co, compile_err) = match run_capture(&mut compile, 120, &dir, "compile")
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
+            return (format!("cannot run rustc: {}", e), true);
+        }
+    };
+    let bin_path = dir.join(bin_name);
+    let compiled = compile_code == Some(0) && bin_path.is_file();
+    let mut summary: Vec<(String, Json)> = Vec::new();
+    summary.push(("compiled".to_string(), Json::Bool(compiled)));
+    summary.push(("node".to_string(), Json::Bool(node_ok)));
+    if !compiled {
+        summary.push((
+            "compile_error".to_string(),
+            Json::Str(truncate_chars(compile_err.trim(), 2000)),
+        ));
+        summary.push(("output_match".to_string(), Json::Null));
+        summary.push(("diffs".to_string(), Json::Arr(vec![])));
+        let _ = std::fs::remove_dir_all(&dir);
+        return (to_json_string(&Json::Obj(summary)), false);
+    }
+    let mut run = Command::new(&bin_path);
+    run.current_dir(&dir);
+    let (run_code, run_timed_out, rust_stdout, rust_stderr) =
+        match run_capture(&mut run, 30, &dir, "rust_run") {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return (format!("cannot run compiled binary: {}", e), true);
+            }
+        };
+    summary.push((
+        "rust_exit_code".to_string(),
+        match run_code {
+            Some(c) => Json::Num(c as f64),
+            None => Json::Null,
+        },
+    ));
+    summary.push(("rust_timed_out".to_string(), Json::Bool(run_timed_out)));
+    summary.push((
+        "rust_stdout".to_string(),
+        Json::Str(truncate_chars(&rust_stdout, 4000)),
+    ));
+    if !rust_stderr.trim().is_empty() {
+        summary.push((
+            "rust_stderr".to_string(),
+            Json::Str(truncate_chars(rust_stderr.trim(), 1000)),
+        ));
+    }
+    let mut node_stdout_opt: Option<String> = None;
+    if node_ok {
+        let js_file: Option<PathBuf> = if let Some(p) = path_opt {
+            Some(std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)))
+        } else {
+            let p = dir.join("prog.js");
+            if std::fs::write(&p, src).is_ok() {
+                Some(p)
+            } else {
+                None
+            }
+        };
+        if let Some(jf) = js_file {
+            let mut node = Command::new("node");
+            node.arg(&jf);
+            if path_opt.is_none() {
+                node.current_dir(&dir);
+            }
+            if let Ok((_c, _t, out, _e)) = run_capture(&mut node, 30, &dir, "node_run") {
+                node_stdout_opt = Some(out);
+            }
+        }
+    }
+    let rust_norm = normalize_output(&rust_stdout);
+    let mut output_match: Option<bool> = None;
+    let mut diffs: Vec<Json> = Vec::new();
+    let mut node_vs_rust: Option<bool> = None;
+    if let Some(exp) = &expected {
+        let exp_norm = normalize_output(exp);
+        output_match = Some(rust_norm == exp_norm);
+        diffs = diff_lines(&rust_norm, &exp_norm, "rust", "expected", 10);
+        if let Some(n) = &node_stdout_opt {
+            node_vs_rust = Some(normalize_output(n) == rust_norm);
+        }
+    } else if let Some(n) = &node_stdout_opt {
+        let n_norm = normalize_output(n);
+        output_match = Some(rust_norm == n_norm);
+        diffs = diff_lines(&rust_norm, &n_norm, "rust", "javascript", 10);
+    }
+    if let Some(exp) = &expected {
+        summary.push((
+            "expected_stdout".to_string(),
+            Json::Str(truncate_chars(exp, 4000)),
+        ));
+    }
+    if let Some(n) = &node_stdout_opt {
+        summary.push((
+            "node_stdout".to_string(),
+            Json::Str(truncate_chars(n, 4000)),
+        ));
+    }
+    summary.push((
+        "output_match".to_string(),
+        match output_match {
+            Some(b) => Json::Bool(b),
+            None => Json::Null,
+        },
+    ));
+    if let Some(b) = node_vs_rust {
+        summary.push(("node_matches_rust".to_string(), Json::Bool(b)));
+    }
+    summary.push(("diffs".to_string(), Json::Arr(diffs)));
+    let _ = std::fs::remove_dir_all(&dir);
+    (to_json_string(&Json::Obj(summary)), false)
+}
+
 fn verify_tool(args: &Json) -> (String, bool) {
     let (src, path_opt, filename) = match resolve_source(args) {
         Ok(v) => v,
         Err(e) => return (e, true),
     };
+    if lang_of(args, &path_opt, &filename) == "js" {
+        return verify_js_tool(&src, &path_opt, &filename, args);
+    }
     let expected = args
         .get("expected_stdout")
         .and_then(|v| v.as_str())
