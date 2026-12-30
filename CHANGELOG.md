@@ -1,5 +1,15 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.38.0 — بايثون: تقريب الاختبار الحقيقي ehsan-social من 100% (2026-12-30)
+
+- **`__init__` المركّب**: `class` بقى يقبل جسم `__init__` كامل (شروط، نداءات، تحقق، حسابات) ويتحوّل لميثود `__q_init` مع إعادة السمات كما هي؛ `super().__init__()` بدون أب متجاهل في المدى المدعوم.
+- **`*`/`**` في كل الـliterals**: `[*xs, 3]`، `{*xs, 9}`، `(*xs, 5)`، `{**a, "b": 2}` في التحليل والأنواع والتوليد، مع `__qantara_args_splat`/`__qantara_dict_splat` كعلامات و`Vec::extend`/`insert`.
+- **أوامر جديدة**: `del d[k]`/`del xs[i]`، `raise <expr>`، `x >>=`/`x <<=`، إسناد الشرائح `xs[i:j] = list`، الإسناد المعلَّق على السمات والفهارس (`self.x: int = v`).
+- **أنواع**: `**kwargs` بأنواع مختلطة بقت `HashMap<String, QVal>`، `@dataclass` بقى يقبل القيم الافتراضية للحقول، خصائص الكلاس المعلَّقة تُعامل كـconsts، دِندرات `__enter__`/`__exit__`/`__getitem__`/`__setitem__`/`__len__`/`__contains__`/`__hash__` مسموحة.
+- **lexer/parser/codegen**: أرقام hex الأكبر من i64 بتلتف modulo 2^64 مع `warning[E010]`، walrus `:=` في `if`/`while`، `return` العريان جوه الـgenerator، `sig_rust` يستخدم `QVal` للأنواع المتخطّاة فالـcrate المولّد يبني، `def` جوه التحكم يُحذف بتحذير في الوضع lenient.
+- **الاختبار الحقيقي**: ehsan-social lenient بقى **366/437** (كل Python) مقابل 317/437 قبل كده، وتصفير 51 سبب خطأ لخطأين JS فقط؛ `cargo build` للكود المولّد ناجح.
+- **اختبارات**: `tests/v038.rs` (2 اختبارات) + `fixtures/95_v038_syntax.py` + تحديث `tests/fixtures.rs` و`tests/golden/INDEX.md` — الإجمالي 162 اختبار.
+
 ## v0.37.0 — نداءات بين اللغات في وضع المشروع (2026-12-30)
 
 - ربط JS/TS بدوال Python: `import { f } from './a.py'` مع adapter يحوّل `JsVal` ↔ البدائيات ويعمل panic باسم الدالة عند نوع غلط أو `null`/`undefined`.
