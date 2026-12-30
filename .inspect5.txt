@@ -1,0 +1,144 @@
+$ sed -n "1800,1835p" src/types/collect.rs
+    })
+}
+
+pub fn annotation_ty(annot: &str) -> Result<Ty, String> {
+    match annot {
+        "int" => Ok(Ty::Int),
+        "float" => Ok(Ty::Float),
+        "str" => Ok(Ty::Str),
+        "bool" => Ok(Ty::Bool),
+        other => Err(format!(
+            "unsupported type annotation '{}' (supported: int, float, str, bool)",
+            other
+        )),
+    }
+}
+
+pub fn parse_arg_spec(args: &[Expr], kwargs: &[(String, Expr)]) -> Result<ArgSpec, String> {
+    if args.is_empty() {
+        return Err("add_argument() needs an argument name".to_string());
+    }
+    let raw_name = match &args[0] {
+        Expr::Str(s) => s.clone(),
+        _ => return Err("add_argument() name must be a string literal".to_string()),
+    };
+    let positional = !raw_name.starts_with('-');
+    let name = raw_name.trim_start_matches('-').to_string();
+    if name.is_empty() || name.contains('-') {
+        return Err(format!("unsupported argument name '{}'", raw_name));
+    }
+    let mut ty: Option<Ty> = None;
+    let mut default: Option<ArgDefault> = None;
+    let mut flag = false;
+    for (k, v) in kwargs {
+        match k.as_str() {
+            "type" => {
+                let tname = match v {
+
+### m1.py rc=1
+
+STDERR:error[E010]: unsupported import 'a': supported modules are math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse
+   --> /tmp/ip5/m1.py:6:7 (line 6, column 7)
+  |
+ 6 | print(a.add(4, 5))
+  |       ^
+  |
+   = help: did you mean module 're'? supported modules: math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse
+1 error
+
+### m2.py rc=1
+
+STDERR:error[E010]: unsupported import 'a': supported modules are math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse
+   --> /tmp/ip5/m2.py:1:7 (line 1, column 7)
+  |
+ 1 | from .a import add
+  |       ^
+  |
+   = help: did you mean module 're'? supported modules: math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse
+1 error
+
+### m3.py rc=0
+_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+trait QRepr { fn qrepr(&self) -> String; }
+impl QRepr for i64 { fn qrepr(&self) -> String { format!("{}", self) } }
+impl QRepr for f64 { fn qrepr(&self) -> String { __qf(*self) } }
+impl QRepr for bool { fn qrepr(&self) -> String { __qb(*self).to_string() } }
+impl QRepr for String { fn qrepr(&self) -> String { __qrepr_str(self) } }
+impl QRepr for () { fn qrepr(&self) -> String { "()".to_string() } }
+impl<T: QRepr> QRepr for Vec<T> {
+    fn qrepr(&self) -> String {
+        let parts: Vec<String> = self.iter().map(|x| x.qrepr()).collect();
+        format!("[{}]", parts.join(", "))
+    }
+}
+impl<T: QRepr> QRepr for VecDeque<T> {
+    fn qrepr(&self) -> String {
+        let parts: Vec<String> = self.iter().map(|x| x.qrepr()).collect();
+        format!("deque([{}])", parts.join(", "))
+    }
+}
+impl<T: QRepr + Ord> QRepr for BTreeSet<T> {
+    fn qrepr(&self) -> String {
+        if self.is_empty() { return "set()".to_string(); }
+        let parts: Vec<String> = self.iter().map(|x| x.qrepr()).collect();
+        format!("{{{}}}", parts.join(", "))
+    }
+}
+impl<A: QRepr> QRepr for (A,) {
+    fn qrepr(&self) -> String { format!("({},)", self.0.qrepr()) }
+}
+impl<A: QRepr, B: QRepr> QRepr for (A, B) {
+    fn qrepr(&self) -> String { format!("({}, {})", self.0.qrepr(), self.1.qrepr()) }
+}
+impl<A: QRepr, B: QRepr, C: QRepr> QRepr for (A, B, C) {
+    fn qrepr(&self) -> String { format!("({}, {}, {})", self.0.qrepr(), self.1.qrepr(), self.2.qrepr()) }
+}
+impl<A: QRepr, B: QRepr, C: QRepr, D: QRepr> QRepr for (A, B, C, D) {
+    fn qrepr(&self) -> String { format!("({}, {}, {}, {})", self.0.qrepr(), self.1.qrepr(), self.2.qrepr(), self.3.qrepr()) }
+}
+fn __qrepr<T: QRepr + ?Sized>(v: &T) -> String { v.qrepr() }
+impl<K: QRepr + Ord + std::hash::Hash + Eq, V: QRepr> QRepr for HashMap<K, V> {
+    fn qrepr(&self) -> String {
+        let mut ks: Vec<&K> = self.keys().collect();
+        ks.sort();
+        let parts: Vec<String> = ks.iter().map(|k| format!("{}: {}", k.qrepr(), self.get(*k).unwrap().qrepr())).collect();
+        format!("{{{}}}", parts.join(", "))
+    }
+}
+
+
+
+struct a {}
+    impl a {
+        fn new() -> Self {
+            a {  }
+        }
+        fn add(mut x: i64, mut y: i64) -> i64 {
+            return 0;
+        }
+    }
+fn main() {
+    println!("{}", format!("{}", __qrepr(&(a::add(4, 5)))));
+}
+
+STDERR:
+### m4.py rc=1
+
+STDERR:error[E010]: unsupported import 'a': supported modules are math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse
+   --> /tmp/ip5/m4.py:6:9 (line 6, column 9)
+  |
+ 6 |     c = a.add(4, 5)
+  |         ^
+  |
+   = help: did you mean module 're'? supported modules: math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse
+1 error
