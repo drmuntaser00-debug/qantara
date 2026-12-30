@@ -1212,16 +1212,21 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         }
         if raw.init_own {
             if let Some(super_args) = &raw.super_call {
-                let base_raw = raw
-                    .base
-                    .as_ref()
-                    .and_then(|b| classes.get(b))
-                    .ok_or_else(|| {
-                        format!(
+                let base_raw_opt = raw.base.as_ref().and_then(|b| classes.get(b));
+                if base_raw_opt.is_none() {
+                    let is_exc = raw
+                        .base
+                        .as_ref()
+                        .map(|b| is_builtin_exception(b))
+                        .unwrap_or(false);
+                    if !is_exc {
+                        return Err(format!(
                             "class '{}' calls super().__init__() but has no base class",
                             name
-                        )
-                    })?;
+                        ));
+                    }
+                }
+                if let Some(base_raw) = base_raw_opt {
                 let base_fixed = base_raw
                     .init_params
                     .len()
@@ -1260,6 +1265,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                     } else {
                         field_inits.push((f.clone(), sub));
                     }
+                }
                 }
             } else if let Some(bi) = &base_info {
                 if !bi.field_order.is_empty()

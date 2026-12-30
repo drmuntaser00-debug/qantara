@@ -1787,6 +1787,17 @@ pub(crate) fn call_ty(
     classes: &HashMap<String, ClassInfo>,
     modules: &ModuleEnv,
 ) -> Result<Ty, String> {
+    if name == "__qantara_shl" || name == "__qantara_shr" {
+        if !kwargs.is_empty() || args.len() != 2 {
+            return Err("shift expression form is invalid".to_string());
+        }
+        let a = infer_ty(&args[0], env, funcs, classes, modules)?;
+        let b = infer_ty(&args[1], env, funcs, classes, modules)?;
+        if !matches!(a, Ty::Int | Ty::Bool) || !matches!(b, Ty::Int | Ty::Bool) {
+            return Err("shift operators need integers".to_string());
+        }
+        return Ok(Ty::Int);
+    }
     if name == "__qantara_ifexp" {
         if !kwargs.is_empty() || args.len() != 3 {
             return Err("conditional expression form is invalid".to_string());

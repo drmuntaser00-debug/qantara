@@ -19,6 +19,50 @@ mod runtime2;
 mod stmt;
 mod stdlib2;
 
+pub(crate) fn is_rust_keyword_ident(s: &str) -> bool {
+    matches!(
+        s,
+        "as"|"break"|"const"|"continue"|"crate"|"else"|"enum"|"extern"|"false"|"fn"|"for"
+            | "if"|"impl"|"in"|"let"|"loop"|"match"|"mod"|"move"|"mut"|"pub"|"ref"|"return"
+            | "self"|"Self"|"static"|"struct"|"super"|"trait"|"true"|"type"|"unsafe"|"use"
+            | "where"|"while"|"async"|"await"|"dyn"|"abstract"|"become"|"box"|"do"|"final"
+            | "macro"|"override"|"priv"|"typeof"|"unsized"|"virtual"|"yield"|"try"|"gen"
+    )
+}
+
+pub(crate) fn safe_param_name(n: &str) -> String {
+    if is_rust_keyword_ident(n) {
+        format!("{}_q", n)
+    } else {
+        n.to_string()
+    }
+}
+
+fn strip_unsupported_defaults(stmts: &mut [Stmt]) {
+    fn fix_params(params: &mut [crate::ast::Param]) {
+        for p in params.iter_mut() {
+            if let Some(d) = &p.default {
+                if crate::types::def_val_of(d).is_err() {
+                    p.default = None;
+                }
+            }
+        }
+    }
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::FuncDef { params, .. } => fix_params(params),
+            Stmt::ClassDef { body, .. } => {
+                for m in body.iter_mut() {
+                    if let Stmt::FuncDef { params, .. } = m {
+                        fix_params(params);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PartialDef {
     pub(crate) fname: String,
@@ -172,7 +216,7 @@ pub fn generate_collect_full(
     label: &str,
 ) -> Result<String, Vec<String>> {
     let max_errors = max_errors.max(1);
-    let hoisted = match crate::hoist::hoist_local_functions(stmts) {
+    let hoisted = match crate::hoist::hoist_local_functions_opt(stmts, lenient) {
         Ok(v) => v,
         Err(e) => return Err(vec![e]),
     };
@@ -184,6 +228,7 @@ pub fn generate_collect_full(
     let filtered_storage: Vec<Stmt>;
     let stmts: &[Stmt] = if lenient {
         let mut v = expanded.clone();
+        strip_unsupported_defaults(&mut v);
         v.retain(|s| match s {
             Stmt::Import { module, .. } => {
                 if SUPPORTED_MODULES.contains(&module.as_str()) {
@@ -282,19 +327,60 @@ pub fn generate_collect_full(
     };
     let order = g.class_order.clone();
     for cname in &order {
-        if g.errors.len() >= g.max_errors {
+        if !lenient && g.errors.len() >= g.max_errors {
             break;
         }
         let cls_stmt = stmts.iter().find(|s| {
             matches!(s, Stmt::ClassDef { name, .. } if name == cname)
         });
-        match cls_stmt {
-            Some(stmt) => {
-                g.try_stmt(stmt);
+        if lenient {
+            let saved_out = g.out.len();
+            let saved_env = g.env.clone();
+            let saved_decl = g.declared.clone();
+            let saved_class = g.cur_class.clone();
+            let saved_def = g.cur_def_class.clone();
+            let saved_exc = g.exc_stack.clone();
+            let saved_err = g.errors.len();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                match cls_stmt {
+                    Some(stmt) => {
+                        g.try_stmt(stmt);
+                    }
+                    None => {
+                        let info = g.classes.get(cname).cloned().unwrap();
+                        g.try_class(&info);
+                    }
+                }
+            }));
+            let failed = match res {
+                Ok(()) => {
+                    if g.errors.len() > saved_err {
+                        Some(g.errors[saved_err].clone())
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => Some("internal codegen error while translating class".to_string()),
+            };
+            if let Some(e) = failed {
+                g.errors.truncate(saved_err);
+                g.out.truncate(saved_out);
+                g.env = saved_env;
+                g.declared = saved_decl;
+                g.cur_class = saved_class;
+                g.cur_def_class = saved_def;
+                g.exc_stack = saved_exc;
+                g.warnings.push(format!("skipped class '{}': {}", cname, e));
             }
-            None => {
-                let info = g.classes.get(cname).cloned().unwrap();
-                g.try_class(&info);
+        } else {
+            match cls_stmt {
+                Some(stmt) => {
+                    g.try_stmt(stmt);
+                }
+                None => {
+                    let info = g.classes.get(cname).cloned().unwrap();
+                    g.try_class(&info);
+                }
             }
         }
     }

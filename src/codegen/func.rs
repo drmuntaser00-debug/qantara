@@ -12,6 +12,11 @@ use super::*;
 
 impl Gen {
     pub(crate) fn gen_class(&mut self, info: &ClassInfo) -> Result<(), String> {
+        for p in &info.init_params {
+            if is_rust_keyword_ident(p) {
+                return Err(format!("constructor parameter '{}' is a Rust keyword", p));
+            }
+        }
         let mut fl = Vec::new();
         for (fname, fty) in &info.fields {
             fl.push(format!("{}: {}", fname, fty.rust()));
@@ -190,6 +195,11 @@ impl Gen {
         cd: &IrClassDef,
         info: &ClassInfo,
     ) -> Result<(), String> {
+        for p in &info.init_params {
+            if is_rust_keyword_ident(p) {
+                return Err(format!("constructor parameter '{}' is a Rust keyword", p));
+            }
+        }
         let mut fl = Vec::new();
         for (fname, fty) in &info.fields {
             fl.push(format!("{}: {}", fname, fty.rust()));
@@ -379,6 +389,11 @@ impl Gen {
         mi: &MethodInfo,
         body_ir: Option<&[IrStmt]>,
     ) -> Result<(), String> {
+        for p in &mi.def.params {
+            if is_rust_keyword_ident(p) {
+                return Err(format!("parameter '{}' is a Rust keyword", p));
+            }
+        }
         let is_gen = has_yield(&mi.def.body);
         let mut ps: Vec<String> = Vec::new();
         if !mi.is_static {
@@ -392,12 +407,13 @@ impl Gen {
             ps.push(self_param.to_string());
         }
         for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
+            let pn = safe_param_name(n);
             if Some(i) == mi.def.vararg {
-                ps.push(format!("mut {}: Vec<{}>", n, t.rust()));
+                ps.push(format!("mut {}: Vec<{}>", pn, t.rust()));
             } else if Some(i) == mi.def.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", n, t.rust()));
+                ps.push(format!("mut {}: HashMap<String, {}>", pn, t.rust()));
             } else {
-                ps.push(format!("mut {}: {}", n, t.rust()));
+                ps.push(format!("mut {}: {}", pn, t.rust()));
             }
         }
         self.line(&format!("fn {}({}) -> {} {{", emit_name, ps.join(", "), mi.ret.rust()));
@@ -609,12 +625,13 @@ impl Gen {
                 Some(t) => t.clone(),
                 None => continue,
             };
+            let pn = safe_param_name(&p.name);
             if p.vararg {
-                ps.push(format!("mut {}: Vec<{}>", p.name, t.rust()));
+                ps.push(format!("mut {}: Vec<{}>", pn, t.rust()));
             } else if p.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", p.name, t.rust()));
+                ps.push(format!("mut {}: HashMap<String, {}>", pn, t.rust()));
             } else {
-                ps.push(format!("mut {}: {}", p.name, t.rust()));
+                ps.push(format!("mut {}: {}", pn, t.rust()));
             }
         }
         let msg = format!(

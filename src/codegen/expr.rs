@@ -1168,7 +1168,19 @@ impl Gen {
                 self.gen_method_call(obj, name, args, kwargs)
             }
             Expr::Call { name, args, kwargs } => {
-                if kwargs.is_empty() && name == "__qantara_ifexp" && args.len() == 3 {
+                if kwargs.is_empty()
+                    && (name == "__qantara_shl" || name == "__qantara_shr")
+                    && args.len() == 2
+                {
+                    let a = self.gen_expr(&args[0])?;
+                    let b = self.gen_expr(&args[1])?;
+                    let m = if name == "__qantara_shl" {
+                        "wrapping_shl"
+                    } else {
+                        "wrapping_shr"
+                    };
+                    Ok(format!("(({}).{}(({}) as u32))", a, m, b))
+                } else if kwargs.is_empty() && name == "__qantara_ifexp" && args.len() == 3 {
                     let ty = self.expr_ty(e)?;
                     let cond = self.gen_cond(&args[0])?;
                     let a = self.gen_expr(&args[1])?;

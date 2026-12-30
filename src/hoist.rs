@@ -83,23 +83,26 @@ fn check_no_def_in_control(body: &[Stmt], fname: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn lift_body(body: &[Stmt], owner: &str, names: &mut Vec<String>) -> Result<(Vec<Stmt>, Vec<Stmt>), String> {
+fn lift_body(body: &[Stmt], owner: &str, names: &mut Vec<String>, lenient: bool) -> Result<(Vec<Stmt>, Vec<Stmt>), String> {
     check_no_def_in_control(body, owner)?;
     let mut kept: Vec<Stmt> = Vec::new();
     let mut lifted: Vec<Stmt> = Vec::new();
     for s in body {
         if let Stmt::FuncDef { name, params, body: fbody, is_static, is_property, is_lru_cache } = s {
             if *is_static || *is_property {
+                if lenient { continue; }
                 return Err(format!("local function '{}' cannot use @staticmethod or @property", name));
             }
             if reserved(name) {
+                if lenient { continue; }
                 return Err(format!("local function '{}' uses a builtin name; choose another name", name));
             }
             if names.iter().any(|n| n == name) {
+                if lenient { continue; }
                 return Err(format!("function '{}' is defined more than once; local and top-level function names must be unique", name));
             }
             names.push(name.clone());
-            let (inner, mut deeper) = lift_body(fbody, name, names)?;
+            let (inner, mut deeper) = lift_body(fbody, name, names, lenient)?;
             lifted.append(&mut deeper);
             lifted.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: inner, is_static: false, is_property: false, is_lru_cache: *is_lru_cache });
         } else {
@@ -110,6 +113,10 @@ fn lift_body(body: &[Stmt], owner: &str, names: &mut Vec<String>) -> Result<(Vec
 }
 
 pub fn hoist_local_functions(stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
+    hoist_local_functions_opt(stmts, false)
+}
+
+pub fn hoist_local_functions_opt(stmts: &[Stmt], lenient: bool) -> Result<Vec<Stmt>, String> {
     let mut names: Vec<String> = Vec::new();
     for s in stmts {
         match s {
@@ -122,7 +129,7 @@ pub fn hoist_local_functions(stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
     for s in stmts {
         match s {
             Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => {
-                let (b2, mut l2) = lift_body(body, name, &mut names)?;
+                let (b2, mut l2) = lift_body(body, name, &mut names, lenient)?;
                 lifted.append(&mut l2);
                 out.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property, is_lru_cache: *is_lru_cache });
             }
@@ -131,7 +138,7 @@ pub fn hoist_local_functions(stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
                 for st in body {
                     match st {
                         Stmt::FuncDef { name: mname, params, body: mbody, is_static, is_lru_cache, is_property } => {
-                            let (b2, mut l2) = lift_body(mbody, &format!("{}.{}", name, mname), &mut names)?;
+                            let (b2, mut l2) = lift_body(mbody, &format!("{}.{}", name, mname), &mut names, lenient)?;
                             lifted.append(&mut l2);
                             nb.push(Stmt::FuncDef { name: mname.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property, is_lru_cache: *is_lru_cache });
                         }

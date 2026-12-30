@@ -660,7 +660,10 @@ fn parse_source_multi(
     lenient: bool,
 ) -> Result<Vec<Stmt>, Vec<String>> {
     match crate::multierror::parse_module_multi_opts_lenient(src, max_errors, lenient) {
-        Ok(stmts) => Ok(stmts),
+        Ok(mut stmts) => {
+            crate::parser::flatten_import_ifs(&mut stmts);
+            Ok(stmts)
+        }
         Err(errs) => Err(errs
             .into_iter()
             .map(|e| format!("{}: {}", path.display(), e))

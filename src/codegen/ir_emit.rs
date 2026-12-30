@@ -101,6 +101,11 @@ impl Gen {
         match s {
             IrStmt::Legacy(st) => self.gen_stmt_legacy(st),
             IrStmt::FuncDef(f) => {
+                for p in &f.params {
+                    if is_rust_keyword_ident(&p.name) {
+                        return Err(format!("parameter '{}' is a Rust keyword", p.name));
+                    }
+                }
                 let sig = self
                     .funcs
                     .get(&f.name)
