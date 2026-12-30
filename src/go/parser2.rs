@@ -1,4 +1,4 @@
-//! Expression, statement-literal and postfix parsing for the Go subset (v0.28.0).
+//! Expression, statement-literal and postfix parsing for the Go subset (v0.29.0).
 
 use crate::go::ast::*;
 use crate::go::lexer::Tok;
@@ -84,6 +84,21 @@ impl Parser {
             }
             Tok::Punct(p) if p == "[" => {
                 let ty = self.parse_type()?;
+                if self.eat_punct("(") {
+                    let saved = self.no_struct;
+                    self.no_struct = false;
+                    let inner = self.parse_expr()?;
+                    self.no_struct = saved;
+                    self.expect_punct(")")?;
+                    if let Type::Slice(_) = &ty {
+                        return Ok(Expr {
+                            kind: ExprKind::Call("__go_byte_slice".to_string(), vec![inner]),
+                            line,
+                            col,
+                        });
+                    }
+                    return Err(self.err_at(line, col, "unsupported conversion in this Go subset"));
+                }
                 self.expect_punct("{")?;
                 let mut elems: Vec<Expr> = Vec::new();
                 loop {
@@ -128,7 +143,14 @@ impl Parser {
                         col,
                     })
                 }
-                "nil" => Err(self.err_at(line, col, "nil is not supported in this Go subset")),
+                "nil" => {
+                    self.bump();
+                    Ok(Expr {
+                        kind: ExprKind::Call("__go_nil".to_string(), Vec::new()),
+                        line,
+                        col,
+                    })
+                }
                 "iota" => Err(self.err_at(line, col, "iota is not supported in const blocks")),
                 "func" => Err(self.err_at(line, col, "function literals are not supported")),
                 "range" => {
@@ -232,7 +254,15 @@ impl Parser {
                     ExprKind::Field(base, name) => {
                         let mut pkg_call: Option<String> = None;
                         if let ExprKind::Ident(pkg) = &base.kind {
-                            if pkg == "fmt" || pkg == "strings" || pkg == "strconv" || pkg == "math" {
+                            if pkg == "fmt"
+                                || pkg == "strings"
+                                || pkg == "strconv"
+                                || pkg == "math"
+                                || pkg == "sort"
+                                || pkg == "slices"
+                                || pkg == "os"
+                                || pkg == "errors"
+                            {
                                 pkg_call = Some(format!("{}.{}", pkg, name));
                             }
                         }
