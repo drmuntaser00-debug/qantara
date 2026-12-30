@@ -1287,7 +1287,7 @@ pub fn build_project(
             stub_paths.len(),
             list
         );
-        main_rs.push_str(&format!("    eprintln!(\"{:?}\");\n", msg));
+        main_rs.push_str(&format!("    eprintln!({:?});\n", msg));
     }
     if calls.is_empty() {
         main_rs.push_str("    // No module has an entry point.\n");

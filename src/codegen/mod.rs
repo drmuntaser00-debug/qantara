@@ -122,6 +122,7 @@ fn hoist_record(
     depth: i32,
     ty: Option<Ty>,
 ) {
+    let ty = ty.filter(|t| *t != Ty::Unit);
     let e = map.entry(name.to_string()).or_default();
     if e.first_non_none_depth.is_none() {
         e.first_non_none_depth = Some(depth);
@@ -1027,7 +1028,7 @@ impl Gen {
             };
             let d = match default {
                 Some(d) => d,
-                None => continue,
+                None => "unimplemented!()".to_string(),
             };
             if ty == Ty::QVal {
                 self.qval.insert(name.clone());
