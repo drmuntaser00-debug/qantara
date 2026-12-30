@@ -513,7 +513,7 @@ impl Gen {
                 let pend = self.fresh("__pending");
                 if needs_finally {
                     self.line(&format!(
-                        "let mut {}: Option<Box<dyn std::any::Any + Send>> = None;",
+                        "let mut {}: Option<std::boxed::Box<dyn std::any::Any + Send>> = None;",
                         pend
                     ));
                 }
@@ -1044,7 +1044,9 @@ impl Gen {
             IrExprKind::Tuple(items) => {
                 let mut parts = Vec::new();
                 for it in items {
-                    parts.push(self.gen_expr_ir(it)?);
+                    let t = self.ir_ty(it)?;
+                    let code = self.gen_expr_ir(it)?;
+                    parts.push(self.copy_val(&t, code));
                 }
                 if parts.is_empty() {
                     Ok("()".to_string())

@@ -653,7 +653,7 @@ impl Gen {
                 let pend = self.fresh("__pending");
                 if needs_finally {
                     self.line(&format!(
-                        "let mut {}: Option<Box<dyn std::any::Any + Send>> = None;",
+                        "let mut {}: Option<std::boxed::Box<dyn std::any::Any + Send>> = None;",
                         pend
                     ));
                 }

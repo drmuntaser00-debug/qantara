@@ -446,7 +446,7 @@ pub fn generate_collect_full(
     g.declared.clear();
     g.env.clear();
     if g.uses_try {
-        g.line("std::panic::set_hook(Box::new(|_| {}));");
+        g.line("std::panic::set_hook(std::boxed::Box::new(|_| {}));");
     }
     for s in stmts {
         if !lenient && g.errors.len() >= g.max_errors {

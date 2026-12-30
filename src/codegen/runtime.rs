@@ -13,7 +13,7 @@ struct QError { kind: String, msg: String }
 fn __qraise(kind: &str, msg: String) -> ! {
     std::panic::panic_any(QError { kind: kind.to_string(), msg })
 }
-fn __qerror_of(p: &Box<dyn std::any::Any + Send>) -> QError {
+fn __qerror_of(p: &std::boxed::Box<dyn std::any::Any + Send>) -> QError {
     if let Some(e) = p.downcast_ref::<QError>() { return e.clone(); }
     if let Some(s) = p.downcast_ref::<String>() {
         return QError { kind: "Exception".to_string(), msg: s.clone() };
@@ -1061,8 +1061,8 @@ enum QReNode {
     End,
     Seq(Vec<QReNode>),
     Alt(Vec<QReNode>),
-    Repeat(Box<QReNode>, usize, Option<usize>),
-    Group(usize, Box<QReNode>),
+    Repeat(std::boxed::Box<QReNode>, usize, Option<usize>),
+    Group(usize, std::boxed::Box<QReNode>),
 }
 
 struct QReParser { chars: Vec<char>, pos: usize, groups: usize }
@@ -1096,9 +1096,9 @@ impl QReParser {
         let mut node = atom;
         loop {
             match self.peek() {
-                Some('*') => { self.pos += 1; if self.peek() == Some('?') { self.pos += 1; } node = QReNode::Repeat(Box::new(node), 0, None); }
-                Some('+') => { self.pos += 1; if self.peek() == Some('?') { self.pos += 1; } node = QReNode::Repeat(Box::new(node), 1, None); }
-                Some('?') => { self.pos += 1; if self.peek() == Some('?') { self.pos += 1; } node = QReNode::Repeat(Box::new(node), 0, Some(1)); }
+                Some('*') => { self.pos += 1; if self.peek() == Some('?') { self.pos += 1; } node = QReNode::Repeat(std::boxed::Box::new(node), 0, None); }
+                Some('+') => { self.pos += 1; if self.peek() == Some('?') { self.pos += 1; } node = QReNode::Repeat(std::boxed::Box::new(node), 1, None); }
+                Some('?') => { self.pos += 1; if self.peek() == Some('?') { self.pos += 1; } node = QReNode::Repeat(std::boxed::Box::new(node), 0, Some(1)); }
                 _ => break,
             }
         }
@@ -1123,7 +1123,7 @@ impl QReParser {
                 let inner = self.parse_alt();
                 if self.peek() == Some(')') { self.pos += 1; } else { panic!("invalid regex: missing ')'"); }
                 match cap_idx {
-                    Some(idx) => QReNode::Group(idx, Box::new(inner)),
+                    Some(idx) => QReNode::Group(idx, std::boxed::Box::new(inner)),
                     None => inner,
                 }
             }
