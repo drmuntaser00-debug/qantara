@@ -5,9 +5,13 @@ on:
       msg:
         description: commit message
         required: true
-      patch_url:
-        description: patch download url
+      payload:
+        description: b85 zlib patch
         required: true
+      cleanup:
+        description: remove workflow after commit
+        required: false
+        default: 'false'
 permissions:
   contents: write
 jobs:
@@ -18,14 +22,15 @@ jobs:
       - name: Apply and push
         env:
           MSG: ${{ inputs.msg }}
-          PATCH_URL: ${{ inputs.patch_url }}
+          PAYLOAD: ${{ inputs.payload }}
+          CLEANUP: ${{ inputs.cleanup }}
         run: |
           set -e
           git config user.name "qantara-bot"
           git config user.email "qantara-bot@users.noreply.github.com"
-          curl -fsSL -o /tmp/q38.patch "$PATCH_URL"
+          python3 -c "import base64,zlib,os;open('/tmp/q38.patch','wb').write(zlib.decompress(base64.b85decode(os.environ['PAYLOAD'])))"
           git apply --whitespace=nowarn /tmp/q38.patch
+          if [ "$CLEANUP" = "true" ]; then git rm -q .github/workflows/patch38.yml; fi
           git add -A
-          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
           git commit -m "$MSG"
           git push origin HEAD:main
