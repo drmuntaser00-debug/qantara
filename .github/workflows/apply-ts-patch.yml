@@ -3,7 +3,10 @@ name: apply-ts-patch
 on:
   workflow_dispatch:
     inputs:
-      patch_b64:
+      label:
+        required: true
+        type: string
+      sha:
         required: true
         type: string
       message:
@@ -20,11 +23,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Decode and apply patch archive
         env:
-          PATCH_B64: ${{ inputs.patch_b64 }}
+          LABEL: ${{ inputs.label }}
+          TAR_SHA: ${{ inputs.sha }}
         run: |
-          printf '%s' "$PATCH_B64" | base64 -d > /tmp/qantara_patch.tar.xz
+          sha256sum -c tmp_patch_${LABEL}.sha
+          cat $(ls tmp_patch_${LABEL}.part.* | sort) > /tmp/qantara_patch.b64
+          base64 -d /tmp/qantara_patch.b64 > /tmp/qantara_patch.tar.xz
+          echo "${TAR_SHA}  /tmp/qantara_patch.tar.xz" | sha256sum -c -
           tar -xJf /tmp/qantara_patch.tar.xz -C .
-          rm -f /tmp/qantara_patch.tar.xz
+          rm -f tmp_patch_${LABEL}.part.* tmp_patch_${LABEL}.sha /tmp/qantara_patch.b64 /tmp/qantara_patch.tar.xz
       - name: Commit and push
         env:
           COMMIT_MSG: ${{ inputs.message }}
