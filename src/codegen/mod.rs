@@ -12,7 +12,7 @@ mod func;
 mod helpers;
 mod ir_emit;
 mod lib_std;
-mod qval;
+pub(crate) mod qval;
 mod runtime;
 mod runtime2;
 mod stmt;

@@ -256,6 +256,18 @@ impl<'a> Lowerer<'a> {
             };
             env.insert(p.name.clone(), pt);
         }
+        let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+        let qv = crate::codegen::qval::scan_qval_vars(
+            body,
+            &pnames,
+            &env,
+            self.funcs,
+            self.classes,
+            self.modules,
+        );
+        for n in qv {
+            env.insert(n, Ty::QVal);
+        }
         let mut out = Vec::new();
         for st in body {
             let lw = Lowerer {
@@ -267,7 +279,7 @@ impl<'a> Lowerer<'a> {
             let ir = lw.lower_stmt(st);
             if let IrStmt::Assign { name, value } = &ir {
                 let vt = value.ty.clone();
-                if vt != Ty::Unit {
+                if vt != Ty::Unit && env.get(name) != Some(&Ty::QVal) {
                     env.insert(name.clone(), vt);
                 }
             }
@@ -340,6 +352,19 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                     }
+                    let mut mpnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
+                    mpnames.push("self".to_string());
+                    let mqv = crate::codegen::qval::scan_qval_vars(
+                        mbody,
+                        &mpnames,
+                        &menv,
+                        self.funcs,
+                        self.classes,
+                        self.modules,
+                    );
+                    for n in mqv {
+                        menv.insert(n, Ty::QVal);
+                    }
                     let mut body_ir: Vec<IrStmt> = Vec::new();
                     for st2 in mbody {
                         let lw = Lowerer {
@@ -351,7 +376,7 @@ impl<'a> Lowerer<'a> {
                         let ir = lw.lower_stmt(st2);
                         if let IrStmt::Assign { name: vname, value } = &ir {
                             let vt = value.ty.clone();
-                            if vt != Ty::Unit {
+                            if vt != Ty::Unit && menv.get(vname) != Some(&Ty::QVal) {
                                 menv.insert(vname.clone(), vt);
                             }
                         }
