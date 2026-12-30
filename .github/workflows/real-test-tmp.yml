@@ -1,0 +1,30 @@
+name: real-test-tmp
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  real:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run real test
+        run: |
+          set -e
+          cargo build --release
+          curl -fsSL -o /tmp/ehsan.zip https://codeload.github.com/drmuntaser00-debug/ehsan-social/legacy.zip/refs/heads/main
+          unzip -q /tmp/ehsan.zip -d /tmp/ehsan
+          SRC=$(ls -d /tmp/ehsan/* | head -1)
+          ./target/release/qantara build "$SRC" -o /tmp/out --lenient > /tmp/out.log 2>&1 || true
+          python3 - <<'PY'
+          import json
+          d=json.load(open('/tmp/out/report.json'))
+          print('SUMMARY', json.dumps(d['summary']))
+          for f in d['files']:
+              if f['status']=='error':
+                  print('ERR', f['path'], ':', (f.get('reason') or '')[:200])
+          PY
+          cd /tmp/out
+          cargo build > /tmp/outbuild.log 2>&1; echo BUILD_EXIT=$?
+          grep -c '^error' /tmp/outbuild.log || true
