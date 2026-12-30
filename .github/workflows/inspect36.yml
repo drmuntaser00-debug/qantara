@@ -1,0 +1,53 @@
+name: inspect36
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --quiet
+      - name: Inspect
+        run: |
+          OUT=.inspect.txt
+          M=target/debug/qantara
+          echo "=== main.rs build wiring ===" > $OUT
+          grep -n "build_project\|project_mode\|\"build\"\|\"project\"" src/main.rs | head -40 >> $OUT
+          rm -rf /tmp/ip; mkdir -p /tmp/ip/py /tmp/ip/js /tmp/ip/go
+          printf 'PI = 3\n\n\ndef add(a, b):\n    return a + b\n' > /tmp/ip/py/a.py
+          printf 'from .a import add\nimport a\n\nprint(add(2, 3))\nprint(a.add(4, 5))\n' > /tmp/ip/py/b.py
+          printf 'export function add(a, b) {\n  return a + b;\n}\n' > /tmp/ip/js/a.js
+          printf 'import { add } from "./a.js";\nconsole.log(add(2, 3));\n' > /tmp/ip/js/b.js
+          printf 'const a = require("./a");\nconsole.log(a.add(2, 3));\n' > /tmp/ip/js/c.js
+          printf 'package main\n\nfunc add(a int, b int) int {\n    return a + b\n}\n' > /tmp/ip/go/a.go
+          printf 'package main\n\nimport "fmt"\n\nfunc main() {\n    fmt.Println(add(2, 3))\n}\n' > /tmp/ip/go/b.go
+          for l in py js go; do
+            echo "=== $l report ===" >> $OUT
+            $M build /tmp/ip/$l -o /tmp/ip/out_$l --lenient >> $OUT 2>&1 || true
+            cat /tmp/ip/out_$l/report.json >> $OUT || true
+            for f in /tmp/ip/out_$l/src/$l/*.rs; do
+              echo "--- $f ---" >> $OUT
+              grep -n "^pub fn \|^fn \|^pub static\|^static\|^pub const\|^const \|^pub struct\|^struct \|^use \|^type " "$f" | head -80 >> $OUT
+              echo "--- tail ($f) ---" >> $OUT
+              tail -30 "$f" >> $OUT
+            done
+            echo "=== $l main.rs ===" >> $OUT
+            cat /tmp/ip/out_$l/src/main.rs >> $OUT
+          done
+          echo "=== js parser import/export/require ===" >> $OUT
+          grep -n "Import\|Export\|require\|export" src/js/ast.rs src/js/parser.rs | head -80 >> $OUT
+          echo "=== js codegen fn emission ===" >> $OUT
+          grep -n "pub fn\|\"fn \|fn {}" src/js/codegen.rs | head -80 >> $OUT
+          echo "=== go fn emission ===" >> $OUT
+          grep -rn "pub fn\|\"fn \|fn {}" src/go/*.rs | head -80 >> $OUT
+          echo "=== py fn emission ===" >> $OUT
+          grep -n "pub fn\|\"fn \|fn {}" src/codegen/func.rs src/codegen/mod.rs | head -80 >> $OUT
+          git config user.name inspect-bot
+          git config user.email inspect-bot@users.noreply.github.com
+          git checkout -b tmp-inspect36
+          git add -f $OUT
+          git commit -q -m "inspect v0.36" || true
+          git push -q origin HEAD:refs/heads/tmp-inspect36
