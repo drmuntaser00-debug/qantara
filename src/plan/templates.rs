@@ -433,22 +433,22 @@ fn calculator_evaluates_expressions() {
 
 "##;
 
-const TEST_SERVER: &str = r##"use __CRATE__::server::{self, Request};
+const TEST_SERVER: &str = r##"use __CRATE__::server;
 use __CRATE__::store::Store;
 
 #[test]
 fn http_handle_health_and_items() {
     let path = temp_path("http");
     let mut store = Store::open(&path);
-    let health = Request { method: "GET".to_string(), path: "/health".to_string(), body: String::new(), headers: Vec::new() };
+    let health = server::Request { method: "GET".to_string(), path: "/health".to_string(), body: String::new(), headers: Vec::new() };
     assert_eq!(server::handle(&health, &mut store).status, 200);
-    let create = Request { method: "POST".to_string(), path: "/items".to_string(), body: "buy bread".to_string(), headers: Vec::new() };
+    let create = server::Request { method: "POST".to_string(), path: "/items".to_string(), body: "buy bread".to_string(), headers: Vec::new() };
     assert_eq!(server::handle(&create, &mut store).status, 201);
-    let list = Request { method: "GET".to_string(), path: "/items".to_string(), body: String::new(), headers: Vec::new() };
+    let list = server::Request { method: "GET".to_string(), path: "/items".to_string(), body: String::new(), headers: Vec::new() };
     let response = server::handle(&list, &mut store);
     assert_eq!(response.status, 200);
     assert!(response.body.contains("buy bread"));
-    let missing = Request { method: "GET".to_string(), path: "/nope".to_string(), body: String::new(), headers: Vec::new() };
+    let missing = server::Request { method: "GET".to_string(), path: "/nope".to_string(), body: String::new(), headers: Vec::new() };
     assert_eq!(server::handle(&missing, &mut store).status, 404);
     let _ = std::fs::remove_file(&path);
 }
@@ -470,18 +470,18 @@ fn json_roundtrip() {
 "##;
 
 const TEST_API: &str = r##"use __CRATE__::api;
-use __CRATE__::server::Request;
+use __CRATE__::server;
 use __CRATE__::store::Store;
 
 #[test]
 fn api_health_and_items() {
     let path = temp_path("api");
     let mut store = Store::open(&path);
-    let health = Request { method: "GET".to_string(), path: "/api/health".to_string(), body: String::new(), headers: Vec::new() };
+    let health = server::Request { method: "GET".to_string(), path: "/api/health".to_string(), body: String::new(), headers: Vec::new() };
     assert_eq!(api::handle(&health, &mut store).status, 200);
-    let create = Request { method: "POST".to_string(), path: "/api/items".to_string(), body: "{\"value\":\"first item\"}".to_string(), headers: Vec::new() };
+    let create = server::Request { method: "POST".to_string(), path: "/api/items".to_string(), body: "{\"value\":\"first item\"}".to_string(), headers: Vec::new() };
     assert_eq!(api::handle(&create, &mut store).status, 201);
-    let list = Request { method: "GET".to_string(), path: "/api/items".to_string(), body: String::new(), headers: Vec::new() };
+    let list = server::Request { method: "GET".to_string(), path: "/api/items".to_string(), body: String::new(), headers: Vec::new() };
     let response = api::handle(&list, &mut store);
     assert_eq!(response.status, 200);
     assert!(response.body.contains("first item"));
@@ -493,7 +493,7 @@ fn api_health_and_items() {
 const TEST_API_AUTH: &str = r##"use __CRATE__::api;
 use __CRATE__::auth::Auth;
 use __CRATE__::json;
-use __CRATE__::server::Request;
+use __CRATE__::server;
 use __CRATE__::store::Store;
 
 #[test]
@@ -501,9 +501,9 @@ fn api_requires_auth() {
     let path = temp_path("api");
     let mut store = Store::open(&path);
     let mut auth = Auth::new();
-    let register = Request { method: "POST".to_string(), path: "/api/register".to_string(), body: "{\"user\":\"maya\",\"password\":\"secret\"}".to_string(), headers: Vec::new() };
+    let register = server::Request { method: "POST".to_string(), path: "/api/register".to_string(), body: "{\"user\":\"maya\",\"password\":\"secret\"}".to_string(), headers: Vec::new() };
     assert_eq!(api::handle(&register, &mut store, &mut auth).status, 201);
-    let login = Request { method: "POST".to_string(), path: "/api/login".to_string(), body: "{\"user\":\"maya\",\"password\":\"secret\"}".to_string(), headers: Vec::new() };
+    let login = server::Request { method: "POST".to_string(), path: "/api/login".to_string(), body: "{\"user\":\"maya\",\"password\":\"secret\"}".to_string(), headers: Vec::new() };
     let login_response = api::handle(&login, &mut store, &mut auth);
     assert_eq!(login_response.status, 200);
     let token = json::parse(&login_response.body)
@@ -512,11 +512,11 @@ fn api_requires_auth() {
         .and_then(|v| v.as_str())
         .unwrap()
         .to_string();
-    let anonymous = Request { method: "GET".to_string(), path: "/api/items".to_string(), body: String::new(), headers: Vec::new() };
+    let anonymous = server::Request { method: "GET".to_string(), path: "/api/items".to_string(), body: String::new(), headers: Vec::new() };
     assert_eq!(api::handle(&anonymous, &mut store, &mut auth).status, 401);
-    let create = Request { method: "POST".to_string(), path: "/api/items".to_string(), body: "{\"value\":\"first item\"}".to_string(), headers: vec![("authorization".to_string(), format!("Bearer {}", token))] };
+    let create = server::Request { method: "POST".to_string(), path: "/api/items".to_string(), body: "{\"value\":\"first item\"}".to_string(), headers: vec![("authorization".to_string(), format!("Bearer {}", token))] };
     assert_eq!(api::handle(&create, &mut store, &mut auth).status, 201);
-    let list = Request { method: "GET".to_string(), path: "/api/items".to_string(), body: String::new(), headers: vec![("authorization".to_string(), format!("Bearer {}", token))] };
+    let list = server::Request { method: "GET".to_string(), path: "/api/items".to_string(), body: String::new(), headers: vec![("authorization".to_string(), format!("Bearer {}", token))] };
     let response = api::handle(&list, &mut store, &mut auth);
     assert_eq!(response.status, 200);
     assert!(response.body.contains("first item"));
