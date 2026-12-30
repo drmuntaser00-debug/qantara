@@ -1,3 +1,12 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[derive(Clone, Debug)]
+struct JsClosure {
+    id: usize,
+    env: Vec<(String, JsVal)>,
+}
+
 #[derive(Clone, Debug)]
 enum JsVal {
     Undef,
@@ -6,7 +15,167 @@ enum JsVal {
     Num(f64),
     Str(String),
     Arr(Vec<JsVal>),
-    Obj(Vec<(String, JsVal)>),
+    Obj(Rc<RefCell<Vec<(String, JsVal)>>>),
+    Fn(Rc<JsClosure>),
+}
+
+fn js_obj(entries: Vec<(String, JsVal)>) -> JsVal {
+    JsVal::Obj(Rc::new(RefCell::new(entries)))
+}
+
+fn js_obj_set(obj: &mut Vec<(String, JsVal)>, key: &str, val: JsVal) {
+    let mut found = false;
+    for item in obj.iter_mut() {
+        if item.0 == key {
+            item.1 = val.clone();
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        obj.push((key.to_string(), val));
+    }
+}
+
+fn js_obj_entries(v: &JsVal) -> Vec<(String, JsVal)> {
+    match v {
+        JsVal::Obj(m) => m.borrow().clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn js_env_get(env: &[(String, JsVal)], name: &str) -> JsVal {
+    for (k, v) in env.iter().rev() {
+        if k == name {
+            return v.clone();
+        }
+    }
+    JsVal::Undef
+}
+
+fn __make_fn(id: usize, env: Vec<(String, JsVal)>) -> JsVal {
+    JsVal::Fn(Rc::new(JsClosure { id, env }))
+}
+
+fn __fn_val(id: usize) -> JsVal {
+    JsVal::Fn(Rc::new(JsClosure {
+        id,
+        env: Vec::new(),
+    }))
+}
+
+fn js_call(callee: &JsVal, args: &[JsVal]) -> JsVal {
+    match callee {
+        JsVal::Fn(c) => __js_dispatch(c.id, &c.env, args),
+        _ => JsVal::Undef,
+    }
+}
+
+fn js_call_this(callee: &JsVal, this_val: &JsVal, args: &[JsVal]) -> JsVal {
+    match callee {
+        JsVal::Fn(c) => {
+            let mut env = c.env.clone();
+            env.push(("this".to_string(), this_val.clone()));
+            __js_dispatch(c.id, &env, args)
+        }
+        _ => JsVal::Undef,
+    }
+}
+
+fn js_rest(args: &[JsVal], start: usize) -> JsVal {
+    if start >= args.len() {
+        JsVal::Arr(Vec::new())
+    } else {
+        JsVal::Arr(args[start..].to_vec())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct JsThrow {
+    kind: u8,
+    name: String,
+    message: String,
+}
+
+thread_local! {
+    static JS_RET: RefCell<Option<JsVal>> = RefCell::new(None);
+}
+
+fn js_throw_val(v: &JsVal) -> ! {
+    match v {
+        JsVal::Str(s) => std::panic::panic_any(JsThrow {
+            kind: 0,
+            name: "Error".to_string(),
+            message: s.clone(),
+        }),
+        JsVal::Obj(_) => {
+            let name = js_str(&js_get(v, &JsVal::Str("name".to_string())));
+            let msg = js_str(&js_get(v, &JsVal::Str("message".to_string())));
+            std::panic::panic_any(JsThrow {
+                kind: 1,
+                name,
+                message: msg,
+            })
+        }
+        other => std::panic::panic_any(JsThrow {
+            kind: 0,
+            name: "Error".to_string(),
+            message: js_str(other),
+        }),
+    }
+}
+
+fn js_throw_err(name: &str, msg: &str) -> ! {
+    std::panic::panic_any(JsThrow {
+        kind: 1,
+        name: name.to_string(),
+        message: msg.to_string(),
+    })
+}
+
+fn js_error(name: &str, msg: &str) -> JsVal {
+    js_obj(vec![
+        ("name".to_string(), JsVal::Str(name.to_string())),
+        ("message".to_string(), JsVal::Str(msg.to_string())),
+    ])
+}
+
+fn js_exc_value(p: &(dyn std::any::Any + Send)) -> JsVal {
+    match p.downcast_ref::<JsThrow>() {
+        Some(t) => {
+            if t.kind == 0 {
+                JsVal::Str(t.message.clone())
+            } else {
+                js_error(&t.name, &t.message)
+            }
+        }
+        None => js_error("Error", "internal error"),
+    }
+}
+
+fn js_is_return_marker(p: &(dyn std::any::Any + Send)) -> bool {
+    match p.downcast_ref::<JsThrow>() {
+        Some(t) => t.kind == 2,
+        None => false,
+    }
+}
+
+fn js_return(v: JsVal) -> ! {
+    JS_RET.with(|c| {
+        *c.borrow_mut() = Some(v);
+    });
+    std::panic::panic_any(JsThrow {
+        kind: 2,
+        name: String::new(),
+        message: String::new(),
+    })
+}
+
+fn js_func_unwind(p: Box<dyn std::any::Any + Send>) -> JsVal {
+    if js_is_return_marker(p.as_ref()) {
+        return JS_RET.with(|c| c.borrow_mut().take().unwrap_or(JsVal::Undef));
+    }
+    std::panic::resume_unwind(p);
 }
 
 fn js_num_to_str(n: f64) -> String {
@@ -90,6 +259,7 @@ fn js_str(v: &JsVal) -> String {
             parts.join(",")
         }
         JsVal::Obj(_) => "[object Object]".to_string(),
+        JsVal::Fn(_) => "function () { }".to_string(),
     }
 }
 
@@ -137,6 +307,7 @@ fn js_inspect(v: &JsVal, depth: usize) -> String {
         JsVal::Bool(b) => (if *b { "true" } else { "false" }).to_string(),
         JsVal::Num(n) => js_num_to_str(*n),
         JsVal::Str(s) => js_quote(s),
+        JsVal::Fn(_) => "[Function]".to_string(),
         JsVal::Arr(a) => {
             if a.is_empty() {
                 return "[]".to_string();
@@ -151,14 +322,15 @@ fn js_inspect(v: &JsVal, depth: usize) -> String {
             format!("[ {} ]", parts.join(", "))
         }
         JsVal::Obj(m) => {
-            if m.is_empty() {
+            let entries = m.borrow().clone();
+            if entries.is_empty() {
                 return "{}".to_string();
             }
             if depth > 2 {
                 return "[Object]".to_string();
             }
             let mut parts: Vec<String> = Vec::new();
-            for (k, x) in m {
+            for (k, x) in entries.iter() {
                 parts.push(format!("{}: {}", js_key_fmt(k), js_inspect(x, depth + 1)));
             }
             format!("{{ {} }}", parts.join(", "))
@@ -194,6 +366,8 @@ fn js_strict_eq(a: &JsVal, b: &JsVal) -> bool {
         (JsVal::Bool(x), JsVal::Bool(y)) => x == y,
         (JsVal::Num(x), JsVal::Num(y)) => x == y,
         (JsVal::Str(x), JsVal::Str(y)) => x == y,
+        (JsVal::Obj(x), JsVal::Obj(y)) => Rc::ptr_eq(x, y),
+        (JsVal::Fn(x), JsVal::Fn(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -278,7 +452,7 @@ fn js_get(obj: &JsVal, key: &JsVal) -> JsVal {
         }
         JsVal::Obj(m) => {
             let k = js_prop_key(key);
-            for (kk, vv) in m {
+            for (kk, vv) in m.borrow().iter() {
                 if kk == &k {
                     return vv.clone();
                 }
@@ -327,8 +501,9 @@ fn js_set_member(obj: &mut JsVal, key: &JsVal, val: JsVal) {
         }
         JsVal::Obj(m) => {
             let k = js_prop_key(key);
+            let mut b = m.borrow_mut();
             let mut found = false;
-            for item in m.iter_mut() {
+            for item in b.iter_mut() {
                 if item.0 == k {
                     item.1 = val.clone();
                     found = true;
@@ -336,7 +511,7 @@ fn js_set_member(obj: &mut JsVal, key: &JsVal, val: JsVal) {
                 }
             }
             if !found {
-                m.push((k, val));
+                b.push((k, val));
             }
         }
         _ => {}
@@ -611,7 +786,21 @@ fn js_arr_method(a: &mut Vec<JsVal>, name: &str, args: &[JsVal]) -> JsVal {
             JsVal::Arr(a.clone())
         }
         "sort" => {
-            a.sort_by(|x, y| js_str(x).cmp(&js_str(y)));
+            if !args.is_empty() && matches!(args.get(0), Some(JsVal::Fn(_))) {
+                let f = js_arg(args, 0);
+                a.sort_by(|x, y| {
+                    let r = js_num(&js_call(&f, &[x.clone(), y.clone()]));
+                    if r < 0.0 {
+                        std::cmp::Ordering::Less
+                    } else if r > 0.0 {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                });
+            } else {
+                a.sort_by(|x, y| js_str(x).cmp(&js_str(y)));
+            }
             JsVal::Arr(a.clone())
         }
         "concat" => {
@@ -624,16 +813,122 @@ fn js_arr_method(a: &mut Vec<JsVal>, name: &str, args: &[JsVal]) -> JsVal {
             }
             JsVal::Arr(out)
         }
+        "map" => {
+            let f = js_arg(args, 0);
+            let mut out: Vec<JsVal> = Vec::new();
+            for (i, x) in a.iter().enumerate() {
+                out.push(js_call(
+                    &f,
+                    &[x.clone(), JsVal::Num(i as f64), JsVal::Arr(a.clone())],
+                ));
+            }
+            JsVal::Arr(out)
+        }
+        "filter" => {
+            let f = js_arg(args, 0);
+            let mut out: Vec<JsVal> = Vec::new();
+            for (i, x) in a.iter().enumerate() {
+                let keep = js_truthy(&js_call(
+                    &f,
+                    &[x.clone(), JsVal::Num(i as f64), JsVal::Arr(a.clone())],
+                ));
+                if keep {
+                    out.push(x.clone());
+                }
+            }
+            JsVal::Arr(out)
+        }
+        "reduce" => {
+            let f = js_arg(args, 0);
+            let mut acc: JsVal;
+            let start: usize;
+            if args.len() > 1 {
+                acc = js_arg(args, 1);
+                start = 0;
+            } else {
+                if a.is_empty() {
+                    return JsVal::Undef;
+                }
+                acc = a[0].clone();
+                start = 1;
+            }
+            for i in start..a.len() {
+                let cur = a[i].clone();
+                acc = js_call(
+                    &f,
+                    &[acc, cur, JsVal::Num(i as f64), JsVal::Arr(a.clone())],
+                );
+            }
+            acc
+        }
+        "forEach" => {
+            let f = js_arg(args, 0);
+            for (i, x) in a.iter().enumerate() {
+                let _ = js_call(
+                    &f,
+                    &[x.clone(), JsVal::Num(i as f64), JsVal::Arr(a.clone())],
+                );
+            }
+            JsVal::Undef
+        }
+        "find" => {
+            let f = js_arg(args, 0);
+            for (i, x) in a.iter().enumerate() {
+                if js_truthy(&js_call(
+                    &f,
+                    &[x.clone(), JsVal::Num(i as f64), JsVal::Arr(a.clone())],
+                )) {
+                    return x.clone();
+                }
+            }
+            JsVal::Undef
+        }
+        "findIndex" => {
+            let f = js_arg(args, 0);
+            for (i, x) in a.iter().enumerate() {
+                if js_truthy(&js_call(
+                    &f,
+                    &[x.clone(), JsVal::Num(i as f64), JsVal::Arr(a.clone())],
+                )) {
+                    return JsVal::Num(i as f64);
+                }
+            }
+            JsVal::Num(-1.0)
+        }
+        "some" => {
+            let f = js_arg(args, 0);
+            for (i, x) in a.iter().enumerate() {
+                if js_truthy(&js_call(
+                    &f,
+                    &[x.clone(), JsVal::Num(i as f64), JsVal::Arr(a.clone())],
+                )) {
+                    return JsVal::Bool(true);
+                }
+            }
+            JsVal::Bool(false)
+        }
+        "every" => {
+            let f = js_arg(args, 0);
+            for (i, x) in a.iter().enumerate() {
+                if !js_truthy(&js_call(
+                    &f,
+                    &[x.clone(), JsVal::Num(i as f64), JsVal::Arr(a.clone())],
+                )) {
+                    return JsVal::Bool(false);
+                }
+            }
+            JsVal::Bool(true)
+        }
         "toString" => JsVal::Str(js_str(&JsVal::Arr(a.clone()))),
         _ => JsVal::Undef,
     }
 }
 
-fn js_obj_method(m: &mut Vec<(String, JsVal)>, name: &str, args: &[JsVal]) -> JsVal {
+fn js_obj_method(m: &Rc<RefCell<Vec<(String, JsVal)>>>, name: &str, args: &[JsVal]) -> JsVal {
     match name {
         "hasOwnProperty" => {
             let k = js_prop_key(&js_arg(args, 0));
-            JsVal::Bool(m.iter().any(|(kk, _)| kk == &k))
+            JsVal::Bool(m.borrow().iter().any(|(kk, _)| kk == &k))
         }
         "toString" => JsVal::Str("[object Object]".to_string()),
         _ => JsVal::Undef,
@@ -644,7 +939,27 @@ fn js_method(recv: &mut JsVal, name: &str, args: &[JsVal]) -> JsVal {
     match recv {
         JsVal::Str(s) => js_str_method(s.as_str(), name, args),
         JsVal::Arr(a) => js_arr_method(a, name, args),
-        JsVal::Obj(m) => js_obj_method(m, name, args),
+        JsVal::Obj(m) => {
+            let prop = {
+                let b = m.borrow();
+                let mut found: Option<JsVal> = None;
+                for (k, v) in b.iter() {
+                    if k == name {
+                        found = Some(v.clone());
+                        break;
+                    }
+                }
+                found
+            };
+            if matches!(&prop, Some(JsVal::Fn(_))) {
+                let this_val = JsVal::Obj(Rc::clone(m));
+                if let Some(fv) = prop {
+                    return js_call_this(&fv, &this_val, args);
+                }
+                return JsVal::Undef;
+            }
+            js_obj_method(m, name, args)
+        }
         other => {
             if name == "toString" {
                 JsVal::Str(js_str(&*other))
@@ -790,3 +1105,310 @@ fn js_iter(v: &JsVal) -> Vec<JsVal> {
     }
 }
 
+fn js_json_quote(s: &str) -> String {
+    let mut out = String::new();
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn js_json_write(v: &JsVal, out: &mut String) {
+    match v {
+        JsVal::Undef | JsVal::Fn(_) => out.push_str("null"),
+        JsVal::Null => out.push_str("null"),
+        JsVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsVal::Num(n) => {
+            if n.is_nan() || n.is_infinite() {
+                out.push_str("null");
+            } else {
+                out.push_str(&js_num_to_str(*n));
+            }
+        }
+        JsVal::Str(s) => out.push_str(&js_json_quote(s)),
+        JsVal::Arr(a) => {
+            out.push('[');
+            for (i, x) in a.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                js_json_write(x, out);
+            }
+            out.push(']');
+        }
+        JsVal::Obj(m) => {
+            out.push('{');
+            let entries = m.borrow().clone();
+            let mut first = true;
+            for (k, x) in entries.iter() {
+                if matches!(x, JsVal::Undef | JsVal::Fn(_)) {
+                    continue;
+                }
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str(&js_json_quote(k));
+                out.push(':');
+                js_json_write(x, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn js_json_stringify(v: &JsVal) -> JsVal {
+    match v {
+        JsVal::Undef | JsVal::Fn(_) => JsVal::Undef,
+        _ => {
+            let mut out = String::new();
+            js_json_write(v, &mut out);
+            JsVal::Str(out)
+        }
+    }
+}
+
+struct JsJsonParser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl JsJsonParser {
+    fn peek(&self) -> char {
+        if self.pos < self.chars.len() {
+            self.chars[self.pos]
+        } else {
+            '\0'
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.chars.len() {
+            let c = self.chars[self.pos];
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn fail(&self, msg: &str) -> ! {
+        js_throw_err("SyntaxError", msg)
+    }
+
+    fn parse_value(&mut self) -> JsVal {
+        self.skip_ws();
+        let c = self.peek();
+        match c {
+            '{' => {
+                self.pos += 1;
+                self.parse_object()
+            }
+            '[' => {
+                self.pos += 1;
+                self.parse_array()
+            }
+            '"' => JsVal::Str(self.parse_string()),
+            't' => {
+                self.expect_word("true");
+                JsVal::Bool(true)
+            }
+            'f' => {
+                self.expect_word("false");
+                JsVal::Bool(false)
+            }
+            'n' => {
+                self.expect_word("null");
+                JsVal::Null
+            }
+            _ => self.parse_number(),
+        }
+    }
+
+    fn expect_word(&mut self, w: &str) {
+        for ch in w.chars() {
+            if self.peek() != ch {
+                self.fail("Unexpected token in JSON");
+            }
+            self.pos += 1;
+        }
+    }
+
+    fn parse_number(&mut self) -> JsVal {
+        let start = self.pos;
+        if self.peek() == '-' {
+            self.pos += 1;
+        }
+        let mut digits = 0;
+        while self.peek().is_ascii_digit() {
+            self.pos += 1;
+            digits += 1;
+        }
+        if self.peek() == '.' {
+            self.pos += 1;
+            while self.peek().is_ascii_digit() {
+                self.pos += 1;
+                digits += 1;
+            }
+        }
+        if digits == 0 {
+            self.fail("Unexpected token in JSON");
+        }
+        if self.peek() == 'e' || self.peek() == 'E' {
+            self.pos += 1;
+            if self.peek() == '+' || self.peek() == '-' {
+                self.pos += 1;
+            }
+            let mut ed = 0;
+            while self.peek().is_ascii_digit() {
+                self.pos += 1;
+                ed += 1;
+            }
+            if ed == 0 {
+                self.fail("Unexpected token in JSON");
+            }
+        }
+        let s: String = self.chars[start..self.pos].iter().collect();
+        match s.parse::<f64>() {
+            Ok(n) => JsVal::Num(n),
+            Err(_) => self.fail("Unexpected token in JSON"),
+        }
+    }
+
+    fn parse_string(&mut self) -> String {
+        self.pos += 1;
+        let mut s = String::new();
+        loop {
+            if self.pos >= self.chars.len() {
+                self.fail("Unterminated string in JSON");
+            }
+            let c = self.chars[self.pos];
+            self.pos += 1;
+            if c == '"' {
+                break;
+            }
+            if c == '\\' {
+                let e = self.peek();
+                self.pos += 1;
+                match e {
+                    '"' => s.push('"'),
+                    '\\' => s.push('\\'),
+                    '/' => s.push('/'),
+                    'b' => s.push('\u{08}'),
+                    'f' => s.push('\u{0c}'),
+                    'n' => s.push('\n'),
+                    'r' => s.push('\r'),
+                    't' => s.push('\t'),
+                    'u' => {
+                        let mut code: u32 = 0;
+                        for _ in 0..4 {
+                            let h = self.peek();
+                            self.pos += 1;
+                            let d = match h {
+                                '0'..='9' => h as u32 - '0' as u32,
+                                'a'..='f' => h as u32 - 'a' as u32 + 10,
+                                'A'..='F' => h as u32 - 'A' as u32 + 10,
+                                _ => self.fail("Bad unicode escape in JSON"),
+                            };
+                            code = code * 16 + d;
+                        }
+                        if let Some(ch) = std::char::from_u32(code) {
+                            s.push(ch);
+                        } else {
+                            s.push('\u{fffd}');
+                        }
+                    }
+                    _ => self.fail("Bad escape in JSON"),
+                }
+            } else {
+                s.push(c);
+            }
+        }
+        s
+    }
+
+    fn parse_array(&mut self) -> JsVal {
+        let mut items: Vec<JsVal> = Vec::new();
+        self.skip_ws();
+        if self.peek() == ']' {
+            self.pos += 1;
+            return JsVal::Arr(items);
+        }
+        loop {
+            items.push(self.parse_value());
+            self.skip_ws();
+            let c = self.peek();
+            if c == ',' {
+                self.pos += 1;
+                continue;
+            }
+            if c == ']' {
+                self.pos += 1;
+                break;
+            }
+            self.fail("Unexpected token in JSON array");
+        }
+        JsVal::Arr(items)
+    }
+
+    fn parse_object(&mut self) -> JsVal {
+        let mut entries: Vec<(String, JsVal)> = Vec::new();
+        self.skip_ws();
+        if self.peek() == '}' {
+            self.pos += 1;
+            return js_obj(entries);
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != '"' {
+                self.fail("Unexpected token in JSON object");
+            }
+            let key = self.parse_string();
+            self.skip_ws();
+            if self.peek() != ':' {
+                self.fail("Unexpected token in JSON object");
+            }
+            self.pos += 1;
+            let val = self.parse_value();
+            js_obj_set(&mut entries, &key, val);
+            self.skip_ws();
+            let c = self.peek();
+            if c == ',' {
+                self.pos += 1;
+                continue;
+            }
+            if c == '}' {
+                self.pos += 1;
+                break;
+            }
+            self.fail("Unexpected token in JSON object");
+        }
+        js_obj(entries)
+    }
+}
+
+fn js_json_parse(s: &str) -> JsVal {
+    let mut p = JsJsonParser {
+        chars: s.chars().collect(),
+        pos: 0,
+    };
+    let v = p.parse_value();
+    p.skip_ws();
+    if p.pos < p.chars.len() {
+        js_throw_err("SyntaxError", "Unexpected trailing characters in JSON");
+    }
+    v
+}
