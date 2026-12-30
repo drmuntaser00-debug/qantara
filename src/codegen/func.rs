@@ -628,7 +628,7 @@ impl Gen {
             sig.ret.rust()
         ));
         self.indent += 1;
-        self.line(&format!("panic!(\"{}\");", escape_str_lit(&msg)));
+        self.line(&format!("panic!(\"{{}}\", \"{}\");", escape_str_lit(&msg)));
         self.indent -= 1;
         self.line("}");
     }
@@ -730,7 +730,7 @@ impl Gen {
             mi.ret.rust()
         ));
         self.indent += 1;
-        self.line(&format!("panic!(\"{}\");", escape_str_lit(&msg)));
+        self.line(&format!("panic!(\"{{}}\", \"{}\");", escape_str_lit(&msg)));
         self.indent -= 1;
         self.line("}");
     }

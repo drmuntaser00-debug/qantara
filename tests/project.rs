@@ -228,6 +228,7 @@ fn project_mode_strict_errors_and_lenient_stub() {
         "def main():\n    print(\"fine\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
     );
     write(&proj.join("bad.py"), "def broken(:\n    pass\n");
+    write(&proj.join("brace.py"), "s = f\"{oops\"\n");
     write(&proj.join("README.md"), "# notes\n");
 
     // Strict mode: the bad file is an error and the command exits non-zero,
@@ -247,11 +248,12 @@ fn project_mode_strict_errors_and_lenient_stub() {
     let report = fs::read_to_string(strict_out.join("report.json")).unwrap();
     assert!(report.contains("\"converted\": 1"), "{}", report);
     assert!(report.contains("\"skipped\": 1"), "{}", report);
-    assert!(report.contains("\"error\": 1"), "{}", report);
+    assert!(report.contains("\"error\": 2"), "{}", report);
     assert!(report.contains("not a source file (.md)"), "{}", report);
     assert!(report.contains("\"path\": \"bad.py\""), "{}", report);
     assert!(strict_out.join("src/py/ok.rs").is_file());
     assert!(!strict_out.join("src/py/bad.rs").exists());
+    assert!(!strict_out.join("src/py/brace.rs").exists());
     let main_rs = fs::read_to_string(strict_out.join("src/main.rs")).unwrap();
     assert!(!main_rs.contains("bad"), "{}", main_rs);
 
@@ -273,11 +275,13 @@ fn project_mode_strict_errors_and_lenient_stub() {
     );
     let report2 = fs::read_to_string(lenient_out.join("report.json")).unwrap();
     assert!(report2.contains("\"converted\": 1"), "{}", report2);
-    assert!(report2.contains("\"error\": 1"), "{}", report2);
+    assert!(report2.contains("\"error\": 2"), "{}", report2);
     assert!(report2.contains("stubbed:"), "{}", report2);
     let bad_mod = fs::read_to_string(lenient_out.join("src/py/bad.rs")).unwrap();
     assert!(bad_mod.contains("pub fn __qantara_entry()"), "{}", bad_mod);
     assert!(bad_mod.contains("panic!"), "{}", bad_mod);
+    let brace_mod = fs::read_to_string(lenient_out.join("src/py/brace.rs")).unwrap();
+    assert!(brace_mod.contains("panic!(\"{}\","), "{}", brace_mod);
     let main2 = fs::read_to_string(lenient_out.join("src/main.rs")).unwrap();
     assert!(
         main2.contains("py::bad::__qantara_entry();"),

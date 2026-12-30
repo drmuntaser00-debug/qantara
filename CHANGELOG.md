@@ -1,5 +1,11 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.32.1 (2026-12-30) — إصلاح بناء crate في الوضع المتسامح مع رسائل فيها أقواس
+
+- **إصلاح stub الـlenient**: رسالة الـpanic كانت بتتكتب حرفيًا جوه `panic!("...")`، وأي `{` أو `}` في سبب الفشل (زي `f-string: missing '}'`) كانت تكسر `cargo build` للـcrate كله. دلوقتي الـstub بيستخدم `panic!("{}", "...")` — للدالة/الميثود (`src/codegen/func.rs`) وللملف في وضع المشروع (`src/project_mode.rs`).
+- **اختبار**: `tests/project.rs` فيه ملف فاشل رسالته فيها `}` ويتأكد إن lenient crate يتبني.
+- Cargo.toml/Cargo.lock 0.32.1.
+
 ## v0.32.0 (2026-12-30) — الإصلاح بالـAI (repair hook) عبر MCP
 
 - **`--repair-cmd <command>`** (أو `QANTARA_REPAIR_CMD`): لما التحويل يفشل، قنطرة بتبني JSON فيه `{file, language, source, errors:[{code, line, column, message, help}], supported}` وتبعته للـcommand على stdin، تشغّله بـ`sh -c` (أو تنفيذ مباشر لو مفيش مسافات)، تقرا من stdout إما `{"source": "..."}` أو كود خام، وتحاول التحويل تاني — لحد `--repair-rounds N` (افتراضي 2). تشخيصات كل جولة بتتطبع على stderr، ولو نجح الإصلاح بتطبع ملاحظة على stderr والـRust العادي على stdout؛ ولو الأمر فشل أو خرجه غلط بتوقف وتطبع أخطاء التحويل الأصلية.
