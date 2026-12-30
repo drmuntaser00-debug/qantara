@@ -3,12 +3,67 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Param, Pattern, Stmt, UnOp};
 use crate::types::{
     bind_call, collect_program, BoundArg, BoundCall, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
-    stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
+    stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodDef, MethodInfo, ModuleEnv, Ty,
 };
 
 use crate::ir::{IrClassDef, IrClassItem, IrStmt};
 
 use super::*;
+
+fn expr_mentions_self(e: &Expr) -> bool {
+    match e {
+        Expr::Name(n) => n == "self",
+        Expr::Bin { l, r, .. } => expr_mentions_self(l) || expr_mentions_self(r),
+        Expr::BoolOp { l, r, .. } => expr_mentions_self(l) || expr_mentions_self(r),
+        Expr::Compare { l, r, .. } => expr_mentions_self(l) || expr_mentions_self(r),
+        Expr::Unary { e, .. } => expr_mentions_self(e),
+        Expr::Call { args, kwargs, .. } => {
+            args.iter().any(expr_mentions_self)
+                || kwargs.iter().any(|(_, v)| expr_mentions_self(v))
+        }
+        Expr::MethodCall { obj, args, kwargs, .. } => {
+            expr_mentions_self(obj)
+                || args.iter().any(expr_mentions_self)
+                || kwargs.iter().any(|(_, v)| expr_mentions_self(v))
+        }
+        Expr::Attr { obj, .. } => expr_mentions_self(obj),
+        Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+            items.iter().any(expr_mentions_self)
+        }
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_mentions_self(k) || expr_mentions_self(v)),
+        Expr::Index { obj, idx } => expr_mentions_self(obj) || expr_mentions_self(idx),
+        Expr::Slice { obj, start, stop, step } => {
+            expr_mentions_self(obj)
+                || start.as_ref().map(|x| expr_mentions_self(x)).unwrap_or(false)
+                || stop.as_ref().map(|x| expr_mentions_self(x)).unwrap_or(false)
+                || step.as_ref().map(|x| expr_mentions_self(x)).unwrap_or(false)
+        }
+        Expr::FStr(parts) => parts.iter().any(|p| match p {
+            FStrPart::Expr { expr, .. } => expr_mentions_self(expr),
+            _ => false,
+        }),
+        Expr::Lambda { body, .. } => expr_mentions_self(body),
+        Expr::ListComp { elem, iter, cond, .. } => {
+            expr_mentions_self(elem)
+                || expr_mentions_self(iter)
+                || cond.as_ref().map(|c| expr_mentions_self(c)).unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+fn is_super_init_stmt(st: &Stmt) -> bool {
+    if let Stmt::ExprStmt(Expr::MethodCall { obj, name, .. }) = st {
+        if name == "__init__" {
+            if let Expr::Call { name: sn, args: sa, kwargs: sk } = &**obj {
+                return sn == "super" && sa.is_empty() && sk.is_empty();
+            }
+        }
+    }
+    false
+}
 
 impl Gen {
     pub(crate) fn gen_class(&mut self, info: &ClassInfo) -> Result<(), String> {
@@ -19,7 +74,7 @@ impl Gen {
         }
         let mut fl = Vec::new();
         for (fname, fty) in &info.fields {
-            fl.push(format!("{}: {}", fname, fty.rust()));
+            fl.push(format!("{}: {}", fname, self.sig_rust(fty)));
         }
         if fl.is_empty() {
             self.line(&format!("struct {} {{}}", info.name));
@@ -35,11 +90,11 @@ impl Gen {
             .enumerate()
             .map(|(i, (n, t))| {
                 if Some(i) == info.init_vararg {
-                    format!("mut {}: Vec<{}>", n, t.rust())
+                    format!("mut {}: Vec<{}>", n, self.sig_rust(t))
                 } else if Some(i) == info.init_varkw {
-                    format!("mut {}: HashMap<String, {}>", n, t.rust())
+                    format!("mut {}: HashMap<String, {}>", n, self.sig_rust(t))
                 } else {
-                    format!("mut {}: {}", n, t.rust())
+                    format!("mut {}: {}", n, self.sig_rust(t))
                 }
             })
             .collect();
@@ -66,6 +121,77 @@ impl Gen {
             self.env.insert(n.clone(), pt);
             self.declared.insert(n.clone());
         }
+        if let Some(init_body) = info.init_body.clone() {
+            let mut inits: Vec<(String, String)> = Vec::new();
+            for (fname, fty) in &info.fields {
+                let mut chosen: Option<String> = None;
+                for (n, e) in &info.field_inits {
+                    if n == fname && !expr_mentions_self(e) {
+                        if let Ok(et) = self.expr_ty(e) {
+                            if et == *fty {
+                                if let Ok(raw) = self.gen_expr(e) {
+                                    chosen = Some(self.copy_val(fty, raw));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if chosen.is_none() {
+                    chosen = fty.default_rust();
+                }
+                match chosen {
+                    Some(v) => inits.push((fname.clone(), v)),
+                    None => {
+                        return Err(format!(
+                            "class '{}': complex __init__ needs an initial value for field '{}'",
+                            info.name, fname
+                        ))
+                    }
+                }
+            }
+            let init_text: Vec<String> = inits
+                .iter()
+                .map(|(n, v)| format!("{}: {}", n, v))
+                .collect();
+            self.line(&format!(
+                "let mut __qself: Self = Self {{ {} }};",
+                init_text.join(", ")
+            ));
+            let call_args: Vec<String> = info
+                .init_params
+                .iter()
+                .map(|p| safe_param_name(p))
+                .collect();
+            self.line(&format!("__qself.__q_init({});", call_args.join(", ")));
+            self.line("__qself");
+            self.indent -= 1;
+            self.line("}");
+            self.env = saved_env;
+            self.declared = saved_decl;
+            self.cur_class = saved_class;
+            self.init_field_values = saved_inits;
+            let mut body = init_body;
+            body.retain(|st| !is_super_init_stmt(st));
+            let mi = MethodInfo {
+                params: info.init_args.clone(),
+                ret: Ty::Unit,
+                mutates: true,
+                is_static: false,
+                is_property: false,
+                def: MethodDef {
+                    name: "__q_init".to_string(),
+                    params: info.init_params.clone(),
+                    defaults: info.init_defaults.clone(),
+                    vararg: info.init_vararg,
+                    varkw: info.init_varkw,
+                    kwonly: info.init_kwonly.clone(),
+                    body,
+                    is_property: false,
+                },
+            };
+            self.gen_one_method(&info.name, &info.name, "__q_init", &mi, None)?;
+        } else {
         let mut computed: HashMap<String, String> = HashMap::new();
         self.init_field_values = Some(HashMap::new());
         let mut field_codes: Vec<(String, String)> = Vec::new();
@@ -125,6 +251,7 @@ impl Gen {
         self.declared = saved_decl;
         self.cur_class = saved_class;
         self.init_field_values = saved_inits;
+        }
 
         // methods
         let mut mnames: Vec<String> = info.methods.keys().cloned().collect();
@@ -195,6 +322,9 @@ impl Gen {
         cd: &IrClassDef,
         info: &ClassInfo,
     ) -> Result<(), String> {
+        if info.init_body.is_some() {
+            return self.gen_class(info);
+        }
         for p in &info.init_params {
             if is_rust_keyword_ident(p) {
                 return Err(format!("constructor parameter '{}' is a Rust keyword", p));
@@ -202,7 +332,7 @@ impl Gen {
         }
         let mut fl = Vec::new();
         for (fname, fty) in &info.fields {
-            fl.push(format!("{}: {}", fname, fty.rust()));
+            fl.push(format!("{}: {}", fname, self.sig_rust(fty)));
         }
         if fl.is_empty() {
             self.line(&format!("struct {} {{}}", info.name));
@@ -218,11 +348,11 @@ impl Gen {
             .enumerate()
             .map(|(i, (n, t))| {
                 if Some(i) == info.init_vararg {
-                    format!("mut {}: Vec<{}>", n, t.rust())
+                    format!("mut {}: Vec<{}>", n, self.sig_rust(t))
                 } else if Some(i) == info.init_varkw {
-                    format!("mut {}: HashMap<String, {}>", n, t.rust())
+                    format!("mut {}: HashMap<String, {}>", n, self.sig_rust(t))
                 } else {
-                    format!("mut {}: {}", n, t.rust())
+                    format!("mut {}: {}", n, self.sig_rust(t))
                 }
             })
             .collect();
@@ -409,14 +539,14 @@ impl Gen {
         for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
             let pn = safe_param_name(n);
             if Some(i) == mi.def.vararg {
-                ps.push(format!("mut {}: Vec<{}>", pn, t.rust()));
+                ps.push(format!("mut {}: Vec<{}>", pn, self.sig_rust(t)));
             } else if Some(i) == mi.def.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", pn, t.rust()));
+                ps.push(format!("mut {}: HashMap<String, {}>", pn, self.sig_rust(t)));
             } else {
-                ps.push(format!("mut {}: {}", pn, t.rust()));
+                ps.push(format!("mut {}: {}", pn, self.sig_rust(t)));
             }
         }
-        self.line(&format!("fn {}({}) -> {} {{", rust_ident(emit_name), ps.join(", "), mi.ret.rust()));
+        self.line(&format!("fn {}({}) -> {} {{", rust_ident(emit_name), ps.join(", "), self.sig_rust(&mi.ret)));
         self.indent += 1;
         let saved_env = std::mem::take(&mut self.env);
         let saved_decl = std::mem::take(&mut self.declared);
@@ -627,11 +757,11 @@ impl Gen {
             };
             let pn = safe_param_name(&p.name);
             if p.vararg {
-                ps.push(format!("mut {}: Vec<{}>", pn, t.rust()));
+                ps.push(format!("mut {}: Vec<{}>", pn, self.sig_rust(&t)));
             } else if p.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", pn, t.rust()));
+                ps.push(format!("mut {}: HashMap<String, {}>", pn, self.sig_rust(&t)));
             } else {
-                ps.push(format!("mut {}: {}", pn, t.rust()));
+                ps.push(format!("mut {}: {}", pn, self.sig_rust(&t)));
             }
         }
         let msg = format!(
@@ -642,7 +772,7 @@ impl Gen {
             "fn {}({}) -> {} {{",
             rust_ident(name),
             ps.join(", "),
-            sig.ret.rust()
+            self.sig_rust(&sig.ret)
         ));
         self.indent += 1;
         self.line(&format!("panic!(\"{{}}\", \"{}\");", escape_str_lit(&msg)));
@@ -730,11 +860,11 @@ impl Gen {
         for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
             let pn = safe_param_name(n);
             if Some(i) == mi.def.vararg {
-                ps.push(format!("mut {}: Vec<{}>", pn, t.rust()));
+                ps.push(format!("mut {}: Vec<{}>", pn, self.sig_rust(t)));
             } else if Some(i) == mi.def.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", pn, t.rust()));
+                ps.push(format!("mut {}: HashMap<String, {}>", pn, self.sig_rust(t)));
             } else {
-                ps.push(format!("mut {}: {}", pn, t.rust()));
+                ps.push(format!("mut {}: {}", pn, self.sig_rust(t)));
             }
         }
         let msg = format!(
@@ -745,7 +875,7 @@ impl Gen {
             "fn {}({}) -> {} {{",
             rust_ident(emit_name),
             ps.join(", "),
-            mi.ret.rust()
+            self.sig_rust(&mi.ret)
         ));
         self.indent += 1;
         self.line(&format!("panic!(\"{{}}\", \"{}\");", escape_str_lit(&msg)));

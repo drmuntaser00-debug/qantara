@@ -430,11 +430,11 @@ impl Gen {
                     .zip(sig.params.iter())
                     .map(|(p, t)| {
                         if p.vararg {
-                            format!("mut {}: Vec<{}>", p.name, t.rust())
+                            format!("mut {}: Vec<{}>", p.name, self.sig_rust(t))
                         } else if p.varkw {
-                            format!("mut {}: HashMap<String, {}>", p.name, t.rust())
+                            format!("mut {}: HashMap<String, {}>", p.name, self.sig_rust(t))
                         } else {
-                            format!("mut {}: {}", p.name, t.rust())
+                            format!("mut {}: {}", p.name, self.sig_rust(t))
                         }
                     })
                     .collect();
@@ -443,7 +443,7 @@ impl Gen {
                 } else {
                     name.clone()
                 };
-                self.line(&format!("fn {}({}) -> {} {{", rust_ident(&emit_name), ps.join(", "), sig.ret.rust()));
+                self.line(&format!("fn {}({}) -> {} {{", rust_ident(&emit_name), ps.join(", "), self.sig_rust(&sig.ret)));
                 let saved_env = std::mem::take(&mut self.env);
                 let saved_decl = std::mem::take(&mut self.declared);
                 let old_ret = self.cur_ret.clone();
@@ -614,6 +614,10 @@ impl Gen {
                     Ok(())
                 }
                 None => {
+                    if let Some(buf) = self.gen_buf.clone() {
+                        self.line(&format!("return {};", buf));
+                        return Ok(());
+                    }
                     if self.cur_ret != Ty::Unit {
                         return Err(
                             "return without a value in a function that returns a value".to_string()

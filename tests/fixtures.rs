@@ -328,12 +328,12 @@ fn rejects_v10_out_of_scope() {
         "unexpected error: {}",
         e1
     );
-    let e2 = qantara::convert("def f(a, **kw):\n    return a\nprint(f(1, x=1, y=\"s\"))\n")
-        .unwrap_err();
+    let ok_mixed_kw = qantara::convert("def f(a, **kw):\n    return a\nprint(f(1, x=1, y=\"s\"))\n")
+        .expect("mixed **kwargs lower to QVal");
     assert!(
-        e2.contains("**kwargs values must share one type"),
-        "unexpected error: {}",
-        e2
+        ok_mixed_kw.contains("HashMap<String, QVal>"),
+        "mixed **kwargs codegen: {}",
+        ok_mixed_kw
     );
     let e3 = qantara::convert("match 1:\n    case [a, b]:\n        print(a)\n").unwrap_err();
     assert!(

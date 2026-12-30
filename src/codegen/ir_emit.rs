@@ -127,15 +127,15 @@ impl Gen {
                     .zip(sig.params.iter())
                     .map(|(p, t)| {
                         if p.vararg {
-                            format!("mut {}: Vec<{}>", p.name, t.rust())
+                            format!("mut {}: Vec<{}>", p.name, self.sig_rust(t))
                         } else if p.varkw {
-                            format!("mut {}: HashMap<String, {}>", p.name, t.rust())
+                            format!("mut {}: HashMap<String, {}>", p.name, self.sig_rust(t))
                         } else {
-                            format!("mut {}: {}", p.name, t.rust())
+                            format!("mut {}: {}", p.name, self.sig_rust(t))
                         }
                     })
                     .collect();
-                self.line(&format!("fn {}({}) -> {} {{", rust_ident(&f.name), ps.join(", "), sig.ret.rust()));
+                self.line(&format!("fn {}({}) -> {} {{", rust_ident(&f.name), ps.join(", "), self.sig_rust(&sig.ret)));
                 let saved_env = std::mem::take(&mut self.env);
                 let saved_decl = std::mem::take(&mut self.declared);
                 let old_ret = self.cur_ret.clone();
@@ -450,6 +450,10 @@ impl Gen {
                     Ok(())
                 }
                 None => {
+                    if let Some(buf) = self.gen_buf.clone() {
+                        self.line(&format!("return {};", buf));
+                        return Ok(());
+                    }
                     if self.cur_ret != Ty::Unit {
                         return Err(
                             "return without a value in a function that returns a value"
@@ -1093,9 +1097,10 @@ impl Gen {
                 ));
                 for (k, v) in pairs {
                     let kc = self.gen_expr_ir(k)?;
-                    let vc = self.gen_expr_ir(v)?;
                     let kk = self.copy_val(&kt, kc);
-                    let vv = self.copy_val(&vt, vc);
+                    let vc = self.gen_expr_ir(v)?;
+                    let at = self.ir_ty(v)?;
+                    let vv = self.coerce_value(&vt, &at, vc, "dict value")?;
                     out.push_str(&format!(" {}.insert({}, {});", d, kk, vv));
                 }
                 out.push_str(&format!(" {} }}", d));
