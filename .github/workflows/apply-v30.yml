@@ -1,0 +1,31 @@
+name: apply-v30
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apply patch
+        run: |
+          rm -f /tmp/v30.patch
+          for f in .qpatch/fd*; do cat "$f"; echo; done > /tmp/v30.patch
+          git apply --ignore-whitespace --recount --whitespace=nowarn /tmp/v30.patch
+      - name: Build
+        run: cargo build --release
+      - name: Test
+        run: cargo test
+      - name: Commit and push
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "qantara-bot@users.noreply.github.com"
+          rm -rf .qpatch
+          git add -A
+          git commit -m "v0.30.0: QVal breadth + stdlib part 3"
+          git push origin HEAD:main
