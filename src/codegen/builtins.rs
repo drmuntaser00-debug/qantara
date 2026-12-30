@@ -117,11 +117,11 @@ impl Gen {
                 let t = self.expr_ty(&args[0])?;
                 let a = self.gen_expr(&args[0])?;
                 match t {
-                    Ty::Str => Ok(format!("({}).chars().count() as i64", a)),
+                    Ty::Str => Ok(format!("(({}).chars().count() as i64)", a)),
                     Ty::Tuple(ts) => Ok(format!("{}i64", ts.len())),
                     Ty::Json => Ok(format!("__qjson_len(&({}))", a)),
                     Ty::QVal => Ok(format!("__qval_len(&({}))", a)),
-                    _ => Ok(format!("({}.len() as i64)", a)),
+                    _ => Ok(format!("(({}).len() as i64)", a)),
                 }
             }
             "str" => {
@@ -574,9 +574,9 @@ impl Gen {
                     match fname.as_str() {
                         "len" => {
                             if *elem == Ty::Str {
-                                Ok(format!("(({}).chars().count() as i64)", arg))
+                                Ok(format!("((({}).chars().count()) as i64)", arg))
                             } else {
-                                Ok(format!("(({}).len() as i64)", arg))
+                                Ok(format!("((({}).len()) as i64)", arg))
                             }
                         }
                         "abs" => Ok(format!("((({}) as f64).abs())", arg)),
@@ -722,9 +722,9 @@ impl Gen {
                     let (out_ty, expr) = match fname.as_str() {
                         "len" => {
                             if elem == Ty::Str {
-                                (Ty::Int, "(__p.chars().count() as i64)".to_string())
+                                (Ty::Int, "((__p.chars().count()) as i64)".to_string())
                             } else {
-                                (Ty::Int, "(__p.len() as i64)".to_string())
+                                (Ty::Int, "((__p.len()) as i64)".to_string())
                             }
                         }
                         "abs" => (elem.clone(), "(__p.abs())".to_string()),

@@ -1187,6 +1187,7 @@ mod tests {
         let init_def = MethodDef {
             name: "__init__".to_string(),
             params: vec!["self".to_string(), "x".to_string()],
+            param_annots: Vec::new(),
             defaults: vec![None, None],
             vararg: None,
             varkw: None,
@@ -1197,6 +1198,7 @@ mod tests {
         let scale_def = MethodDef {
             name: "scale".to_string(),
             params: vec!["v".to_string()],
+            param_annots: Vec::new(),
             defaults: vec![None],
             vararg: None,
             varkw: None,
@@ -1209,6 +1211,7 @@ mod tests {
             "__init__".to_string(),
             MethodInfo {
                 params: vec![Ty::Int],
+                annotated: Vec::new(),
                 ret: Ty::Unit,
                 mutates: false,
                 is_static: false,
@@ -1220,6 +1223,7 @@ mod tests {
             "scale".to_string(),
             MethodInfo {
                 params: vec![Ty::Int],
+                annotated: Vec::new(),
                 ret: Ty::Int,
                 mutates: false,
                 is_static: true,
@@ -1235,6 +1239,7 @@ mod tests {
             methods,
             init_params: vec!["x".to_string()],
             init_args: vec![Ty::Int],
+            init_annot: Vec::new(),
             init_defaults: vec![None],
             init_vararg: None,
             init_varkw: None,

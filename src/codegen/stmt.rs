@@ -8,6 +8,87 @@ use crate::types::{
 
 use super::*;
 
+
+pub(crate) fn stmt_ast_reassigns(st: &Stmt, var: &str) -> bool {
+    body_reassigns(std::slice::from_ref(st), var)
+}
+
+fn body_reassigns(stmts: &[Stmt], var: &str) -> bool {
+    fn expr_assigns(e: &Expr, var: &str) -> bool {
+        match e {
+            Expr::Call { name, args, kwargs } => {
+                name == var
+                    || args.iter().any(|a| expr_assigns(a, var))
+                    || kwargs.iter().any(|(_, v)| expr_assigns(v, var))
+            }
+            Expr::MethodCall { obj, name, args, kwargs } => {
+                (name == "append" || name == "extend" || name == "insert" || name == "pop" || name == "remove")
+                    && expr_assigns(obj, var)
+                    || matches!(&**obj, Expr::Name(n) if n == var)
+                        && matches!(name.as_str(), "append" | "extend" | "insert" | "pop" | "remove" | "sort" | "reverse")
+                    || args.iter().any(|a| expr_assigns(a, var))
+                    || kwargs.iter().any(|(_, v)| expr_assigns(v, var))
+                    || expr_assigns(obj, var)
+            }
+            Expr::Bin { l, r, .. } | Expr::BoolOp { l, r, .. } | Expr::Compare { l, r, .. } => {
+                expr_assigns(l, var) || expr_assigns(r, var)
+            }
+            Expr::Unary { e, .. } => expr_assigns(e, var),
+            Expr::Attr { obj, .. } => expr_assigns(obj, var),
+            Expr::Index { obj, idx } => expr_assigns(obj, var) || expr_assigns(idx, var),
+            Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+                items.iter().any(|a| expr_assigns(a, var))
+            }
+            Expr::Dict(pairs) => pairs
+                .iter()
+                .any(|(k, v)| expr_assigns(k, var) || expr_assigns(v, var)),
+            Expr::FStr(parts) => parts.iter().any(|p| match p {
+                crate::ast::FStrPart::Lit(_) => false,
+                crate::ast::FStrPart::Expr { expr, .. } => expr_assigns(expr, var),
+            }),
+            _ => false,
+        }
+    }
+    fn stmt_assigns(s: &Stmt, var: &str) -> bool {
+        match s {
+            Stmt::Assign { name, .. } => name == var,
+            Stmt::AnnAssign { name, .. } => name == var,
+            Stmt::AugAssign { target, .. } => {
+                matches!(target, Expr::Name(n) if n == var)
+                    || matches!(target, Expr::Index { obj, .. } if matches!(&**obj, Expr::Name(n) if n == var))
+                    || matches!(target, Expr::Attr { obj, .. } if matches!(&**obj, Expr::Name(n) if n == var))
+            }
+            Stmt::TupleAssign { targets, .. } => targets.iter().any(|t| t == var),
+            Stmt::IndexAssign { obj, .. } => matches!(obj, Expr::Name(n) if n == var),
+            Stmt::AttrAssign { obj, .. } => matches!(obj, Expr::Name(n) if n == var),
+            Stmt::ExprStmt(e) => expr_assigns(e, var),
+            Stmt::If { cond, body, orelse } => {
+                expr_assigns(cond, var)
+                    || body.iter().any(|x| stmt_assigns(x, var))
+                    || orelse.iter().any(|x| stmt_assigns(x, var))
+            }
+            Stmt::While { cond, body } => {
+                expr_assigns(cond, var) || body.iter().any(|x| stmt_assigns(x, var))
+            }
+            Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => {
+                body.iter().any(|x| stmt_assigns(x, var))
+            }
+            Stmt::Try { body, handlers, orelse, finally } => {
+                body.iter().any(|x| stmt_assigns(x, var))
+                    || handlers.iter().any(|h| h.body.iter().any(|x| stmt_assigns(x, var)))
+                    || orelse.iter().any(|x| stmt_assigns(x, var))
+                    || finally.iter().any(|x| stmt_assigns(x, var))
+            }
+            Stmt::Match { cases, .. } => {
+                cases.iter().any(|c| c.body.iter().any(|x| stmt_assigns(x, var)))
+            }
+            Stmt::With { body, .. } => body.iter().any(|x| stmt_assigns(x, var)),
+            _ => false,
+        }
+    }
+    stmts.iter().any(|s| stmt_assigns(s, var))
+}
+
 impl Gen {
     pub(crate) fn gen_stmt_legacy(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
@@ -292,21 +373,22 @@ impl Gen {
                             return Err("range() step cannot be zero".to_string());
                         }
                         self.env.insert(var.clone(), Ty::Int);
+                        let mv = if var == "_" { "" } else { "mut " };
                         if n == 1 {
-                            self.line(&format!("for {} in {}..{} {{", var, a, b));
+                            self.line(&format!("for {}{} in ({})..({}) {{", mv, var, a, b));
                         } else if n > 0 {
                             self.line(&format!(
-                                "for {} in ({}..{}).step_by({}usize) {{",
-                                var, a, b, n as usize
+                                "for {}{} in (({})..({})).step_by({}usize) {{",
+                                mv, var, a, b, n as usize
                             ));
                         } else {
                             let mag = (-n) as usize;
                             if mag == 1 {
-                                self.line(&format!("for {} in (({} + 1)..=({})).rev() {{", var, b, a));
+                                self.line(&format!("for {}{} in ((({}) + 1)..=({})).rev() {{", mv, var, b, a));
                             } else {
                                 self.line(&format!(
-                                    "for {} in (({} + 1)..=({})).rev().step_by({}usize) {{",
-                                    var, b, a, mag
+                                    "for {}{} in ((({}) + 1)..=({})).rev().step_by({}usize) {{",
+                                    mv, var, b, a, mag
                                 ));
                             }
                         }
@@ -342,7 +424,8 @@ impl Gen {
                     let a = self.gen_expr(start)?;
                     let b = self.gen_expr(end)?;
                     self.env.insert(var.clone(), Ty::Int);
-                    self.line(&format!("for {} in {}..{} {{", var, a, b));
+                    let mv = if var == "_" { "" } else { "mut " };
+                    self.line(&format!("for {}{} in ({})..({}) {{", mv, var, a, b));
                     self.block(body)?;
                     self.line("}");
                 }
@@ -367,7 +450,8 @@ impl Gen {
                     .collect();
                 if vars.len() == 1 {
                     self.env.insert(vars[0].clone(), elem);
-                    self.line(&format!("for {} in {} {{", vars[0], vec_code));
+                    let mv = if vars[0] == "_" { "" } else { "mut " };
+                    self.line(&format!("for {}{} in {} {{", mv, vars[0], vec_code));
                     self.block(body)?;
                     self.line("}");
                 } else {
@@ -1106,10 +1190,10 @@ impl Gen {
                         }
                         let k_code = self.copy_val(&k_ty, raw_idx);
                         let combined =
-                            self.aug_combine(op, &v, "(*__e)", value, &vty, &raw_rhs)?;
+                            self.aug_combine(op, &v, "__old", value, &vty, &raw_rhs)?;
                         let l = format!(
-                            "{{ let __k = {}; let __e = {}.get_mut(&__k).unwrap_or_else(|| panic!(\"key not found\")); *__e = {}; }}",
-                            k_code, name, combined
+                            "{{ let __k = {}; let __old = {}.get(&__k).cloned().unwrap_or_else(|| panic!(\"key not found\")); {}.insert(__k, {}); }}",
+                            k_code, name, name, combined
                         );
                         self.line(&l);
                         Ok(())
@@ -1126,10 +1210,10 @@ impl Gen {
                             .default_rust()
                             .ok_or_else(|| "defaultdict value has no default".to_string())?;
                         let combined =
-                            self.aug_combine(op, &v, "(*__e)", value, &vty, &raw_rhs)?;
+                            self.aug_combine(op, &v, "__old", value, &vty, &raw_rhs)?;
                         let l = format!(
-                            "{{ let __k = {}; let __e = {}.entry(__k).or_insert({}); *__e = {}; }}",
-                            k_code, name, default, combined
+                            "{{ let __k = {}; let __old = {{ {}.entry(__k.clone()).or_insert({}) }}.clone(); {}.insert(__k, {}); }}",
+                            k_code, name, default, name, combined
                         );
                         self.line(&l);
                         Ok(())
@@ -1143,10 +1227,10 @@ impl Gen {
                         }
                         let k_code = self.copy_val(&k_ty, raw_idx);
                         let combined =
-                            self.aug_combine(op, &Ty::Int, "(*__e)", value, &vty, &raw_rhs)?;
+                            self.aug_combine(op, &Ty::Int, "__old", value, &vty, &raw_rhs)?;
                         let l = format!(
-                            "{{ let __k = {}; let __e = {}.entry(__k).or_insert(0i64); *__e = {}; }}",
-                            k_code, name, combined
+                            "{{ let __k = {}; let __old: i64 = *{}.entry(__k.clone()).or_insert(0i64); {}.insert(__k, {}); }}",
+                            k_code, name, name, combined
                         );
                         self.line(&l);
                         Ok(())
@@ -1159,10 +1243,10 @@ impl Gen {
                             return Err("list element type mismatch".to_string());
                         }
                         let combined =
-                            self.aug_combine(op, &inner, "(*__e)", value, &vty, &raw_rhs)?;
+                            self.aug_combine(op, &inner, "__old", value, &vty, &raw_rhs)?;
                         let l = format!(
-                            "{{ let __i = __qidx({}.len(), {}); let __e = &mut {}[__i]; *__e = {}; }}",
-                            name, raw_idx, name, combined
+                            "{{ let __i = __qidx({}.len(), {}); let __old = {}[__i].clone(); {}[__i] = {}; }}",
+                            name, raw_idx, name, name, combined
                         );
                         self.line(&l);
                         Ok(())
@@ -1262,7 +1346,17 @@ impl Gen {
             };
             let a = self.qval_ref(cur_ty, cur_code);
             let b = self.qval_ref(vty, raw_rhs);
-            return Ok(format!("{}({}, {})", helper, a, b));
+            let res = format!("{}({}, {})", helper, a, b);
+            if *cur_ty == Ty::QVal {
+                return Ok(res);
+            }
+            return match cur_ty {
+                Ty::Int => Ok(format!("__qval_to_int(&({}))", res)),
+                Ty::Float => Ok(format!("__qval_to_float(&({}))", res)),
+                Ty::Bool => Ok(format!("__qval_truthy(&({}))", res)),
+                Ty::Str => Ok(format!("__qval_str(&({}))", res)),
+                _ => Ok(res),
+            };
         }
         let rhs = if *vty != *cur_ty
             && (cur_ty.numeric() || vty.numeric())

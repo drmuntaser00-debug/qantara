@@ -253,6 +253,64 @@ fn parse_rust_top_fn_line(line: &str) -> Option<(String, String)> {
     Some((name, ret))
 }
 
+fn parse_rust_top_fn_param_tys(line: &str) -> Vec<String> {
+    let rest = if let Some(r) = line.trim_start().strip_prefix("pub fn ") {
+        r
+    } else if let Some(r) = line.trim_start().strip_prefix("fn ") {
+        r
+    } else {
+        return Vec::new();
+    };
+    let open = match rest.find('(') {
+        Some(x) => x,
+        None => return Vec::new(),
+    };
+    let close = match find_matching_paren(rest, open) {
+        Some(c) => c,
+        None => return Vec::new(),
+    };
+    let inside = &rest[open + 1..close];
+    let mut depth = 0i32;
+    let mut cur = String::new();
+    let mut parts: Vec<String> = Vec::new();
+    for ch in inside.chars() {
+        match ch {
+            '<' | '(' | '[' => { depth += 1; cur.push(ch); }
+            '>' | ')' | ']' => { depth -= 1; cur.push(ch); }
+            ',' if depth == 0 => { parts.push(cur.clone()); cur.clear(); }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() { parts.push(cur); }
+    let mut out = Vec::new();
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() || p == "self" || p == "&self" || p == "&mut self" {
+            continue;
+        }
+        let p = p.strip_prefix("mut ").unwrap_or(p).trim();
+        if let Some(idx) = p.find(':') {
+            out.push(p[idx + 1..].trim().to_string());
+        }
+    }
+    out
+}
+
+fn rust_ty_to_py_annot(ty: &str) -> Option<&'static str> {
+    match ty.trim() {
+        "i64" => Some("int"),
+        "f64" => Some("float"),
+        "bool" => Some("bool"),
+        "String" | "&str" | "&'static str" => Some("str"),
+        "Vec<i64>" => Some("list[int]"),
+        "Vec<f64>" => Some("list[float]"),
+        "Vec<String>" => Some("list[str]"),
+        "Vec<bool>" => Some("list[bool]"),
+        "QVal" => None,
+        _ => None,
+    }
+}
+
 /// Map every top-level generated `fn` in a Python module to (return type,
 /// is_lenient_stub).
 fn rust_fn_table(rust: &str) -> HashMap<String, (String, bool)> {
@@ -1117,6 +1175,7 @@ struct PyFn {
     py_name: String,
     rust_name: String,
     params: Vec<String>,
+    param_tys: Vec<String>,
     ret: String,
     linkable: bool,
     why: Option<String>,
@@ -1241,9 +1300,17 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                         let mut linkable = false;
                         let mut why: Option<String> = None;
                         let mut ret = "()".to_string();
+                        let mut param_tys: Vec<String> = Vec::new();
                         match sigs.get(&rust_name) {
                             Some((r, is_stub)) => {
                                 ret = r.clone();
+                                if let Some(line) = rust.lines().find(|l| {
+                                    let t = l.trim_start();
+                                    t.starts_with(&format!("fn {}(", rust_name))
+                                        || t.starts_with(&format!("pub fn {}(", rust_name))
+                                }) {
+                                    param_tys = parse_rust_top_fn_param_tys(line);
+                                }
                                 if *is_stub {
                                     why = Some("target function is a translator stub".to_string());
                                 } else if !simple {
@@ -1271,6 +1338,7 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                                 py_name: name.clone(),
                                 rust_name: rust_name.clone(),
                                 params: pnames,
+                                param_tys,
                                 ret,
                                 linkable,
                                 why,
@@ -1315,11 +1383,23 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
     mods
 }
 
+fn py_stub_params(f: &PyFn) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for (i, n) in f.params.iter().enumerate() {
+        let annot = f.param_tys.get(i).and_then(|t| rust_ty_to_py_annot(t));
+        match annot {
+            Some(t) => out.push(format!("{}: {}", n, t)),
+            None => out.push(n.clone()),
+        }
+    }
+    out.join(", ")
+}
+
 fn push_direct_stub(buf: &mut String, local: &str, f: &PyFn, body: &str) {
     buf.push_str("\n\ndef ");
     buf.push_str(local);
     buf.push('(');
-    buf.push_str(&f.params.join(", "));
+    buf.push_str(&py_stub_params(f));
     buf.push_str("):\n    ");
     buf.push_str(body);
     buf.push('\n');
@@ -1335,7 +1415,7 @@ fn push_static_method(buf: &mut String, name: &str, f: &PyFn, body: &str) {
     buf.push_str("    @staticmethod\n    def ");
     buf.push_str(name);
     buf.push('(');
-    buf.push_str(&f.params.join(", "));
+    buf.push_str(&py_stub_params(f));
     buf.push_str("):\n        ");
     buf.push_str(body);
     buf.push('\n');

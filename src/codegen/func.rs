@@ -178,6 +178,7 @@ impl Gen {
             body.retain(|st| !is_super_init_stmt(st));
             let mi = MethodInfo {
                 params: info.init_args.clone(),
+                annotated: Vec::new(),
                 ret: Ty::Unit,
                 mutates: true,
                 is_static: false,
@@ -185,6 +186,7 @@ impl Gen {
                 def: MethodDef {
                     name: "__q_init".to_string(),
                     params: info.init_params.clone(),
+                    param_annots: Vec::new(),
                     defaults: info.init_defaults.clone(),
                     vararg: info.init_vararg,
                     varkw: info.init_varkw,
@@ -701,6 +703,85 @@ impl Gen {
 }
 
 impl Gen {
+    /// Lenient mode: emit a placeholder class (struct + constructor + method
+    /// stubs) for a class whose full translation failed, so references to the
+    /// class name and its methods still compile.
+    pub(crate) fn emit_stub_class(&mut self, name: &str, info: &ClassInfo) {
+        let mut fl = Vec::new();
+        for (fname, fty) in &info.fields {
+            fl.push(format!("{}: {}", fname, self.sig_rust(fty)));
+        }
+        if fl.is_empty() {
+            self.line(&format!("struct {} {{}}", name));
+        } else {
+            self.line(&format!("struct {} {{ {} }}", name, fl.join(", ")));
+        }
+        self.indent += 1;
+        self.line(&format!("impl {} {{", name));
+        self.indent += 1;
+        let params: Vec<String> = info
+            .init_params
+            .iter()
+            .zip(info.init_args.iter())
+            .enumerate()
+            .map(|(i, (n, t))| {
+                if Some(i) == info.init_vararg {
+                    format!("mut {}: Vec<{}>", safe_param_name(n), self.sig_rust(t))
+                } else if Some(i) == info.init_varkw {
+                    format!("mut {}: HashMap<String, {}>", safe_param_name(n), self.sig_rust(t))
+                } else {
+                    format!("mut {}: {}", safe_param_name(n), self.sig_rust(t))
+                }
+            })
+            .collect();
+        self.line(&format!("fn new({}) -> Self {{", params.join(", ")));
+        self.indent += 1;
+        self.line(&format!(
+            "panic!(\"{{}}\", \"NotImplementedError: qantara skipped class {}\");",
+            escape_str_lit(name)
+        ));
+        self.indent -= 1;
+        self.line("}");
+        let mut mnames: Vec<String> = info.methods.keys().cloned().collect();
+        mnames.sort();
+        for mname in mnames {
+            if mname == "__init__" {
+                continue;
+            }
+            let mi = match info.methods.get(&mname) {
+                Some(m) => m.clone(),
+                None => continue,
+            };
+            let mut ps: Vec<String> = Vec::new();
+            if !mi.is_static {
+                ps.push("&self".to_string());
+            }
+            for (i, pname) in mi.def.params.iter().enumerate() {
+                let t = mi.params.get(i).cloned().unwrap_or(Ty::QVal);
+                let pn = safe_param_name(pname);
+                if Some(i) == mi.def.vararg {
+                    ps.push(format!("mut {}: Vec<{}>", pn, self.sig_rust(&t)));
+                } else if Some(i) == mi.def.varkw {
+                    ps.push(format!("mut {}: HashMap<String, {}>", pn, self.sig_rust(&t)));
+                } else {
+                    ps.push(format!("mut {}: {}", pn, self.sig_rust(&t)));
+                }
+            }
+            let ret = self.sig_rust(&mi.ret);
+            self.line(&format!("fn {}({}) -> {} {{", rust_ident(&mname), ps.join(", "), ret));
+            self.indent += 1;
+            self.line(&format!(
+                "panic!(\"{{}}\", \"NotImplementedError: qantara skipped class {}\");",
+                escape_str_lit(name)
+            ));
+            self.indent -= 1;
+            self.line("}");
+        }
+        self.indent -= 1;
+        self.line("}");
+        self.indent -= 1;
+    }
+
     /// Lenient mode: translate one top-level function; on failure roll back
     /// what was written, record a warning and emit a panicking stub instead.
     pub(crate) fn lenient_top_func(&mut self, s: &Stmt) {

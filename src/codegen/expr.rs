@@ -1574,7 +1574,7 @@ impl Gen {
                     } else {
                         "wrapping_shr"
                     };
-                    Ok(format!("(({}).{}(({}) as u32))", a, m, b))
+                    Ok(format!("((({}) as i64).{}(({}) as u32))", a, m, b))
                 } else if kwargs.is_empty() && name == "__qantara_ifexp" && args.len() == 3 {
                     let ty = self.expr_ty(e)?;
                     let cond = self.gen_cond(&args[0])?;
@@ -2702,8 +2702,8 @@ impl Gen {
                 let a = self.gen_expr(&args[1])?;
                 let v = self.coerce_value(inner, &at, a, "list item")?;
                 Ok(format!(
-                    "{{ let __i = __qinsert_idx({}.len(), {}); {}.insert(__i, {}); }}",
-                    var, i, var, v
+                    "{{ let __i = __qinsert_idx({}.len(), {}); let __v = {}; {}.insert(__i, __v); }}",
+                    var, i, v, var
                 ))
             }
             "sort" => {

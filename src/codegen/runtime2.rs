@@ -690,6 +690,21 @@ fn __qval_to_float(v: &QVal) -> f64 {
         QVal::Str(s) => s.trim().parse::<f64>().unwrap_or_else(|_| __qraise("ValueError", "could not convert string to float".to_string())),
     }
 }
+impl PartialEq for QVal {
+    fn eq(&self, other: &Self) -> bool { __qval_eq(self, other) }
+}
+impl PartialOrd for QVal {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        if __qval_eq(self, other) { Some(std::cmp::Ordering::Equal) }
+        else if __qval_lt(self, other) { Some(std::cmp::Ordering::Less) }
+        else if __qval_gt(self, other) { Some(std::cmp::Ordering::Greater) }
+        else { None }
+    }
+    fn lt(&self, other: &Self) -> bool { __qval_lt(self, other) }
+    fn le(&self, other: &Self) -> bool { __qval_le(self, other) }
+    fn gt(&self, other: &Self) -> bool { __qval_gt(self, other) }
+    fn ge(&self, other: &Self) -> bool { __qval_ge(self, other) }
+}
 impl QRepr for QVal { fn qrepr(&self) -> String { __qval_repr(self) } }
 impl QTruth for QVal { fn qtruthy(&self) -> bool { __qval_truthy(self) } }
 impl QIsNone for QVal { fn qis_none(&self) -> bool { false } }

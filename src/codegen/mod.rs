@@ -17,7 +17,7 @@ pub(crate) mod qval;
 mod runtime;
 mod runtime2;
 mod runtime3;
-mod stmt;
+pub(crate) mod stmt;
 mod stdlib2;
 
 pub(crate) fn is_rust_keyword_ident(s: &str) -> bool {
@@ -46,6 +46,171 @@ pub(crate) fn rust_ident(n: &str) -> String {
         format!("r#{}", n)
     } else {
         n.to_string()
+    }
+}
+
+
+fn kw_rename(n: &str) -> String {
+    if is_rust_keyword_ident(n)
+        && !matches!(n, "self" | "Self" | "super" | "crate" | "true" | "false")
+    {
+        format!("{}_q", n)
+    } else {
+        n.to_string()
+    }
+}
+
+fn rename_kw_expr(e: &mut Expr) {
+    match e {
+        Expr::Name(n) => { *n = kw_rename(n); }
+        Expr::Bin { l, r, .. } | Expr::BoolOp { l, r, .. } | Expr::Compare { l, r, .. } => {
+            rename_kw_expr(l); rename_kw_expr(r);
+        }
+        Expr::Unary { e, .. } => rename_kw_expr(e),
+        Expr::Call { args, kwargs, .. } => {
+            for a in args { rename_kw_expr(a); }
+            for (_, v) in kwargs { rename_kw_expr(v); }
+        }
+        Expr::MethodCall { obj, name, args, kwargs } => {
+            *name = kw_rename(name);
+            rename_kw_expr(obj);
+            for a in args { rename_kw_expr(a); }
+            for (_, v) in kwargs { rename_kw_expr(v); }
+        }
+        Expr::Attr { obj, name } => {
+            *name = kw_rename(name);
+            rename_kw_expr(obj);
+        }
+        Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+            for it in items { rename_kw_expr(it); }
+        }
+        Expr::Dict(pairs) => {
+            for (k, v) in pairs { rename_kw_expr(k); rename_kw_expr(v); }
+        }
+        Expr::ListComp { elem, var, iter, cond } => {
+            rename_kw_expr(elem);
+            *var = kw_rename(var);
+            rename_kw_expr(iter);
+            if let Some(c) = cond { rename_kw_expr(c); }
+        }
+        Expr::Lambda { params, body } => {
+            for p in params { *p = kw_rename(p); }
+            rename_kw_expr(body);
+        }
+        Expr::FStr(parts) => {
+            for p in parts {
+                if let FStrPart::Expr { expr, .. } = p { rename_kw_expr(expr); }
+            }
+        }
+        Expr::Index { obj, idx } => { rename_kw_expr(obj); rename_kw_expr(idx); }
+        Expr::Slice { obj, start, stop, step } => {
+            rename_kw_expr(obj);
+            if let Some(s) = start { rename_kw_expr(s); }
+            if let Some(s) = stop { rename_kw_expr(s); }
+            if let Some(s) = step { rename_kw_expr(s); }
+        }
+        _ => {}
+    }
+}
+
+fn rename_kw_stmts(stmts: &mut [Stmt]) {
+    for s in stmts.iter_mut() {
+        match s {
+            Stmt::Assign { name, value } => {
+                *name = kw_rename(name);
+                rename_kw_expr(value);
+            }
+            Stmt::TupleAssign { targets, value } => {
+                for t in targets.iter_mut() { *t = kw_rename(t); }
+                rename_kw_expr(value);
+            }
+            Stmt::AttrAssign { obj, attr, value } => {
+                rename_kw_expr(obj);
+                *attr = kw_rename(attr);
+                rename_kw_expr(value);
+            }
+            Stmt::IndexAssign { obj, idx, value } => {
+                rename_kw_expr(obj); rename_kw_expr(idx); rename_kw_expr(value);
+            }
+            Stmt::AugAssign { target, value, .. } => {
+                rename_kw_expr(target); rename_kw_expr(value);
+            }
+            Stmt::If { cond, body, orelse } => {
+                rename_kw_expr(cond); rename_kw_stmts(body); rename_kw_stmts(orelse);
+            }
+            Stmt::While { cond, body } => {
+                rename_kw_expr(cond); rename_kw_stmts(body);
+            }
+            Stmt::ForRange { var, start, end, step, body } => {
+                *var = kw_rename(var);
+                rename_kw_expr(start); rename_kw_expr(end);
+                if let Some(st) = step { rename_kw_expr(st); }
+                rename_kw_stmts(body);
+            }
+            Stmt::ForIn { vars, iter, body } => {
+                for v in vars.iter_mut() { *v = kw_rename(v); }
+                rename_kw_expr(iter);
+                rename_kw_stmts(body);
+            }
+            Stmt::FuncDef { params, body, .. } => {
+                for p in params.iter_mut() {
+                    p.name = kw_rename(&p.name);
+                    if let Some(d) = &mut p.default { rename_kw_expr(d); }
+                }
+                rename_kw_stmts(body);
+            }
+            Stmt::ClassDef { body, .. } => {
+                // rename method names inside classes (attr calls are renamed too)
+                for m in body.iter_mut() {
+                    if let Stmt::FuncDef { name, params, body, .. } = m {
+                        if *name != "__init__" {
+                            *name = kw_rename(name);
+                        }
+                        for p in params.iter_mut() { p.name = kw_rename(&p.name); }
+                        rename_kw_stmts(body);
+                    } else {
+                        rename_kw_stmts(std::slice::from_mut(m));
+                    }
+                }
+            }
+            Stmt::AnnAssign { name, default, .. } => {
+                *name = kw_rename(name);
+                if let Some(d) = default { rename_kw_expr(d); }
+            }
+            Stmt::Return(Some(e)) => rename_kw_expr(e),
+            Stmt::ExprStmt(e) => rename_kw_expr(e),
+            Stmt::Try { body, handlers, orelse, finally } => {
+                rename_kw_stmts(body);
+                for h in handlers {
+                    if let Some(n) = &mut h.name { *n = kw_rename(n); }
+                    rename_kw_stmts(&mut h.body);
+                }
+                rename_kw_stmts(orelse);
+                rename_kw_stmts(finally);
+            }
+            Stmt::Match { subject, cases } => {
+                rename_kw_expr(subject);
+                for c in cases {
+                    for p in c.patterns.iter_mut() {
+                        if let Pattern::Capture(n) = p { *n = kw_rename(n); }
+                    }
+                    if let Some(g) = &mut c.guard { rename_kw_expr(g); }
+                    rename_kw_stmts(&mut c.body);
+                }
+            }
+            Stmt::Raise { msg, .. } => {
+                if let Some(m) = msg { rename_kw_expr(m); }
+            }
+            Stmt::Yield(e) => rename_kw_expr(e),
+            Stmt::With { path, mode, as_name, body } => {
+                rename_kw_expr(path);
+                if let Some(m) = mode { rename_kw_expr(m); }
+                *as_name = kw_rename(as_name);
+                rename_kw_stmts(body);
+            }
+            Stmt::Assert(e) => rename_kw_expr(e),
+            _ => {}
+        }
     }
 }
 
@@ -548,10 +713,11 @@ pub fn generate_collect_full(
         Err(e) => return Err(vec![e]),
     };
     let remapped = crate::stdlib2::remap_imports(&hoisted);
-    let expanded = match crate::stdlib2::expand_namedtuples(&remapped) {
+    let mut expanded = match crate::stdlib2::expand_namedtuples(&remapped) {
         Ok(v) => v,
         Err(e) => return Err(vec![e]),
     };
+    rename_kw_stmts(&mut expanded);
     let filtered_storage: Vec<Stmt>;
     let stmts: &[Stmt] = if lenient {
         let mut v = expanded.clone();
@@ -700,6 +866,10 @@ pub fn generate_collect_full(
                 g.exc_stack = saved_exc;
                 g.skipped_classes.insert(cname.clone());
                 g.warnings.push(format!("skipped class '{}': {}", cname, e));
+                let info_stub = g.classes.get(cname).cloned();
+                if let Some(info_stub) = info_stub {
+                    g.emit_stub_class(cname, &info_stub);
+                }
             }
         } else {
             match cls_stmt {
@@ -896,11 +1066,7 @@ pub(crate) fn pattern_captures(p: &Pattern, out: &mut Vec<String>) {
 impl Gen {
     pub(crate) fn sig_rust(&self, t: &Ty) -> String {
         match t {
-            Ty::Class(c)
-                if self.skipped_classes.contains(c) || !self.classes.contains_key(c) =>
-            {
-                "QVal".to_string()
-            }
+            Ty::Class(c) if !self.classes.contains_key(c) => "QVal".to_string(),
             Ty::List(i) => format!("Vec<{}>", self.sig_rust(i)),
             Ty::Set(i) => format!("BTreeSet<{}>", self.sig_rust(i)),
             Ty::Deque(i) => format!("VecDeque<{}>", self.sig_rust(i)),
@@ -1007,6 +1173,13 @@ impl Gen {
         let t = self.expr_ty(e)?;
         if t == Ty::Unit {
             return Err("condition has no value".to_string());
+        }
+        match e {
+            Expr::List(items) if items.is_empty() => return Ok("false".to_string()),
+            Expr::Tuple(items) if items.is_empty() => return Ok("false".to_string()),
+            Expr::Set(items) if items.is_empty() => return Ok("false".to_string()),
+            Expr::Dict(pairs) if pairs.is_empty() => return Ok("false".to_string()),
+            _ => {}
         }
         let code = self.gen_expr(e)?;
         if t == Ty::Bool {

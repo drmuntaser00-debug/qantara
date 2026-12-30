@@ -286,6 +286,7 @@ impl QTruth for i64 { fn qtruthy(&self) -> bool { *self != 0 } }
 impl QTruth for f64 { fn qtruthy(&self) -> bool { *self != 0.0 } }
 impl QTruth for String { fn qtruthy(&self) -> bool { !self.is_empty() } }
 impl<T> QTruth for Vec<T> { fn qtruthy(&self) -> bool { !self.is_empty() } }
+impl<T> QTruth for Rc<RefCell<T>> { fn qtruthy(&self) -> bool { true } }
 impl<T> QTruth for VecDeque<T> { fn qtruthy(&self) -> bool { !self.is_empty() } }
 impl<K, V> QTruth for HashMap<K, V> { fn qtruthy(&self) -> bool { !self.is_empty() } }
 impl<T: Ord> QTruth for BTreeSet<T> { fn qtruthy(&self) -> bool { !self.is_empty() } }

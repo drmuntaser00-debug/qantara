@@ -227,6 +227,7 @@ pub struct ModuleEnv {
 pub struct MethodDef {
     pub name: String,
     pub params: Vec<String>,
+    pub param_annots: Vec<Option<String>>,
     pub defaults: Vec<Option<DefVal>>,
     pub vararg: Option<usize>,
     pub varkw: Option<usize>,
@@ -238,6 +239,7 @@ pub struct MethodDef {
 #[derive(Debug, Clone)]
 pub struct MethodInfo {
     pub params: Vec<Ty>,
+    pub annotated: Vec<bool>,
     pub ret: Ty,
     pub mutates: bool,
     pub is_static: bool,
@@ -254,6 +256,7 @@ pub struct ClassInfo {
     pub methods: HashMap<String, MethodInfo>,
     pub init_params: Vec<String>,
     pub init_args: Vec<Ty>,
+    pub init_annot: Vec<bool>,
     pub init_defaults: Vec<Option<DefVal>>,
     pub init_vararg: Option<usize>,
     pub init_varkw: Option<usize>,

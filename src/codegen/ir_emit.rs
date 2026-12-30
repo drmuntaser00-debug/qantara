@@ -6,6 +6,81 @@ use crate::types::{elem_type_of_iter, module_attr_ty, Ty};
 
 use super::*;
 
+
+fn ir_body_reassigns(stmts: &[IrStmt], var: &str) -> bool {
+    fn target_uses(t: &IrExpr, var: &str) -> bool {
+        match &t.kind {
+            IrExprKind::Name(n) => n == var,
+            IrExprKind::Index { obj, .. } => target_uses(obj, var),
+            IrExprKind::Attr { obj, .. } => target_uses(obj, var),
+            _ => false,
+        }
+    }
+    fn expr_calls_mut(e: &IrExpr, var: &str) -> bool {
+        let mut hit = false;
+        match &e.kind {
+            IrExprKind::MethodCall { obj, name, args, .. } => {
+                if matches!(name.as_str(), "append" | "extend" | "insert" | "pop" | "remove" | "sort" | "reverse")
+                    && matches!(&obj.kind, IrExprKind::Name(n) if n == var)
+                {
+                    hit = true;
+                }
+                hit |= expr_calls_mut(obj, var);
+                for a in args { hit |= expr_calls_mut(a, var); }
+            }
+            IrExprKind::Call { args, kwargs, .. } => {
+                for a in args { hit |= expr_calls_mut(a, var); }
+                for (_, v) in kwargs { hit |= expr_calls_mut(v, var); }
+            }
+            IrExprKind::Bin { l, r, .. } | IrExprKind::BoolOp { l, r, .. } | IrExprKind::Compare { l, r, .. } => {
+                hit |= expr_calls_mut(l, var) || expr_calls_mut(r, var);
+            }
+            IrExprKind::Unary { e, .. } => hit |= expr_calls_mut(e, var),
+            IrExprKind::Attr { obj, .. } => hit |= expr_calls_mut(obj, var),
+            IrExprKind::Index { obj, idx, .. } => hit |= expr_calls_mut(obj, var) || expr_calls_mut(idx, var),
+            IrExprKind::List(items) | IrExprKind::Tuple(items) | IrExprKind::Set(items) => {
+                for a in items { hit |= expr_calls_mut(a, var); }
+            }
+            IrExprKind::Dict(pairs) => {
+                for (k, v) in pairs { hit |= expr_calls_mut(k, var) || expr_calls_mut(v, var); }
+            }
+            _ => {}
+        }
+        hit
+    }
+    fn stmt_hit(s: &IrStmt, var: &str) -> bool {
+        match s {
+            IrStmt::Assign { name, .. } => name == var,
+            IrStmt::AugAssign { target, .. } => target_uses(target, var),
+            IrStmt::Expr(e) => expr_calls_mut(e, var),
+            IrStmt::If { cond, body, orelse } => {
+                expr_calls_mut(cond, var)
+                    || body.iter().any(|x| stmt_hit(x, var))
+                    || orelse.iter().any(|x| stmt_hit(x, var))
+            }
+            IrStmt::While { cond, body } => {
+                expr_calls_mut(cond, var) || body.iter().any(|x| stmt_hit(x, var))
+            }
+            IrStmt::ForRange { body, .. } | IrStmt::ForIn { body, .. } => {
+                body.iter().any(|x| stmt_hit(x, var))
+            }
+            IrStmt::Try { body, handlers, orelse, finally } => {
+                body.iter().any(|x| stmt_hit(x, var))
+                    || handlers.iter().any(|h| h.body.iter().any(|x| stmt_hit(x, var)))
+                    || orelse.iter().any(|x| stmt_hit(x, var))
+                    || finally.iter().any(|x| stmt_hit(x, var))
+            }
+            IrStmt::Match { cases, .. } => {
+                cases.iter().any(|c| c.body.iter().any(|x| stmt_hit(x, var)))
+            }
+            IrStmt::With { body, .. } => body.iter().any(|x| stmt_hit(x, var)),
+            IrStmt::Legacy(st) => super::stmt::stmt_ast_reassigns(st, var),
+            _ => false,
+        }
+    }
+    stmts.iter().any(|s| stmt_hit(s, var))
+}
+
 impl Gen {
     pub(crate) fn lower_stmt(&self, s: &Stmt) -> IrStmt {
         let lw = Lowerer {
@@ -358,24 +433,25 @@ impl Gen {
                             return Err("range() step cannot be zero".to_string());
                         }
                         self.env.insert(var.clone(), Ty::Int);
+                        let mv = if var == "_" { "" } else { "mut " };
                         if n == 1 {
-                            self.line(&format!("for {} in {}..{} {{", var, a, b));
+                            self.line(&format!("for {}{} in ({})..({}) {{", mv, var, a, b));
                         } else if n > 0 {
                             self.line(&format!(
-                                "for {} in ({}..{}).step_by({}usize) {{",
-                                var, a, b, n as usize
+                                "for {}{} in (({})..({})).step_by({}usize) {{",
+                                mv, var, a, b, n as usize
                             ));
                         } else {
                             let mag = (-n) as usize;
                             if mag == 1 {
                                 self.line(&format!(
-                                    "for {} in (({} + 1)..=({})).rev() {{",
-                                    var, b, a
+                                    "for {}{} in ((({}) + 1)..=({})).rev() {{",
+                                    mv, var, b, a
                                 ));
                             } else {
                                 self.line(&format!(
-                                    "for {} in (({} + 1)..=({})).rev().step_by({}usize) {{",
-                                    var, b, a, mag
+                                    "for {}{} in ((({}) + 1)..=({})).rev().step_by({}usize) {{",
+                                    mv, var, b, a, mag
                                 ));
                             }
                         }
@@ -411,7 +487,8 @@ impl Gen {
                     let a = self.gen_expr_ir(start)?;
                     let b = self.gen_expr_ir(end)?;
                     self.env.insert(var.clone(), Ty::Int);
-                    self.line(&format!("for {} in {}..{} {{", var, a, b));
+                    let mv = if var == "_" { "" } else { "mut " };
+                    self.line(&format!("for {}{} in ({})..({}) {{", mv, var, a, b));
                     self.block_ir(body)?;
                     self.line("}");
                 }
@@ -439,7 +516,8 @@ impl Gen {
                     .collect();
                 if vars.len() == 1 {
                     self.env.insert(vars[0].clone(), elem);
-                    self.line(&format!("for {} in {} {{", vars[0], vec_code));
+                    let mv = if vars[0] == "_" { "" } else { "mut " };
+                    self.line(&format!("for {}{} in {} {{", mv, vars[0], vec_code));
                     self.block_ir(body)?;
                     self.line("}");
                 } else {

@@ -93,6 +93,7 @@ pub(crate) struct RawClass {
     name: String,
     base: Option<String>,
     init_params: Vec<String>,
+    init_annots: Vec<Option<String>>,
     init_defaults: Vec<Option<DefVal>>,
     init_vararg: Option<usize>,
     init_varkw: Option<usize>,
@@ -1158,6 +1159,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
             name: cname.clone(),
             base: base.clone(),
             init_params: Vec::new(),
+            init_annots: Vec::new(),
             init_defaults: Vec::new(),
             init_vararg: None,
             init_varkw: None,
@@ -1192,6 +1194,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                         rc.methods.push(MethodDef {
                             name: name.clone(),
                             params: Vec::new(),
+                            param_annots: Vec::new(),
                             defaults: Vec::new(),
                             vararg: None,
                             varkw: None,
@@ -1213,6 +1216,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                         rc.static_methods.push(MethodDef {
                             name: name.clone(),
                             params: snames,
+                            param_annots: params.iter().map(|p| p.annot.clone()).collect(),
                             defaults: sdefaults,
                             vararg: svararg,
                             varkw: svarkw,
@@ -1275,6 +1279,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                         rc.init_own = true;
                         let (inames, idefaults, ivararg, ivarkw, ikwonly) =
                             method_param_spec(cname, name, &params[1..])?;
+                        rc.init_annots = params[1..].iter().map(|p| p.annot.clone()).collect();
                         rc.init_params = inames;
                         rc.init_defaults = idefaults;
                         rc.init_vararg = ivararg;
@@ -1325,6 +1330,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                         rc.methods.push(MethodDef {
                             name: name.clone(),
                             params: mnames,
+                            param_annots: params[1..].iter().map(|p| p.annot.clone()).collect(),
                             defaults: mdefaults,
                             vararg: mvararg,
                             varkw: mvarkw,
@@ -1400,6 +1406,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
         classes: &mut HashMap<String, ClassInfo>,
         order: &mut Vec<String>,
         visiting: &mut Vec<String>,
+        class_names: &[String],
     ) -> Result<(), String> {
         if classes.contains_key(name) {
             return Ok(());
@@ -1417,7 +1424,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 }
             } else {
                 visiting.push(name.to_string());
-                build_class(b, parsed, classes, order, visiting)?;
+                build_class(b, parsed, classes, order, visiting, class_names)?;
                 visiting.pop();
             }
         }
@@ -1652,21 +1659,33 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
         let mut own_methods = Vec::new();
         for m in &raw.methods {
             let mut ptypes: Vec<Ty> = Vec::new();
+            let mut annotated: Vec<bool> = Vec::new();
             for i in 0..m.params.len() {
-                if Some(i) == m.vararg {
-                    ptypes.push(Ty::Int);
+                let ann_ty = m
+                    .param_annots
+                    .get(i)
+                    .and_then(|a| a.as_ref())
+                    .and_then(|a| parse_annot_ty(a, class_names));
+                let flag = ann_ty.is_some();
+                let t = if Some(i) == m.vararg {
+                    ann_ty.unwrap_or(Ty::Int)
                 } else if Some(i) == m.varkw {
-                    ptypes.push(Ty::Str);
+                    ann_ty.unwrap_or(Ty::Str)
+                } else if let Some(t) = ann_ty {
+                    t
                 } else if let Some(Some(d)) = m.defaults.get(i) {
-                    ptypes.push(def_val_ty(d));
+                    def_val_ty(d)
                 } else {
-                    ptypes.push(Ty::Int);
-                }
+                    Ty::Int
+                };
+                ptypes.push(t);
+                annotated.push(flag);
             }
             methods.insert(
                 m.name.clone(),
                 MethodInfo {
                     params: ptypes,
+                    annotated,
                     ret: Ty::Unit,
                     mutates: false,
                     is_static: false,
@@ -1678,21 +1697,33 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
         }
         for m in &raw.static_methods {
             let mut ptypes: Vec<Ty> = Vec::new();
+            let mut annotated: Vec<bool> = Vec::new();
             for i in 0..m.params.len() {
-                if Some(i) == m.vararg {
-                    ptypes.push(Ty::Int);
+                let ann_ty = m
+                    .param_annots
+                    .get(i)
+                    .and_then(|a| a.as_ref())
+                    .and_then(|a| parse_annot_ty(a, class_names));
+                let flag = ann_ty.is_some();
+                let t = if Some(i) == m.vararg {
+                    ann_ty.unwrap_or(Ty::Int)
                 } else if Some(i) == m.varkw {
-                    ptypes.push(Ty::Str);
+                    ann_ty.unwrap_or(Ty::Str)
+                } else if let Some(t) = ann_ty {
+                    t
                 } else if let Some(Some(d)) = m.defaults.get(i) {
-                    ptypes.push(def_val_ty(d));
+                    def_val_ty(d)
                 } else {
-                    ptypes.push(Ty::Int);
-                }
+                    Ty::Int
+                };
+                ptypes.push(t);
+                annotated.push(flag);
             }
             methods.insert(
                 m.name.clone(),
                 MethodInfo {
                     params: ptypes,
+                    annotated,
                     ret: Ty::Unit,
                     mutates: false,
                     is_static: true,
@@ -1707,16 +1738,26 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
             .map(|f| (f.clone(), Ty::Int))
             .collect();
         let mut init_args: Vec<Ty> = Vec::new();
+        let mut init_annot: Vec<bool> = Vec::new();
         for i in 0..init_params.len() {
+            let ann_ty = raw
+                .init_annots
+                .get(i)
+                .and_then(|a| a.as_ref())
+                .and_then(|a| parse_annot_ty(a, class_names));
+            let flag = ann_ty.is_some();
             if Some(i) == init_vararg {
-                init_args.push(Ty::Int);
+                init_args.push(ann_ty.unwrap_or(Ty::Int));
             } else if Some(i) == init_varkw {
-                init_args.push(Ty::Str);
+                init_args.push(ann_ty.unwrap_or(Ty::Str));
+            } else if let Some(t) = ann_ty {
+                init_args.push(t);
             } else if let Some(Some(d)) = init_defaults.get(i) {
                 init_args.push(def_val_ty(d));
             } else {
                 init_args.push(Ty::Int);
             }
+            init_annot.push(flag);
         }
         let info = ClassInfo {
             name: name.to_string(),
@@ -1726,6 +1767,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
             methods,
             init_params,
             init_args,
+            init_annot,
             init_defaults,
             init_vararg,
             init_varkw,
@@ -1741,7 +1783,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
     }
 
     for n in &class_names {
-        build_class(n, &parsed, &mut classes, &mut order, &mut visiting)?;
+        build_class(n, &parsed, &mut classes, &mut order, &mut visiting, &class_names)?;
     }
 
     // 4. Initial function signatures
@@ -1933,7 +1975,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
             // init args from constructor call sites
             if let Some(tys) = scan.ctor_calls.get(cname) {
                 for (i, t) in tys.iter().enumerate() {
-                    if i < info.init_args.len() {
+                    if i < info.init_args.len() && !info.init_annot.get(i).copied().unwrap_or(false) {
                         if let Some(tt) = t {
                             info.init_args[i] = tt.clone();
                         }
@@ -1976,6 +2018,9 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
             }
             let init_inits = info.field_inits.clone();
             for (f, init_e) in &init_inits {
+                if matches!(init_e, Expr::None) {
+                    continue;
+                }
                 let ft = infer_ty(init_e, &env, &funcs_prev, &working, &modules)
                     .unwrap_or(Ty::Int);
                 if let Some(slot) = info.fields.iter_mut().find(|(n, _)| n == f) {
@@ -2013,9 +2058,16 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
             for mname in &own {
                 let def = info.methods.get(mname).unwrap().def.clone();
                 let mut ptypes = info.methods.get(mname).unwrap().params.clone();
+                let annotated_flags = info
+                    .methods
+                    .get(mname)
+                    .map(|m| m.annotated.clone())
+                    .unwrap_or_default();
                 if let Some(tys) = scan.method_calls.get(&(cname.clone(), mname.clone())) {
                     for (i, t) in tys.iter().enumerate() {
-                        if i < ptypes.len() {
+                        if i < ptypes.len()
+                            && !annotated_flags.get(i).copied().unwrap_or(false)
+                        {
                             if let Some(tt) = t {
                                 ptypes[i] = tt.clone();
                             }
