@@ -1,5 +1,15 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.41.0 — إغلاق أسباب الـstubs في HTTPie + تحقق بالموجات (2026-12-30)
+
+- **HTTPie**: المشروع بقى **132/132 ملف Python متحوّل بدون stubs** (كان 105 متحوّل و27 stub في v0.40.0) — التقارير النهائية من CI في نهاية الإصدار.
+- **frontend/Python**: دعم `~` و`...` و`%=` والأرقام العشرية `.5`؛ رأس `class` بقيم مفتاحية (`metaclass=`) وبقواعد مُفهرسة (`Generic[T]`)؛ `for/while ... else`؛ comprehensions بأكثر من `for` (list/set/dict)؛ إسناد متسلسل على السمات/الفهارس؛ أهداف `[...]` في الإسناد و`with ... as (a, b)`؛ walrus `:=` في التعبيرات مع إعادة تقييمه داخل `while`؛ تعليقات نوع المعلمات (`list[int]`, `dict[str, Any]`, `tuple[...]` ...) واستعمالها في الاستدلال.
+- **codegen/IR/types**: دعم `__lt__/__le__/__gt__/__ge__/__ne__` و`__post_init__` واستدعاؤها، و`__del__/__getattr__/__or__`، و`return None`/`return` في الـgenerator (مع قبول `return value` في lenient)، و`list()`/`dict()` فارغة `[]`، وrollback صحيح للمخرجات عند فشل جملة (يمنع أقواس Rust غير متوازنة مثل RC4)؛ نقل الدوال المحلية مع التقاط المتغيرات الخارجية (closures بمعاملات إضافية).
+- **robustness/verify**: `qantara verify` يفشل بوضوح لو فشل `python3` (`python_failed`/`python_error`) أو لو فيه دالة stub (`stub`/`stubs`)؛ `multierror` لا يفصل `@dataclass` عن صنفه ولا `try` عن `except/finally`.
+- **project mode**: ربط الثوابت بالاستيراد (قيم حرفية) وربط الكلاسات عبر `use crate::py::<mod>::<Class>` مع جعل الكلاسات ودوالها `pub`، وتحسين تصنيف الاستيرادات الخارجية.
+- **traces**: `tests/traces.rs` مع 5 ملفات في `tests/traces/` ومخرجات ذهبية `.out` تقارن Python وRust، وتحقق من فشل verify وحالات ربط المشروع و`try` داخل `elif` وreturn في generator.
+- **fixture**: `fixtures/96_v041_syntax.py` + سطر golden في `tests/golden/INDEX.md`.
+
 ## v0.40.0 — اختيار entry، `sys.exit`، التعيين القاطع، و`yield from` (2026-12-30)
 
 - **تحديد entry**: `src/project_mode.rs` بقى يعتبر الملف entry فقط لو فيه `if __name__ == "__main__"` أو اسمه `main.py`/`__main__.py`/`app.py`/`cli.py`، ويستبعد `extras/` و`packaging/` و`tools/` و`benchmarks/` و`build/` و`vendor/` و`setup.py` و`conftest.py` و`docs/` و`tests/`؛ الستابس لا تُنفّذ من `main.rs`، وتحذير واحد يسردها، و`report.json` يضيف `entry`/`entry_reason`.
