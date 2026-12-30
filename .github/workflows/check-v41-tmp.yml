@@ -13,7 +13,6 @@ jobs:
         run: cargo build --release
       - name: HTTPie convert
         run: |
-          set -e
           mkdir -p /tmp/httpie
           curl -sL https://codeload.github.com/httpie/cli/tar.gz/refs/heads/master | tar xz -C /tmp/httpie --strip-components=1
           ./target/release/qantara build /tmp/httpie -o /tmp/httpie_out --lenient > /tmp/httpie_build.log 2>&1 || true
@@ -30,15 +29,16 @@ jobs:
       - name: HTTPie cargo build and help
         run: |
           cd /tmp/httpie_out
-          cargo build > /tmp/httpie_cargo.log 2>&1
-          RC=$?
+          RC=0
+          cargo build > /tmp/httpie_cargo.log 2>&1 || RC=$?
           echo HTTPIE_CARGO_BUILD_RC=$RC
-          if [ $RC -ne 0 ]; then tail -80 /tmp/httpie_cargo.log; fi
+          if [ $RC -ne 0 ]; then tail -120 /tmp/httpie_cargo.log; fi
           BIN=$(find target/debug -maxdepth 1 -type f -executable | head -1)
           echo HTTPIE_BIN=$BIN
           if [ -n "$BIN" ]; then
-            $BIN --help > /tmp/httpie_help.txt 2>/tmp/httpie_help_err.txt
-            echo HTTPIE_HELP_EXIT=$?
+            HRC=0
+            $BIN --help > /tmp/httpie_help.txt 2>/tmp/httpie_help_err.txt || HRC=$?
+            echo HTTPIE_HELP_EXIT=$HRC
             head -30 /tmp/httpie_help.txt
             head -10 /tmp/httpie_help_err.txt
           fi
@@ -46,8 +46,9 @@ jobs:
         if: always()
         run: |
           cd /tmp/httpie
-          /home/runner/work/qantara/qantara/target/release/qantara verify httpie/__main__.py > /tmp/httpie_verify.json 2>/tmp/httpie_verify.err
-          echo HTTPIE_VERIFY_EXIT=$?
+          VRC=0
+          /home/runner/work/qantara/qantara/target/release/qantara verify httpie/__main__.py > /tmp/httpie_verify.json 2>/tmp/httpie_verify.err || VRC=$?
+          echo HTTPIE_VERIFY_EXIT=$VRC
           cat /tmp/httpie_verify.json
           echo
           cat /tmp/httpie_verify.err
