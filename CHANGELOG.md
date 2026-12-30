@@ -1,5 +1,14 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.36.0 (2026-12-30) — ربط الموديولات في وضع المشروع
+
+- **ربط بايثون في `qantara build`**: `from .a import f` و`import a` بقوا نداء حقيقي على `crate::py::a::f(...)` والدوال في الموديول الهدف بقت `pub fn`؛ جدول رموز على مستوى المشروع (`src/project_links.rs`) بيحل الاستيرادات النسبية والحِزم، والدوال اللي فيها defaults/*args/**kwargs أو أنواع رجوع مركّبة أو مترجمة كـstub بتتسجل `stub` بسبب واضح. كلاسات وثوابت بايثون المستوردة بين الملفات لسه `stub` معلنة. ترتيب `__qantara_entry` للبايثون بقى بترتيب الاعتماد (المستورَد قبل المستورِد) مع رجوع لترتيب المسار عند الحلقات.
+- **ربط Go**: ملفات نفس الـpackage في نفس المجلد بتستدعي دوال بعض (`crate::go::a::add(...)`) للأنواع int/float64/string/bool (وبدون رجوع)؛ باقي الأنواع (slices، multiple returns، structs) بتتسجل `stub`.
+- **ربط JS/TS**: `export` بيتشال تلقائيًا، و`import { f } من './a.js'` بتربط بـ`__f_N` في الموديول الهدف عبر runtime مشترك `src/js/rt.rs`/`src/ts/rt.rs` مع hook للـdispatch؛ `require`/namespace وdefault export لسه `stub` معلنة، والدوال اللي بتقرأ متغيرات عليا مش بتتربط.
+- **`report.json`**: قسم `"links": [{from_file, to_file, symbol, status: "linked"|"stub", reason}]` وتحذيرات واضحة على stderr للمستوردات غير المحلولة.
+- **اختبارات**: `tests/project_links.rs` (5 اختبارات: بايثون from/import، stub للثوابت والكلاسات، Go نفس الـpackage، JS import، وبناء+تشغيل كل مشروع) + تحديث `tests/project.rs`.
+- **توثيق**: README قسم «ربط الموديولات في وضع المشروع (v0.36.0)» و«ما الجديد في v0.36.0»، Cargo.toml/Cargo.lock 0.36.0.
+
 ## v0.35.0 (2026-12-30) — معاملات وتركيب: ثيم وواجهة ويب
 
 - **معاملات المخطّط**: `qantara new "<goal>" --set key=value` (يتكرر) و`--set=key=value`، وأيضًا مواصفات مكتوبة جوه الهدف نفسه مثل `qantara new "web ui dashboard primary=#FF6347 accent=#1E90FF theme=dark sidebar=true sidebar_items=home,tasks,settings font_size=14 app_name=shop currency=EGP"`. المفاتيح الصالحة: `primary`, `accent`, `background`, `surface`, `text`, `theme` (`dark|light`), `sidebar` (`true|false`), `sidebar_items`, `font_size` (8..48), `app_name`, `currency`. مفتاح مجهول → رفض واضح فيه قائمة المفاتيح الصالحة. القيم الافتراضية: `primary=#2563EB`, `accent=#F59E0B`, `theme=light`، ولوحة `dark` (#12141A/#1B2028/#E8EAED) أو `light` (#FFFFFF/#F4F6F8/#1F2328)، `font_size=16`، `sidebar=false`، `currency=USD`.

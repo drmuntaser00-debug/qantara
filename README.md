@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.35.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.36.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
@@ -424,6 +424,14 @@ rustc out.rs -o out && ./out
 
 AGPL-3.0 (راجع ملف LICENSE).
 
+## ما الجديد في v0.36.0
+
+- **ربط موديولات بايثون**: `from .a import f` و`import a` → نداء حقيقي `crate::py::a::f(...)` مع `pub fn` في الموديول الهدف وترتيب تشغيل بترتيب الاعتماد.
+- **ربط Go**: دوال نفس الـpackage في نفس المجلد بقت مربوطة (`crate::go::a::add(...)`) للأنواع البسيطة.
+- **ربط JS/TS**: `import { f } from './a.js'` مع runtime مشترك `rt.rs` وتحويل استدعاءات stub لنداء حقيقي.
+- **`report.json`**: قسم `links` بحالة كل رمز (`linked`/`stub` + سبب) وتحذيرات واضحة على stderr.
+- **اختبارات**: `tests/project_links.rs` (5 اختبارات) + تحديث `tests/project.rs`.
+
 ## ما الجديد في v0.35.0
 
 - **معاملات المخطّط**: `--set key=value` (يتكرر) و`key=value` جوه الهدف (إنجليزي أو عربي): `primary`, `accent`, `background`, `surface`, `text`, `theme=dark|light`, `sidebar=true|false`, `sidebar_items=home,tasks,settings`, `font_size`, `app_name`, `currency`؛ مفتاح مجهول → رفض واضح بقائمة المفاتيح.
@@ -518,3 +526,14 @@ AGPL-3.0 (راجع ملف LICENSE).
 - **الواجهة الثانية: JavaScript (نطاق معلن) → Rust** — قسم كامل فوق: الـlexer/parser/codegen في `src/js/`، runtime `JsVal` ديناميكي يطابق Node في الطباعة والحساب، `--lang js|py` واكتشاف تلقائي من `.js`/`.mjs`، تشخيصات `line:col`، ودعم `.js` في أدوات MCP، و10 fixtures في `fixtures_js/` + `tests/js.rs` يقارن stdout مع `node`.
 
 سجل التغييرات الكامل لكل الإصدارات في `CHANGELOG.md`، وتفاصيل كل إصدار أقدم في وسمه على GitHub (Tags/Releases).
+
+
+## ربط الموديولات في وضع المشروع (v0.36.0)
+
+في `qantara build` الملفات بقت بتربط على مستوى نفس اللغة:
+
+- **بايثون**: `from .a import add` و`import a` → نداء مباشر `crate::py::a::add(...)` والدالة في a بقت `pub fn`؛ الاستيراد النسبي والحِزم (`pkg.mod`) مدعوم؛ الدوال ذات القيم الافتراضية أو `*args/**kwargs` أو أنواع رجوع غير بسيطة (غير int/float/bool/str/بدون قيمة رجوع) بتتسجل `stub` بسبب واضح. كلاسات وثوابت بايثون المستوردة بين الملفات لسه مش مربوطة (`stub` معلنة) والسلوك القديم (فشل أو panic stub في الوضع المتسامح) شغال زي ما هو.
+- **Go**: الملفات اللي في نفس المجلد ونفس الـpackage بتشوف دوال بعض؛ الأنواع المدعومة في الربط: `int`/`int64`→i64، `float64`، `string`، `bool`؛ الأنواع المركبة/multiple returns بتتسجل `stub`.
+- **JS/TS**: `export` بيتشال تلقائيًا في وضع المشروع، و`import { f } from './a.js'` بتربط بـ`__f_N` في الموديول الهدف مع runtime مشترك `src/js/rt.rs` أو `src/ts/rt.rs`؛ `require`/`import * as ns` وdefault export لسه `stub` معلنة. الدوال اللي بتعتمد على متغيرات عليا مش بتترّبط.
+- **report.json**: `"links": [{"from_file","to_file","symbol","status":"linked"|"stub","reason"}]`، وأي استيراد غير محلول بيطلع تحذير على stderr.
+- **ترتيب التشغيل**: `__qantara_entry` لموديولات بايثون بتتنادى بترتيب الاعتماد (المستورَد الأول)، وغيرها بترتيب المسار.
