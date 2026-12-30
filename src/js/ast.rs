@@ -1,9 +1,13 @@
-//! AST for Qantara's JavaScript (subset) frontend, v0.24.0.
+//! AST for Qantara's JavaScript (subset) frontend, v0.25.0.
 //!
 //! The JavaScript frontend is a separate, hand-written front end (lexer,
 //! parser, codegen) that produces a standalone Rust program using a small
 //! dynamic `JsVal` runtime so results match Node.js output (numbers as f64,
 //! `+` string concatenation, `true`/`false`, arrays and plain objects).
+//!
+//! v0.25 adds closures (`FnRef` points into the generated function table),
+//! classes, `switch`, `try`/`catch`, ternary, destructuring, spread/rest,
+//! `new`/`this` and `JSON` helpers.
 
 #[derive(Clone, Debug)]
 pub enum JsStmt {
@@ -16,7 +20,16 @@ pub enum JsStmt {
     FuncDecl {
         name: String,
         params: Vec<String>,
+        rest: Option<String>,
         body: Vec<JsStmt>,
+        line: usize,
+        col: usize,
+    },
+    ClassDecl {
+        name: String,
+        parent: Option<String>,
+        fields: Vec<(String, JsExpr)>,
+        methods: Vec<JsMethod>,
         line: usize,
         col: usize,
     },
@@ -41,11 +54,43 @@ pub enum JsStmt {
         iter: JsExpr,
         body: Vec<JsStmt>,
     },
+    Switch {
+        disc: JsExpr,
+        cases: Vec<JsCase>,
+    },
+    Try {
+        body: Vec<JsStmt>,
+        catch_name: Option<String>,
+        catch_body: Vec<JsStmt>,
+        finally_body: Vec<JsStmt>,
+    },
+    Throw(JsExpr),
     Return(Option<JsExpr>),
     Break,
     Continue,
     Block(Vec<JsStmt>),
     Empty,
+}
+
+#[derive(Clone, Debug)]
+pub struct JsMethod {
+    pub name: String,
+    pub params: Vec<String>,
+    pub rest: Option<String>,
+    pub body: Vec<JsStmt>,
+    pub is_static: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct JsCase {
+    pub test: Option<JsExpr>,
+    pub body: Vec<JsStmt>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ObjItem {
+    Prop(String, JsExpr),
+    Spread(JsExpr),
 }
 
 #[derive(Clone, Debug)]
@@ -58,7 +103,7 @@ pub enum JsExpr {
     Ident(String),
     Template(Vec<TplPart>),
     Array(Vec<JsExpr>),
-    Object(Vec<(String, JsExpr)>),
+    Object(Vec<ObjItem>),
     Unary {
         op: UnOp,
         expr: Box<JsExpr>,
@@ -72,6 +117,11 @@ pub enum JsExpr {
         op: LogOp,
         left: Box<JsExpr>,
         right: Box<JsExpr>,
+    },
+    Cond {
+        cond: Box<JsExpr>,
+        then_e: Box<JsExpr>,
+        else_e: Box<JsExpr>,
     },
     Update {
         inc: bool,
@@ -89,6 +139,12 @@ pub enum JsExpr {
         line: usize,
         col: usize,
     },
+    New {
+        callee: Box<JsExpr>,
+        args: Vec<JsExpr>,
+        line: usize,
+        col: usize,
+    },
     Member {
         obj: Box<JsExpr>,
         prop: String,
@@ -99,8 +155,13 @@ pub enum JsExpr {
     },
     Arrow {
         params: Vec<String>,
+        rest: Option<String>,
         body: ArrowBody,
     },
+    FnRef {
+        id: usize,
+    },
+    Spread(Box<JsExpr>),
 }
 
 #[derive(Clone, Debug)]
