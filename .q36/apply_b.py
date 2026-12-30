@@ -4,6 +4,43 @@ def rd(p):
     with open(p, "r", encoding="utf-8") as f:
         return f.read()
 
+# fix 1: never rewrite a `fn name(` definition, only call sites
+pl = rd("src/project_links.rs")
+old_snip = '''            let after = i + tlen;
+            let next_ok = after < bytes.len() && bytes[after] == b'(';
+            if prev_ok && next_ok {
+                out.push_str(repl);
+                i = after;
+                continue;
+            }
+'''
+new_snip = '''            let after = i + tlen;
+            let next_ok = after < bytes.len() && bytes[after] == b'(';
+            let prev_is_fn = {
+                let before = &bytes[..i];
+                let mut k = before.len();
+                while k > 0 && (before[k - 1] == b' ' || before[k - 1] == b'\\t') {
+                    k -= 1;
+                }
+                let end = k;
+                while k > 0 && is_ident_byte(before[k - 1]) {
+                    k -= 1;
+                }
+                &before[k..end] == b"fn"
+            };
+            if prev_ok && next_ok && !prev_is_fn {
+                out.push_str(repl);
+                i = after;
+                continue;
+            }
+'''
+if "prev_is_fn" not in pl:
+    if old_snip not in pl:
+        raise SystemExit("project_links.rs replace_call_token anchor missing")
+    pl = pl.replace(old_snip, new_snip, 1)
+    with open("src/project_links.rs", "w", encoding="utf-8") as f:
+        f.write(pl)
+
 with open("src/project_mode.rs", "r", encoding="utf-8") as f:
     pm = f.read()
 
@@ -49,5 +86,4 @@ for p in [
     if os.path.exists(p):
         os.remove(p)
 
-# stage b commit removes the .q36 helper directory itself
 print("APPLIED_B")
