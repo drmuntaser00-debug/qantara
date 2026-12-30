@@ -1,0 +1,26 @@
+name: patch38
+on:
+  workflow_dispatch:
+    inputs:
+      msg:
+        description: commit message
+        required: true
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply and push
+        env:
+          MSG: ${{ inputs.msg }}
+        run: |
+          set -e
+          git config user.name "qantara-bot"
+          git config user.email "qantara-bot@users.noreply.github.com"
+          python3 .qpatch38.py
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "$MSG"
+          git push origin HEAD:main
