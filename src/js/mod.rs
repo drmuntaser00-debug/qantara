@@ -1,4 +1,4 @@
-//! JavaScript (ES subset) + TypeScript frontend for Qantara (v0.26.0).
+//! JavaScript (ES subset) + TypeScript frontend for Qantara (v0.27.0).
 //!
 //! A separate hand-written front end — lexer, parser, AST and codegen — that
 //! lowers a declared subset of JavaScript to a standalone Rust program using

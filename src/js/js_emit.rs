@@ -1,4 +1,4 @@
-//! Emit plain JavaScript from the parsed AST (v0.26.0).
+//! Emit plain JavaScript from the parsed AST (v0.27.0).
 //!
 //! Used by `strip_types` (TypeScript -> JavaScript) so `verify` and the TS
 //! fixture tests can run the program with Node.js. Type-only constructs are

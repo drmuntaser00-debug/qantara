@@ -1,5 +1,15 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.27.0 (2026-12-30) — إغلاق فجوات JavaScript/TypeScript
+
+- **getters/setters**: في الأصناف (instance) وفي object literals — `get x() {}` و`set x(v) {}` مع تخزين منفصل للـgetter والـsetter على نفس الاسم، واستدعاء تلقائي عند القراءة/الإسناد (`obj.x`، `obj.x = v`).
+- **عوامل وأوامر جديدة**: `instanceof` (مع سلسلة الوراثة للأصناف و`Array`)، `typeof`، `delete obj.k`/`delete arr[i]`، `for..in` على مفاتيح الكائنات، `do..while`، وbitwise `& | ^ ~ << >> >>>` بقواعد JS 32-bit (`ToInt32`، shift modulo 32، `>>>` منطقي).
+- **function expressions**: `const f = function(a){...}` وقيم `function(...)` كمعاملات (`arr.map(function(x){...})`).
+- **closures بالمرجع**: المتغيرات الحرة بتتخزن في `Rc<RefCell<JsVal>>` (`JsCell`) و`JsClosure.env` بقى `EnvEntry::{Val,Cell}`، فالإسناد لمتغير خارجي جوه closure بيظهر برّه والتعدادات المتعددة مستقلة.
+- **معاملات**: تفكيك المعاملات `({a, b}) => ...` (وarray patterns) والافتراضية `(a = 1) => ...` للدوال والأسهم والـmethods عبر desugaring لفحص `undefined`، مع دعم الأنواع في TS.
+- **مكتبات مساعدة**: `Object.keys/values/entries/assign`، `Array.from` (مع mapper اختياري وarray-like)، `arr.splice(start, deleteCount, ...items)`، `Number.isInteger`، و`toString(radix)` للأعداد الصحيحة (2..36)؛ و`Math.random` بترجع خطأ واضح (determinism).
+- **اختبارات**: 6 fixtures جديدة في `fixtures_js/` — `17_getters_instanceof`، `18_forin_do_while`، `19_bitwise`، `20_closure_assign`، `21_object_methods`، `22_func_expr_params` (الإجمالي 22) — و2 في `fixtures_ts/` — `09_closures_params`، `10_classes_bitwise` (الإجمالي 10)، مع تحديث `tests/js.rs` و`tests/ts.rs`، وREADME وCargo.toml/Cargo.lock إلى 0.27.0.
+
 ## v0.26.0 (2026-12-30) — واجهة TypeScript فوق محرك JavaScript
 
 - **دعم TypeScript (نطاق معلن)**: `src/js/` بقى يقبل `.ts`/`.mts` و`--lang ts` بنفس الـlexer/parser/codegen بتاع JavaScript — `let x: number = 1;`، أنواع معاملات الدوال والأسهم وقيمة الرجوع، معاملات اختيارية `a?: number`، باقي معاملات `...rest: T[]`، `interface`/`type` aliases بتتقرأ وتُتجاهل، `as` assertions و`!` غير الفارغة بتُتجاهل، generics في الأنواع (`function id<T>(x: T)`، `<T>(x: T) => x`، `Array<T>`) بتُتجاهل، `public/private/protected/readonly/override/abstract` و`implements` و`extends` بأنواع، `catch (e: unknown)`، و`for (let i: number = 0; ...)`.

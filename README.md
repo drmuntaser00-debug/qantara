@@ -4,10 +4,10 @@
 
 ## الحالة
 
-نسخة v0.26.0. فيه **واجهتان أماميتان** (JavaScript + TypeScript وPython):
+نسخة v0.27.0. فيه **واجهتان أماميتان** (JavaScript + TypeScript وPython):
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
-2. **JavaScript (نطاق معلن) → Rust** (من v0.24.0، وموسّعة في v0.25.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. ومن v0.26.0 نفس الواجهة بتقبل **TypeScript** كمان (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
+2. **JavaScript (نطاق معلن) → Rust** (من v0.24.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. ومن v0.26.0 نفس الواجهة بتقبل **TypeScript** كمان (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
 
 الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن تصريفه بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`. الاختيار بين الواجهتين تلقائي من الامتداد: `.js`/`.mjs` → JavaScript، `.ts`/`.mts` → TypeScript، وأي حاجة تانية (`.py`) → Python، ويمكن تجبر اللغة بـ `--lang js|ts|py`.
 
@@ -26,7 +26,7 @@
 | `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
 | `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version |
 | `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript |
-| `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (87) وللـJavaScript (16) وللـTypeScript (8) |
+| `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (87) وللـJavaScript (22) وللـTypeScript (10) |
 
 ## الواجهة الثانية: JavaScript
 
@@ -99,18 +99,20 @@
 
 ### القيود (خارج النطاق)
 
-- مفيش getters/setters ولا `super` ولا `instanceof`/`typeof`/`delete`/`do`/`for..in`/bitwise ولا `import/export`/`async/await`/`yield` — بترجع خطأ واضح بسطر:عمود.
-- مفيش `function` كتعبير (`let f = function() {}`).
-- الـclosures بتلتقط القيم بالنسخ وقت الإنشاء، فإسناد لمتغير خارجي جوه closure مش بيظهر برّه (القراءة شغالة).
-- الوراثة المتعددة بكود مستقل، والـconstructor الابن لازم ياخد نفس أسماء بارامترات الأب لو بيستخدمها، ومفيش تفكيك بارامترات.
+- مفيهوش `super` ولا `import/export`/`async/await`/`yield` ولا RegExp ولا Date ولا I/O — بترجع خطأ واضح بسطر:عمود.
+- `Math.random` مرفوضة عن قصد (المخرجات حتمية) ورسالة الخطأ بتوضح كده.
+- الـgetters/setters مدعومة للأصناف والكائنات بشكل بسيط (instance accessors)، ومفيش static accessors ولا خصائص على الـprototype.
+- الـclosures بتلتقط المتغيرات بالمرجع (`Rc<RefCell<JsVal>>`) فالإسناد لمتغير خارجي جوه closure بيظهر برّه، لكن مفيش `var` hoisting ولا scoping على مستوى البلوك زي JS الكامل.
+- تفكيك المعاملات بسيط (`({a, b}) => ...`) والافتراضية `(a = 1)` بتتحوّل لفحص `undefined` أول الدالة.
+- `for..in` على مفاتيح الكائنات (المخفيّة مستبعدة)، و`delete` بيشيل الخاصية أو يخلّي عنصر المصفوفة `undefined`.
+- الوراثة المتعددة بكود مستقل، والـconstructor الابن لازم ياخد نفس أسماء بارامترات الأب لو بيستخدمها، ومفيش تفكيك بارامترات غير المدعوم أعلاه.
 - الكائنات والـprototypes مش مدعومين (كائنات = maps بمفاتيح نصية بترتيب الإدخال)، و`===` على المصفوفات بيقارن بالقيمة مش بالمرجع؛ والكائنات بتتقارن بالمرجع.
 - الأنواع كلها ديناميكية (`JsVal`) فالأداء أبطأ من Python→Rust اللي بيطلع أنواع ثابتة (i64/String/Vec) — الأولوية هنا للتطابق مع ناتج Node مش للسرعة.
-- مفيش Date ولا Math.random ولا RegExp ولا I/O — المخرجات حتمية.
 - `console.log` بيطبع المصفوفات بأكثر من 6 عناصر في سطر واحد بينما Node بيكسرها أسطر (الفروقات دي في اختباراتنا بتتجنب).
 
 ### اختبارات JavaScript
 
-`tests/js.rs` بيترجم كل ملفات `fixtures_js/*.js` (16 fixture) لـRust ويصرّفها بـ`rustc` ويشغّلها ويقارن stdout بالبايت مع `node <file>`. لو `node` مش موجود في PATH الاختبار بيتخطى برسالة واضحة بدل ما يفشل. على CI (`ubuntu-latest`) الـNode موجود، فالمقارنة بتشتغل كاملة.
+`tests/js.rs` بيترجم كل ملفات `fixtures_js/*.js` (22 fixture) لـRust ويصرّفها بـ`rustc` ويشغّلها ويقارن stdout بالبايت مع `node <file>`. لو `node` مش موجود في PATH الاختبار بيتخطى برسالة واضحة بدل ما يفشل. على CI (`ubuntu-latest`) الـNode موجود، فالمقارنة بتشتغل كاملة.
 
 ## TypeScript (نطاق معلن) → Rust
 
@@ -147,7 +149,7 @@
 
 ### اختبارات TypeScript
 
-`fixtures_ts/` فيه 8 fixtures: متغيرات ودوال بأنواع، أسهم بأنواع رجوع، interfaces/types، أصناف بـmodifiers، generics، معاملات اختيارية وenums، closures مع template literals، و`as`/`!`. و`tests/ts.rs` بيترجم كل fixture لـRust ويصرّفه ويشغّله ويقارن stdout بالبايت مع `node` وهو شغال على نسخة `strip_types` (JavaScript نقي)، ولو `node` مش موجود بيتخطى برسالة واضحة. كمان فيه اختبارات CLI (`--check`/stdin/`--lang js|ts`)، تشخيصات JSON، وأدوات MCP.
+`fixtures_ts/` فيه 10 fixtures: متغيرات ودوال بأنواع، أسهم بأنواع رجوع، interfaces/types، أصناف بـmodifiers، generics، معاملات اختيارية وenums، closures مع template literals، و`as`/`!`. و`tests/ts.rs` بيترجم كل fixture لـRust ويصرّفه ويشغّله ويقارن stdout بالبايت مع `node` وهو شغال على نسخة `strip_types` (JavaScript نقي)، ولو `node` مش موجود بيتخطى برسالة واضحة. كمان فيه اختبارات CLI (`--check`/stdin/`--lang js|ts`)، تشخيصات JSON، وأدوات MCP.
 
 ## واجهة Python
 
@@ -269,6 +271,14 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.27.0
+
+- **JavaScript/TypeScript: إغلاق فجوات v0.25/v0.26** — getters/setters في الأصناف والكائنات (minimal)، `instanceof`، `typeof`، `delete obj.k`، `for..in`، `do..while`، bitwise `& | ^ ~ << >> >>>` بقواعد 32-bit بتاعة JS، و`function` expressions (`const f = function(a){...}`).
+- **closures بالمرجع**: المتغيرات الملتقطة بقت `Rc<RefCell<JsVal>>`، فالإسناد لمتغير خارجي جوه closure بيظهر برّه (`total += n`، `value++`، counters).
+- **معاملات**: تفكيك المعاملات `({a, b}) => ...` والافتراضية `(a = 1) => ...` للدوال والأسهم والـmethods.
+- **دوال وأساليب**: `Object.keys/values/entries/assign`، `Array.from`، `arr.splice`، `Number.isInteger`، `String(x)`، و`toString(radix)` للأعمار الصحيحة، ورفض واضح لـ `Math.random` عشان الحتمية.
+- **اختبارات**: 6 fixtures جديدة في `fixtures_js/` (`17`..`22` — الإجمالي 22) و2 في `fixtures_ts/` (`09_closures_params`، `10_classes_bitwise` — الإجمالي 10) + تحديث `tests/js.rs` و`tests/ts.rs`، وCargo.toml/Cargo.lock إلى 0.27.0.
 
 ## ما الجديد في v0.26.0
 
