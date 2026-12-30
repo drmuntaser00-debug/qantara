@@ -29,6 +29,7 @@ fn print_help() {
     println!("    --max-errors N  report at most N errors per file (default: 20)");
     println!("    --color <auto|always|never>  ANSI colors on stderr (default: auto, only on a TTY)");
     println!("    --no-optimize  disable the IR optimizer (constant folding + dead code removal)");
+    println!("    --lenient      translate what can be translated; stub functions that fail with a panic and print a warning (or QANTARA_LENIENT=1)");
     println!("    --optimize <basic|off>  choose optimizer level (default: basic)");
     println!("    -j, --jobs <N>  convert modules in parallel with N worker threads (default: cores, max 8)");
     println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or set QANTARA_CACHE)");
@@ -75,6 +76,7 @@ fn main() {
     let mut cache_dir: Option<PathBuf> = None;
     let mut cache_stats = false;
     let mut optimize = true;
+    let mut lenient = false;
     let mut i = 1usize;
     while i < args.len() {
         let a = &args[i];
@@ -196,6 +198,9 @@ fn main() {
         } else if let Some(v) = a.strip_prefix("--cache-dir=") {
             cache_dir = Some(PathBuf::from(v));
             i += 1;
+        } else if a == "--lenient" {
+            lenient = true;
+            i += 1;
         } else if a == "--json-diagnostics" {
             json_diag = true;
             i += 1;
@@ -290,6 +295,9 @@ fn main() {
     }
     opts.optimize = optimize;
     opts.max_errors = max_errors;
+    if lenient {
+        opts.lenient = true;
+    }
     if check_only {
         match qantara::check_all_opts(&src, max_errors) {
             Ok(()) => {

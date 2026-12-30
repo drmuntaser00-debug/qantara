@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
+use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Param, Pattern, Stmt, UnOp};
 use crate::types::{
     bind_call, collect_program, BoundArg, BoundCall, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
     stmts_have_yield, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
@@ -150,7 +150,11 @@ impl Gen {
                 .cloned()
                 .or_else(|| info.methods.get(&mname).cloned())
                 .unwrap();
-            self.gen_one_method(&info.name, &owner, &mname, &mi, None)?;
+            if self.lenient {
+                self.lenient_one_method(&info.name, &owner, &mname, &mi, None);
+            } else {
+                self.gen_one_method(&info.name, &owner, &mname, &mi, None)?;
+            }
         }
         let mut ancestors: Vec<String> = Vec::new();
         let mut cur = info.base.clone();
@@ -166,7 +170,11 @@ impl Gen {
                 for m in am {
                     if let Some(mi) = ai.methods.get(&m).cloned() {
                         let alias = format!("__super_{}_{}", anc, m);
-                        self.gen_one_method(&info.name, anc, &alias, &mi, None)?;
+                        if self.lenient {
+                            self.lenient_one_method(&info.name, anc, &alias, &mi, None);
+                        } else {
+                            self.gen_one_method(&info.name, anc, &alias, &mi, None)?;
+                        }
                     }
                 }
             }
@@ -328,7 +336,11 @@ impl Gen {
             } else {
                 None
             };
-            self.gen_one_method(&info.name, &owner, &mname, &mi, body_ir)?;
+            if self.lenient {
+                self.lenient_one_method(&info.name, &owner, &mname, &mi, body_ir);
+            } else {
+                self.gen_one_method(&info.name, &owner, &mname, &mi, body_ir)?;
+            }
         }
         let mut ancestors: Vec<String> = Vec::new();
         let mut cur = info.base.clone();
@@ -344,7 +356,11 @@ impl Gen {
                 for m in am {
                     if let Some(mi) = ai.methods.get(&m).cloned() {
                         let alias = format!("__super_{}_{}", anc, m);
-                        self.gen_one_method(&info.name, anc, &alias, &mi, None)?;
+                        if self.lenient {
+                            self.lenient_one_method(&info.name, anc, &alias, &mi, None);
+                        } else {
+                            self.gen_one_method(&info.name, anc, &alias, &mi, None)?;
+                        }
                     }
                 }
             }
@@ -510,5 +526,197 @@ impl Gen {
         self.env.insert(name.to_string(), Ty::Partial(fname, 1));
         self.declared.insert(name.to_string());
         Ok(true)
+    }
+}
+
+impl Gen {
+    /// Lenient mode: translate one top-level function; on failure roll back
+    /// what was written, record a warning and emit a panicking stub instead.
+    pub(crate) fn lenient_top_func(&mut self, s: &Stmt) {
+        let (name, params) = match s {
+            Stmt::FuncDef { name, params, .. } => (name.clone(), params.clone()),
+            _ => return,
+        };
+        let saved_out = self.out.len();
+        let saved_env = self.env.clone();
+        let saved_decl = self.declared.clone();
+        let saved_ret = self.cur_ret.clone();
+        let saved_class = self.cur_class.clone();
+        let saved_def = self.cur_def_class.clone();
+        let saved_indent = self.indent;
+        let saved_inits = self.init_field_values.clone();
+        let saved_gen_buf = self.gen_buf.clone();
+        let saved_gen_elem = self.gen_elem.clone();
+        let saved_exc = self.exc_stack.clone();
+        let err_before = self.errors.len();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_stmt(s)));
+        let mut reason: Option<String> = None;
+        match res {
+            Ok(Ok(())) => {
+                if self.errors.len() > err_before {
+                    reason = Some(self.errors[err_before].clone());
+                }
+            }
+            Ok(Err(e)) => reason = Some(e),
+            Err(_) => {
+                reason = Some("internal codegen error while translating this function".to_string())
+            }
+        }
+        let reason = match reason {
+            Some(r) => r,
+            None => return,
+        };
+        self.errors.truncate(err_before);
+        self.out.truncate(saved_out);
+        self.env = saved_env;
+        self.declared = saved_decl;
+        self.cur_ret = saved_ret;
+        self.cur_class = saved_class;
+        self.cur_def_class = saved_def;
+        self.indent = saved_indent;
+        self.init_field_values = saved_inits;
+        self.gen_buf = saved_gen_buf;
+        self.gen_elem = saved_gen_elem;
+        self.exc_stack = saved_exc;
+        self.warnings.push(format!(
+            "qantara could not translate function '{}': {} (emitted as a stub that panics at runtime)",
+            name, reason
+        ));
+        self.emit_func_stub(&name, &params, &reason);
+    }
+
+    pub(crate) fn emit_func_stub(&mut self, name: &str, params: &[Param], reason: &str) {
+        let sig = match self.funcs.get(name).cloned() {
+            Some(s) => s,
+            None => return,
+        };
+        let mut ps: Vec<String> = Vec::new();
+        for (i, p) in params.iter().enumerate() {
+            let t = match sig.params.get(i) {
+                Some(t) => t.clone(),
+                None => continue,
+            };
+            if p.vararg {
+                ps.push(format!("mut {}: Vec<{}>", p.name, t.rust()));
+            } else if p.varkw {
+                ps.push(format!("mut {}: HashMap<String, {}>", p.name, t.rust()));
+            } else {
+                ps.push(format!("mut {}: {}", p.name, t.rust()));
+            }
+        }
+        let msg = format!(
+            "NotImplementedError: qantara could not translate function {}: {}",
+            name, reason
+        );
+        self.line(&format!(
+            "fn {}({}) -> {} {{",
+            name,
+            ps.join(", "),
+            sig.ret.rust()
+        ));
+        self.indent += 1;
+        self.line(&format!("panic!(\"{}\");", escape_str_lit(&msg)));
+        self.indent -= 1;
+        self.line("}");
+    }
+
+    /// Lenient mode for class methods: on failure roll back and emit a stub.
+    pub(crate) fn lenient_one_method(
+        &mut self,
+        struct_class: &str,
+        owner_class: &str,
+        emit_name: &str,
+        mi: &MethodInfo,
+        body_ir: Option<&[IrStmt]>,
+    ) {
+        let saved_out = self.out.len();
+        let saved_env = self.env.clone();
+        let saved_decl = self.declared.clone();
+        let saved_ret = self.cur_ret.clone();
+        let saved_class = self.cur_class.clone();
+        let saved_def = self.cur_def_class.clone();
+        let saved_indent = self.indent;
+        let saved_inits = self.init_field_values.clone();
+        let saved_gen_buf = self.gen_buf.clone();
+        let saved_gen_elem = self.gen_elem.clone();
+        let saved_exc = self.exc_stack.clone();
+        let err_before = self.errors.len();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.gen_one_method(struct_class, owner_class, emit_name, mi, body_ir)
+        }));
+        let mut reason: Option<String> = None;
+        match res {
+            Ok(Ok(())) => {
+                if self.errors.len() > err_before {
+                    reason = Some(self.errors[err_before].clone());
+                }
+            }
+            Ok(Err(e)) => reason = Some(e),
+            Err(_) => {
+                reason = Some("internal codegen error while translating this method".to_string())
+            }
+        }
+        let reason = match reason {
+            Some(r) => r,
+            None => return,
+        };
+        self.errors.truncate(err_before);
+        self.out.truncate(saved_out);
+        self.env = saved_env;
+        self.declared = saved_decl;
+        self.cur_ret = saved_ret;
+        self.cur_class = saved_class;
+        self.cur_def_class = saved_def;
+        self.indent = saved_indent;
+        self.init_field_values = saved_inits;
+        self.gen_buf = saved_gen_buf;
+        self.gen_elem = saved_gen_elem;
+        self.exc_stack = saved_exc;
+        self.warnings.push(format!(
+            "qantara could not translate method '{}.{}': {} (emitted as a stub that panics at runtime)",
+            struct_class, emit_name, reason
+        ));
+        self.emit_method_stub(struct_class, emit_name, mi, &reason);
+    }
+
+    pub(crate) fn emit_method_stub(
+        &mut self,
+        struct_class: &str,
+        emit_name: &str,
+        mi: &MethodInfo,
+        reason: &str,
+    ) {
+        let mut ps: Vec<String> = Vec::new();
+        if !mi.is_static {
+            let self_param = if mi.is_property || !mi.mutates {
+                "&self"
+            } else {
+                "&mut self"
+            };
+            ps.push(self_param.to_string());
+        }
+        for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
+            if Some(i) == mi.def.vararg {
+                ps.push(format!("mut {}: Vec<{}>", n, t.rust()));
+            } else if Some(i) == mi.def.varkw {
+                ps.push(format!("mut {}: HashMap<String, {}>", n, t.rust()));
+            } else {
+                ps.push(format!("mut {}: {}", n, t.rust()));
+            }
+        }
+        let msg = format!(
+            "NotImplementedError: qantara could not translate function {}.{}: {}",
+            struct_class, emit_name, reason
+        );
+        self.line(&format!(
+            "fn {}({}) -> {} {{",
+            emit_name,
+            ps.join(", "),
+            mi.ret.rust()
+        ));
+        self.indent += 1;
+        self.line(&format!("panic!(\"{}\");", escape_str_lit(&msg)));
+        self.indent -= 1;
+        self.line("}");
     }
 }

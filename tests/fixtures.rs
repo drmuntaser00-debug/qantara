@@ -354,3 +354,61 @@ fn rejects_v10_out_of_scope() {
         e5
     );
 }
+
+
+#[test]
+fn raw_rust_escape_hatch_compiles_and_runs_like_python() {
+    let src = "# qantara: rust-fn\ndef half(x):\n    return x // 2\n\n# qantara: raw-rust begin\nfn half(x: i64) -> i64 {\n    x / 2\n}\n# qantara: raw-rust end\n\ndef triple(x):\n    return x * 3\n\nfor n in [4, 6, 10]:\n    print(half(n) + triple(n))\n";
+    let rust = qantara::convert(src).expect("raw-rust source converts");
+    assert!(
+        rust.contains("fn half(x: i64) -> i64 {\n    x / 2\n}"),
+        "raw block missing:\n{}",
+        rust
+    );
+    let tmp = std::env::temp_dir().join(format!("qantara_raw_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let bin = rustc_build("raw_rust_escape", &tmp, &rust);
+    let out = Command::new(&bin).output().unwrap();
+    assert!(
+        out.status.success(),
+        "raw-rust binary failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "14\n21\n35\n",
+        "raw-rust output differs from python output"
+    );
+}
+
+#[test]
+fn lenient_stub_output_compiles_and_panics_at_runtime() {
+    let src = "def add(a, b):\n    return a + b\n\ndef broken(x):\n    x = 1\n    x = \"two\"\n    return x\n\nprint(add(2, 3))\n";
+    let mut opts = qantara::Options::new();
+    opts.lenient = true;
+    let rust = qantara::convert_file_opts(src, Path::new("main.py"), &opts)
+        .expect("lenient conversion succeeds");
+    let tmp = std::env::temp_dir().join(format!("qantara_lenient_{}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let bin = rustc_build("lenient_stub", &tmp, &rust);
+    let out = Command::new(&bin).output().unwrap();
+    assert!(
+        out.status.success(),
+        "lenient binary failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "5");
+
+    let src2 = "def broken():\n    x = 1\n    x = \"two\"\n    return x\nprint(broken())\n";
+    let rust2 = qantara::convert_file_opts(src2, Path::new("main.py"), &opts)
+        .expect("lenient conversion succeeds for the panic case");
+    let bin2 = rustc_build("lenient_panic", &tmp, &rust2);
+    let out2 = Command::new(&bin2).output().unwrap();
+    assert!(!out2.status.success(), "stub should panic at runtime");
+    let err2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(
+        err2.contains("NotImplementedError: qantara could not translate function broken"),
+        "panic message missing: {}",
+        err2
+    );
+}

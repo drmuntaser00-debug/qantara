@@ -12,6 +12,7 @@ pub mod multierror;
 pub mod parser;
 pub mod project;
 pub mod project_v2;
+pub mod raw;
 pub mod stdlib2;
 pub mod symtab;
 pub mod types;
@@ -32,6 +33,9 @@ pub struct Options {
     pub optimize: bool,
     /// Maximum number of diagnostics reported per file (default 20).
     pub max_errors: usize,
+    /// Lenient mode: emit a panicking stub for functions/methods that fail
+    /// translation and print a warning (E010) instead of refusing the file.
+    pub lenient: bool,
 }
 
 impl Options {
@@ -48,12 +52,16 @@ impl Options {
             .ok()
             .map(|v| v == "1" || v == "true")
             .unwrap_or(false);
+        let lenient = std::env::var("QANTARA_LENIENT")
+            .map(|v| v == "1" || v == "true")
+            .unwrap_or(false);
         Options {
             jobs: default_jobs,
             cache_dir,
             cache_stats,
             optimize: true,
             max_errors: 20,
+            lenient,
         }
     }
 }
@@ -106,6 +114,15 @@ pub fn convert_file_opts(
     path: &Path,
     opts: &Options,
 ) -> Result<String, Vec<String>> {
-    let stmts = project_v2::convert_project_opts(source, path, opts)?;
-    codegen::generate_collect(&stmts, opts.optimize, opts.max_errors)
+    let raw = raw::extract(source).map_err(|e| vec![e])?;
+    let stmts = project_v2::convert_project_opts(&raw.source, path, opts)?;
+    codegen::generate_collect_full(
+        &stmts,
+        opts.optimize,
+        opts.max_errors,
+        opts.lenient,
+        &raw.blocks,
+        &raw.rust_fns,
+        &path.display().to_string(),
+    )
 }

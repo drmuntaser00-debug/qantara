@@ -434,3 +434,50 @@ AGPL-3.0 (راجع ملف LICENSE).
 - `**kwargs` بيتحول لـ`HashMap<String, T>` بنوع موحّد (نص افتراضيًا أو النوع الموحّد من مواضع النداء) ورفض واضح للأنواع المختلطة
 - أنماط `match/case`: `None`، `[a, b]` و`(x, y)`، وأنماط الكلاسات `Point(x=0, y=0)`
 - `assert cond, "رسالة"` (AssertionError قابل للاصطياف برسالة) و`raise MyError` بدون رسالة
+
+## بدل الرفض: الوضع المتسامح والـescape hatch
+
+قنطرة لسه صارمة افتراضيًا: أي حاجة مش مدعومة بتوقف الملف برسالة واضحة. من v0.22 فيه بديلين لما تكون عايز تكمل رغم كده:
+
+### 1) الوضع المتسامح `--lenient`
+
+شغّل `qantara --lenient file.py` أو صدّر `QANTARA_LENIENT=1`. لو جسم دالة أو ميثود فشل (نوع متغير بيتغير، عملية غير مدعومة، ...) قنطرة:
+
+- تكمل باقي الملف؛
+- تطلع للدالة stub بـ Rust يرمي خطأ واضح وقت التشغيل: `panic!("NotImplementedError: qantara could not translate function <name>: <reason>")`؛
+- تطبع تحذير على stderr بصيغة `<file>: warning[E010]: ...` وتخرج بكود 0 لو الباقي اترجم صح.
+
+مثال:
+
+    def add(a, b):
+        return a + b
+
+    def broken(x):
+        x = 1
+        x = "two"
+        return x
+
+    print(add(2, 3))
+
+`qantara --lenient example.py` بيطلع `add` عادي و`broken` كـ stub، والبرنامج يطبع 5.
+
+### 2) حقن Rust يدوي (escape hatch)
+
+- بلوك بين `# qantara: raw-rust begin` و `# qantara: raw-rust end` بيتنسخ حرفيًا في الـ Rust المولّد عند مستوى الموديول (بعد الـ helpers وقبل `fn main`).
+- حط `# qantara: rust-fn` على السطر اللي قبل `def` فأي دالة كده قنطرة تفحص توقيعها للنداءات بس ما تولّدش جسمها؛ اكتب نسختها بـ Rust في البلوك وبنفس الاسم.
+
+مثال:
+
+    # qantara: rust-fn
+    def half(x):
+        return x // 2
+
+    # qantara: raw-rust begin
+    fn half(x: i64) -> i64 {
+        x / 2
+    }
+    # qantara: raw-rust end
+
+    print(half(10))
+
+الـ Rust المولّد فيه `fn half(...)` اللي كتبتها وتحتها دوال بايثون التانية، والاتنين بيطبعوا 5.

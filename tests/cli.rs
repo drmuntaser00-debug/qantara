@@ -529,3 +529,80 @@ fn parser_errors_have_column_info() {
     );
     assert!(!text.contains('\x1b'), "no ANSI codes in piped JSON output: {}", text);
 }
+
+
+#[test]
+fn lenient_mode_stubs_unsupported_function_and_warns() {
+    let src = "def add(a, b):\n    return a + b\n\ndef broken(x):\n    x = 1\n    x = \"two\"\n    return x\n\nprint(add(2, 3))\n";
+    let strict = run_qantara(&["-"], src);
+    assert!(!strict.status.success(), "strict mode should refuse the file");
+    let out = run_qantara(&["--lenient", "-"], src);
+    assert!(
+        out.status.success(),
+        "lenient mode should succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rust = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        rust.contains("NotImplementedError: qantara could not translate function broken"),
+        "panic stub message missing: {}",
+        rust
+    );
+    assert!(rust.contains("fn broken("), "stub signature missing: {}", rust);
+    assert!(rust.contains("fn add("), "good function missing: {}", rust);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("warning[E010]"), "warning code missing: {}", err);
+    assert!(err.contains("broken"), "warning should name the function: {}", err);
+}
+
+#[test]
+fn lenient_mode_env_var_enables_stubs() {
+    let src = "def broken(x):\n    x = 1\n    x = \"two\"\n    return x\nprint(1)\n";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qantara"))
+        .arg("-")
+        .env("QANTARA_LENIENT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        stdin.write_all(src.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "QANTARA_LENIENT=1 should succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rust = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        rust.contains("NotImplementedError: qantara could not translate function broken"),
+        "stub missing: {}",
+        rust
+    );
+}
+
+#[test]
+fn raw_rust_block_is_copied_and_rust_fn_is_skipped() {
+    let src = "# qantara: rust-fn\ndef half(x):\n    return x // 2\n\n# qantara: raw-rust begin\nfn half(x: i64) -> i64 {\n    x / 2\n}\n# qantara: raw-rust end\n\nprint(half(10))\n";
+    let out = run_qantara(&["-"], src);
+    assert!(
+        out.status.success(),
+        "raw-rust program should convert: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rust = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        rust.contains("fn half(x: i64) -> i64 {\n    x / 2\n}"),
+        "raw rust block not copied verbatim: {}",
+        rust
+    );
+    assert_eq!(
+        rust.matches("fn half(").count(),
+        1,
+        "the Python def marked rust-fn should not be emitted: {}",
+        rust
+    );
+}

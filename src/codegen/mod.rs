@@ -46,6 +46,8 @@ pub(crate) struct Gen {
     pub(crate) optimize: bool,
     pub(crate) errors: Vec<String>,
     pub(crate) max_errors: usize,
+    pub(crate) lenient: bool,
+    pub(crate) warnings: Vec<String>,
 }
 
 pub(crate) fn stmt_has_try(s: &Stmt) -> bool {
@@ -151,6 +153,21 @@ pub fn generate_collect(
     optimize: bool,
     max_errors: usize,
 ) -> Result<String, Vec<String>> {
+    generate_collect_full(stmts, optimize, max_errors, false, &[], &[], "main.py")
+}
+
+/// Full codegen entry point used by `convert_file_opts`: adds lenient-stub
+/// mode, verbatim raw-rust blocks and functions marked `# qantara: rust-fn`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_collect_full(
+    stmts: &[Stmt],
+    optimize: bool,
+    max_errors: usize,
+    lenient: bool,
+    raw_blocks: &[String],
+    rust_fns: &[String],
+    label: &str,
+) -> Result<String, Vec<String>> {
     let max_errors = max_errors.max(1);
     let hoisted = match crate::hoist::hoist_local_functions(stmts) {
         Ok(v) => v,
@@ -184,6 +201,8 @@ pub fn generate_collect(
         optimize,
         errors: Vec::new(),
         max_errors,
+        lenient,
+        warnings: Vec::new(),
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -214,6 +233,15 @@ pub fn generate_collect(
         }
     }
     for s in stmts {
+        if let Stmt::FuncDef { name, .. } = s {
+            if rust_fns.iter().any(|n| n == name) {
+                continue;
+            }
+            if g.lenient {
+                g.lenient_top_func(s);
+                continue;
+            }
+        }
         if g.errors.len() >= g.max_errors {
             break;
         }
@@ -245,6 +273,31 @@ pub fn generate_collect(
     }
     g.out.push_str("}\n");
     let body = std::mem::take(&mut g.out);
+    if lenient {
+        for w in &g.warnings {
+            eprintln!("{}: warning[E010]: {}", label, w);
+        }
+    }
+    let body = {
+        let mut b = body;
+        if !raw_blocks.is_empty() {
+            let main_pos = match b.find("\nfn main() {") {
+                Some(i) => i + 1,
+                None if b.starts_with("fn main() {") => 0,
+                None => b.len(),
+            };
+            let mut combined = String::new();
+            combined.push_str(&b[..main_pos]);
+            for blk in raw_blocks {
+                combined.push_str("// raw-rust block (from '# qantara: raw-rust')\n");
+                combined.push_str(blk);
+                combined.push('\n');
+            }
+            combined.push_str(&b[main_pos..]);
+            b = combined;
+        }
+        b
+    };
     let extra_req = runtime2::extra_requirements(&body);
     let mut scan_body = body.clone();
     scan_body.push_str(&extra_req);
