@@ -1,0 +1,98 @@
+diff --git a/src/ast.rs b/src/ast.rs
+--- a/src/ast.rs
++++ b/src/ast.rs
+@@ -135,6 +135,7 @@
+         body: Vec<Stmt>,
+         is_static: bool,
+         is_property: bool,
++        is_lru_cache: bool,
+     },
+     ClassDef {
+         name: String,
+diff --git a/src/cache.rs b/src/cache.rs
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@ -255,13 +255,14 @@
+             ("iter", enc_expr(iter)),
+             ("body", Json::Arr(body.iter().map(enc_stmt).collect())),
+         ]),
+-        Stmt::FuncDef { name, params, body, is_static, is_property } => obj(vec![
++        Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => obj(vec![
+             ("k", s("func_def")),
+             ("name", s(name)),
+             ("params", Json::Arr(params.iter().map(enc_param).collect())),
+             ("body", Json::Arr(body.iter().map(enc_stmt).collect())),
+             ("is_static", Json::Bool(*is_static)),
+             ("is_property", Json::Bool(*is_property)),
++            ("is_lru_cache", Json::Bool(*is_lru_cache)),
+         ]),
+         Stmt::ClassDef { name, base, body, is_dataclass } => obj(vec![
+             ("k", s("class_def")),
+@@ -507,6 +508,14 @@
+         .ok_or_else(|| format!("field '{}' is not a bool", k))
+ }
+ 
++fn gopt_bool(v: &Json, k: &str) -> R<Option<bool>> {
++    match v.get(k) {
++        None => Ok(None),
++        Some(Json::Bool(b)) => Ok(Some(*b)),
++        Some(_) => Err(format!("field '{}' is not a bool", k)),
++    }
++}
++
+ fn garr<'a>(v: &'a Json, k: &str) -> R<&'a [Json]> {
+     match get(v, k)? {
+         Json::Arr(items) => Ok(items.as_slice()),
+@@ -735,6 +744,7 @@
+                 body: dec_stmts_from(garr(v, "body")?)?,
+                 is_static: gbool(v, "is_static")?,
+                 is_property: gbool(v, "is_property")?,
++                is_lru_cache: gopt_bool(v, "is_lru_cache").unwrap_or(false),
+             }
+         }
+         "class_def" => Stmt::ClassDef {
+diff --git a/src/hoist.rs b/src/hoist.rs
+--- a/src/hoist.rs
++++ b/src/hoist.rs
+@@ -88,7 +88,7 @@
+     let mut kept: Vec<Stmt> = Vec::new();
+     let mut lifted: Vec<Stmt> = Vec::new();
+     for s in body {
+-        if let Stmt::FuncDef { name, params, body: fbody, is_static, is_property } = s {
++        if let Stmt::FuncDef { name, params, body: fbody, is_static, is_property, is_lru_cache } = s {
+             if *is_static || *is_property {
+                 return Err(format!("local function '{}' cannot use @staticmethod or @property", name));
+             }
+@@ -101,7 +101,7 @@
+             names.push(name.clone());
+             let (inner, mut deeper) = lift_body(fbody, name, names)?;
+             lifted.append(&mut deeper);
+-            lifted.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: inner, is_static: false, is_property: false });
++            lifted.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: inner, is_static: false, is_property: false, is_lru_cache: *is_lru_cache });
+         } else {
+             kept.push(s.clone());
+         }
+@@ -121,19 +121,19 @@
+     let mut lifted: Vec<Stmt> = Vec::new();
+     for s in stmts {
+         match s {
+-            Stmt::FuncDef { name, params, body, is_static, is_property } => {
++            Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => {
+                 let (b2, mut l2) = lift_body(body, name, &mut names)?;
+                 lifted.append(&mut l2);
+-                out.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property });
++                out.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property, is_lru_cache: *is_lru_cache });
+             }
+             Stmt::ClassDef { name, base, body, is_dataclass } => {
+                 let mut nb: Vec<Stmt> = Vec::new();
+                 for st in body {
+                     match st {
+-                        Stmt::FuncDef { name: mname, params, body: mbody, is_static, is_property } => {
++                        Stmt::FuncDef { name: mname, params, body: mbody, is_static, is_lru_cache, is_property } => {
+                             let (b2, mut l2) = lift_body(mbody, &format!("{}.{}", name, mname), &mut names)?;
+                             lifted.append(&mut l2);
+-                            nb.push(Stmt::FuncDef { name: mname.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property });
++                            nb.push(Stmt::FuncDef { name: mname.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property, is_lru_cache: *is_lru_cache });
+                         }
+                         other => nb.push(other.clone()),
+                     }
