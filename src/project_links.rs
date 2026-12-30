@@ -765,7 +765,19 @@ fn replace_call_token(s: &str, token: &str, repl: &str) -> String {
             };
             let after = i + tlen;
             let next_ok = after < bytes.len() && bytes[after] == b'(';
-            if prev_ok && next_ok {
+            let prev_is_fn = {
+                let before = &bytes[..i];
+                let mut k = before.len();
+                while k > 0 && (before[k - 1] == b' ' || before[k - 1] == b'\t') {
+                    k -= 1;
+                }
+                let end = k;
+                while k > 0 && is_ident_byte(before[k - 1]) {
+                    k -= 1;
+                }
+                &before[k..end] == b"fn"
+            };
+            if prev_ok && next_ok && !prev_is_fn {
                 out.push_str(repl);
                 i = after;
                 continue;

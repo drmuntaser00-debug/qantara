@@ -363,7 +363,7 @@ fn project_mode_sanitizes_and_dedupes_module_names() {
     assert!(out.join("src/py/m_2fast.rs").is_file());
     let main_rs = fs::read_to_string(out.join("src/main.rs")).unwrap();
     assert!(
-        main_rs.contains("No module has an entry point"),
+        main_rs.contains("py::data_tools::__qantara_entry();"),
         "{}",
         main_rs
     );
