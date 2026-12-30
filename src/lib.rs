@@ -2,6 +2,7 @@ pub mod ast;
 pub mod cache;
 pub mod codegen;
 pub mod diag;
+pub mod go;
 pub mod hoist;
 pub mod http;
 pub mod ir;
@@ -98,6 +99,16 @@ pub fn check_ts(source: &str) -> Result<(), String> {
     js::check_ts(source)
 }
 
+/// Translate Go source (declared subset) to standalone Rust source.
+pub fn convert_go(source: &str) -> Result<String, String> {
+    go::convert(source)
+}
+
+/// Validate Go syntax only (lexer + parser); nothing is generated.
+pub fn check_go(source: &str) -> Result<(), String> {
+    go::check(source)
+}
+
 /// Validate syntax only (lexer + parser); nothing is generated.
 pub fn check(source: &str) -> Result<(), String> {
     let (toks, lines) = lexer::tokenize_with_lines(source)?;
@@ -140,6 +151,9 @@ pub fn convert_file_opts(
     }
     if crate::js::is_ts_path(path) {
         return crate::js::convert_ts_opts(source, &path.display().to_string());
+    }
+    if crate::go::is_go_path(path) {
+        return crate::go::convert_opts(source, &path.display().to_string());
     }
     let raw = raw::extract(source).map_err(|e| vec![e])?;
     let stmts = project_v2::convert_project_opts(&raw.source, path, opts)?;
