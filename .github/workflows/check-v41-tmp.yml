@@ -29,22 +29,23 @@ jobs:
           PY
       - name: HTTPie cargo build and help
         run: |
-          set -e
           cd /tmp/httpie_out
           cargo build > /tmp/httpie_cargo.log 2>&1
-          echo HTTPIE_CARGO_BUILD_OK
+          RC=$?
+          echo HTTPIE_CARGO_BUILD_RC=$RC
+          if [ $RC -ne 0 ]; then tail -80 /tmp/httpie_cargo.log; fi
           BIN=$(find target/debug -maxdepth 1 -type f -executable | head -1)
           echo HTTPIE_BIN=$BIN
-          set +e
-          $BIN --help > /tmp/httpie_help.txt 2>/tmp/httpie_help_err.txt
-          echo HTTPIE_HELP_EXIT=$?
-          head -30 /tmp/httpie_help.txt
-          head -10 /tmp/httpie_help_err.txt
+          if [ -n "$BIN" ]; then
+            $BIN --help > /tmp/httpie_help.txt 2>/tmp/httpie_help_err.txt
+            echo HTTPIE_HELP_EXIT=$?
+            head -30 /tmp/httpie_help.txt
+            head -10 /tmp/httpie_help_err.txt
+          fi
       - name: HTTPie verify main and stub scan
+        if: always()
         run: |
-          set +e
           cd /tmp/httpie
-          /workspace/nonexistent 2>/dev/null || true
           /home/runner/work/qantara/qantara/target/release/qantara verify httpie/__main__.py > /tmp/httpie_verify.json 2>/tmp/httpie_verify.err
           echo HTTPIE_VERIFY_EXIT=$?
           cat /tmp/httpie_verify.json
@@ -54,8 +55,8 @@ jobs:
           echo HTTPIE_MAIN_RS=$MAIN_RS
           if [ -n "$MAIN_RS" ]; then grep -c 'NotImplementedError' "$MAIN_RS" || true; grep -n 'fn main__py\|__qantara_entry\|NotImplementedError' "$MAIN_RS" | head -10; fi
       - name: TheAlgorithms convert
+        if: always()
         run: |
-          set -e
           mkdir -p /tmp/algo
           curl -sL https://codeload.github.com/TheAlgorithms/Python/tar.gz/refs/heads/master | tar xz -C /tmp/algo --strip-components=1
           ./target/release/qantara build /tmp/algo -o /tmp/algo_out --lenient > /tmp/algo_build.log 2>&1 || true
