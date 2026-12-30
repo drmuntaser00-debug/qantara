@@ -11,7 +11,11 @@ def wr(p, s):
 pl = rd("src/project_links.rs")
 if "pub fn plan_go" not in pl:
     pl = pl + rd(".q36/go_ext.rs")
-    wr("src/project_links.rs", pl)
+pl = pl.replace(
+    "if inp.rust.is_none() || infos[idx].pkg.is_empty() {",
+    "if infos[idx].pkg.is_empty() {",
+)
+wr("src/project_links.rs", pl)
 
 pm = rd("src/project_mode.rs")
 anchor = "    // Write modules, per-language mod.rs files and collect entry calls.\n"
