@@ -1018,20 +1018,25 @@ impl Gen {
             let fields = self.class_fields.get(&id).cloned().unwrap_or_default();
             for (fname, fexpr) in fields {
                 let v = self.emit_expr(&fexpr);
+                let fid = self.new_tmp();
+                let fv = format!("__fv{}", fid);
+                self.line(&format!("let {} = {};", fv, v));
                 self.line(&format!(
                     "js_set_member(&mut __v_this, &JsVal::Str({}.to_string()), {});",
                     rust_string(&fname),
-                    v
+                    fv
                 ));
             }
             let attached = self.class_attached.get(&id).cloned().unwrap_or_default();
             for (mname, mid) in attached {
                 let env = self.env_expr(mid);
+                let mid_tmp = self.new_tmp();
+                let mv = format!("__mf{}", mid_tmp);
+                self.line(&format!("let {} = __make_fn({}, {});", mv, mid, env));
                 self.line(&format!(
-                    "js_set_member(&mut __v_this, &JsVal::Str({}.to_string()), __make_fn({}, {}));",
+                    "js_set_member(&mut __v_this, &JsVal::Str({}.to_string()), {});",
                     rust_string(&mname),
-                    mid,
-                    env
+                    mv
                 ));
             }
         }
