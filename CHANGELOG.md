@@ -1,5 +1,17 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.33.0 (2026-12-30) — Python: إصلاحات من الاختبار الحقيقي على ehsan-social
+
+- **نتيجة الاختبار الحقيقي**: 317/437 ملف اتحوّلوا في الوضع المتسامح (كان 2/366 في v0.32.0 و160 بعد أول دفعة إصلاحات) — 69 متخطى و51 خطأ متبقي؛ الأسباب الأولى: `**kwargs`/`*args` في الاستدعاءات، `__enter__`/`__exit__`، `__init__` معقّد، وافتراضيات حقول dataclass.
+- **إصلاحات Python**:
+  - إسناد tuple/chained وتفكيكه، ومتعدد الاستيراد، والاستيراد النسبي (`from .x import y`، `from ..pkg.mod import z`)، و`from __future__` (تجاهل)، و`from mod import *`.
+  - f-strings بنصوص 3.12 (`f"{d["k"]}"`)، `!r/!s/!a`، مواصفات التنسيق، وتجاور النصوص.
+  - ternary، comprehensions (list/dict/set/genexp مع tuple vars)، `@classmethod`، ديكوريتورز غير معروفة كـno-op في lenient، `with` عام كـassignment مع تحذير.
+  - `raise ... from ...`، `yield` عارية، `lambda` بافتراضيات/`*`/`**`، `*args`/`**kwargs` splats، `<<`/`>>`، مقارنات متسلسلة، أرقام `_`/hex/oct/bin/أس، `;` و`global` (lenient).
+  - lenient: تنظيف الافتراضيات غير البسيطة، تخطي الدوال المكررة والـclasses الفاشلة، `math.inf`/`math.nan`، وأسماء Rust المحجوزة آمنة في المخرجات (`loop` → `r#loop`، المعاملات المفتاحية → `_q`)، وclone عناصر الـtuple من نوع `String`.
+- **v0.32.1 مضمّن**: هروب `{}` في رسائل stubs للـlenient عشان `cargo build` ينجح.
+- **اختبارات**: `fixtures/94_v033_syntax.py` مع golden، و`tests/v033.rs` (يشمل مشروع نسبي في `tests/v033_pkg/`)، وتحديث README وCargo.toml/Cargo.lock إلى 0.33.0.
+
 ## v0.32.1 (2026-12-30) — إصلاح بناء crate في الوضع المتسامح مع رسائل فيها أقواس
 
 - **إصلاح stub الـlenient**: رسالة الـpanic كانت بتتكتب حرفيًا جوه `panic!("...")`، وأي `{` أو `}` في سبب الفشل (زي `f-string: missing '}'`) كانت تكسر `cargo build` للـcrate كله. دلوقتي الـstub بيستخدم `panic!("{}", "...")` — للدالة/الميثود (`src/codegen/func.rs`) وللملف في وضع المشروع (`src/project_mode.rs`).

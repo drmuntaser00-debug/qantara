@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.32.1. فيه **ثلاث واجهات أمامية**:
+نسخة v0.33.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
@@ -31,7 +31,7 @@
 | **`src/repair.rs`** | **الإصلاح بالـAI (v0.32.0)**: بناء JSON الـrepair hook، تشغيل `--repair-cmd`/`--repair-rounds`، وأدوات MCP |
 | `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo و`tests/project.rs` لوضع المشروع |
 | `fixtures_go/` | fixtures للـGo (16) |
-| `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (93) وللـJavaScript (22) وللـTypeScript (10) |
+| `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (94) وللـJavaScript (22) وللـTypeScript (10) |
 
 ## الواجهة الثالثة: Go
 
@@ -343,6 +343,20 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.33.0
+
+- **إصلاحات الواجهة الأمامية لـPython من اختبار حقيقي على `ehsan-social`** (317/437 ملف اتحوّلوا في الوضع المتسامح، بدل 2/366 في v0.32.0):
+  - إسناد الـtuple والـchained (`a, b = ...`، `self.x, self.y = ...`، `out["k"] = ...`، `a = b = 0`)، ومتعدد الاستيراد (`import math, sys`).
+  - `from .x import y` و`from ..pkg.mod import z` و`from __future__ import ...` (تجاهل) و`from mod import *`.
+  - نصوص 3.12 المتداخلة الأقواس في الـf-strings (`f"{d["k"]}"`) و`!r`/`!s`/`!a` ومواصفات التنسيق وتجميع النصوص المتجاورة.
+  - التعبير الشرطي (`a if c else b`)، والـcomprehensions للقوائم والقواميس والمجموعات ومولّدات التعبيرات (مع تفكيك tuple في متغيرات الحلقة).
+  - `@classmethod` و`@staticmethod`/`@property`، وتجاهل الديكوريتورز غير المعروفة في الوضع المتسامح، و`with` العام بيتحوّل لـ`let x = expr` مع تحذير.
+  - `raise ... from ...`، و`yield` من غير قيمة، و`lambda` بافتراضيات و`*`/`**`، و`*args`/`**kwargs` في الاستدعاءات والقوائم والـtuples، وعمليات الإزاحة `<<`/`>>`، والمقارنات المتسلسلة (`a < b < c`).
+  - أرقام بـ`_` و`0x`/`0o`/`0b` وأس عشري، و`;` كفاصل جمل، و`global` مقبول في lenient.
+  - في الوضع المتسامح: تنظيف الافتراضيات غير البسيطة، وتخطي الدوال المحلية المكررة والـclasses اللي فشلت، ودعم `math.inf`/`math.nan`، وتجنب أسماء Rust المحجوزة في الكود المولّد (بـ`r#...` أو لاحقة `_q`).
+  - **إصلاح v0.32.1 مضمّن**: هروب الأقواس `{}` في رسائل stubs عشان `cargo build` للـcrate المولّد ما يفشلش بسبب `invalid format string`.
+- **اختبارات**: fixture جديد `94_v033_syntax`، و`tests/v033.rs` (نطاق v0.33 بما فيه استيراد نسبي متعدد الملفات)، وتحديث `tests/golden/INDEX.md` وREADME وCHANGELOG وCargo.toml/Cargo.lock إلى 0.33.0.
 
 ## ما الجديد في v0.32.1
 
