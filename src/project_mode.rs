@@ -661,6 +661,56 @@ pub fn build_project(
         }
     }
 
+    // Go: link functions across files of the same package (v0.36.0).
+    {
+        let go_idx: Vec<usize> = (0..jobs.len())
+            .filter(|&i| jobs[i].lang == Lang::Go)
+            .collect();
+        let inputs: Vec<crate::project_links::GoFileInput> = go_idx
+            .iter()
+            .map(|&i| crate::project_links::GoFileInput {
+                rel: jobs[i].rel.clone(),
+                full: jobs[i].full.clone(),
+                source: jobs[i].source.clone(),
+                rust: jobs[i].rust.clone(),
+            })
+            .collect();
+        let plans = crate::project_links::plan_go(&inputs);
+        for (k, &ji) in go_idx.iter().enumerate() {
+            let plan = &plans[k];
+            for w in &plan.warnings {
+                eprintln!("qantara project: {}", w);
+            }
+            links.extend(plan.links.iter().cloned());
+            if let Some(new_src) = &plan.new_source {
+                let mut fopts = opts.clone();
+                fopts.standalone = true;
+                match crate::convert_file_opts(new_src, &jobs[ji].abs, &fopts) {
+                    Ok(rust) => {
+                        jobs[ji].rust = Some(rust);
+                        jobs[ji].error = None;
+                    }
+                    Err(errs) => {
+                        let reason = if errs.is_empty() {
+                            "conversion failed".to_string()
+                        } else {
+                            errs.join("; ")
+                        };
+                        jobs[ji].rust = None;
+                        jobs[ji].error = Some(reason);
+                    }
+                }
+            }
+            if let Some(rust) = jobs[ji].rust.take() {
+                let rewritten = match rewrite_entry(&rust) {
+                    Some(r) => r,
+                    None => rust,
+                };
+                jobs[ji].rust = Some(crate::project_links::apply_go_plan(&rewritten, plan));
+            }
+        }
+    }
+
     // Write modules, per-language mod.rs files and collect entry calls.
     let mut lang_mods: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut by_lang: BTreeMap<&'static str, usize> = BTreeMap::new();
