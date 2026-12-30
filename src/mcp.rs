@@ -9,13 +9,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::repair;
 use crate::{check, convert_file};
 pub use crate::json::{parse_json, to_json_string, Json};
 
 pub const SERVER_NAME: &str = "qantara-mcp";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
-const PROTOCOL_INSTRUCTIONS: &str = "Qantara translates a declared subset of Python (or JavaScript / TypeScript / Go) to standalone Rust (std only). Use `convert` to translate source to Rust, `check` to validate syntax, `verify` to compile the generated Rust with rustc and compare its output with python3 (Python), node (JavaScript / stripped TypeScript) or go run (Go), or with expected_stdout, and `version` for the qantara version. Input can be a file path (`path`) or source text (`source`); the language is chosen by `lang` (py|js|ts|go) or auto-detected from a .js/.mjs/.ts/.mts/.go path or filename.";
+const PROTOCOL_INSTRUCTIONS: &str = "Qantara translates a declared subset of Python (or JavaScript / TypeScript / Go) to standalone Rust (std only). Use `convert` to translate source to Rust, `check` to validate syntax, `verify` to compile the generated Rust with rustc and compare its output with python3 (Python), node (JavaScript / stripped TypeScript) or go run (Go), or with expected_stdout, and `version` for the qantara version. Input can be a file path (`path`) or source text (`source`); the language is chosen by `lang` (py|js|ts|go) or auto-detected from a .js/.mjs/.ts/.mts/.go path or filename. When conversion fails, `repair_request` returns the JSON repair payload (source, structured errors, supported subset); rewrite the source to stay inside the subset and pass it to `try_fix`, which returns {ok, rust} or {ok, errors}.";
 
 // ---------------------------------------------------------------------------
 // JSON-RPC 2.0 / MCP
@@ -240,6 +241,26 @@ fn tool_definitions() -> Vec<Json> {
             ),
         ]),
         Json::Obj(vec![
+            ("name".to_string(), Json::Str("repair_request".to_string())),
+            (
+                "description".to_string(),
+                Json::Str(
+                    "Build a JSON repair request for an AI model: {file, language, source, errors:[{code,line,column,message,help}], supported:[...]}. Accepts path or source, filename and lang (py|js|ts|go). Rewrite the source, then pass it to try_fix.".to_string(),
+                ),
+            ),
+            ("inputSchema".to_string(), source_schema(vec![])),
+        ]),
+        Json::Obj(vec![
+            ("name".to_string(), Json::Str("try_fix".to_string())),
+            (
+                "description".to_string(),
+                Json::Str(
+                    "Convert a revised source (from an AI or a repair hook) and return JSON {ok:true, rust:\"...\"} on success, or {ok:false, errors:[{code,line,column,message,help}]} on failure.".to_string(),
+                ),
+            ),
+            ("inputSchema".to_string(), source_schema(vec![])),
+        ]),
+        Json::Obj(vec![
             ("name".to_string(), Json::Str("version".to_string())),
             (
                 "description".to_string(),
@@ -325,6 +346,50 @@ fn call_tool(name: &str, args: &Json) -> (String, bool) {
             }
         }
         "verify" => verify_tool(args),
+        "repair_request" => {
+            let (src, path_opt, filename) = match resolve_source(args) {
+                Ok(v) => v,
+                Err(e) => return (e, true),
+            };
+            let lang = lang_of(args, &path_opt, &filename);
+            let file_label = path_opt.clone().unwrap_or_else(|| filename.clone());
+            let errors = match repair::convert_source(&src, &lang, path_opt.as_deref(), &filename) {
+                Ok(_) => Vec::new(),
+                Err(es) => es,
+            };
+            let payload = repair::build_payload(&src, &file_label, &lang, &errors);
+            (payload, false)
+        }
+        "try_fix" => {
+            let (src, path_opt, filename) = match resolve_source(args) {
+                Ok(v) => v,
+                Err(e) => return (e, true),
+            };
+            let lang = lang_of(args, &path_opt, &filename);
+            let file_label = path_opt.clone().unwrap_or_else(|| filename.clone());
+            match repair::convert_source(&src, &lang, path_opt.as_deref(), &filename) {
+                Ok(rust) => {
+                    let obj = Json::Obj(vec![
+                        ("ok".to_string(), Json::Bool(true)),
+                        ("rust".to_string(), Json::Str(rust)),
+                    ]);
+                    (to_json_string(&obj), false)
+                }
+                Err(errors) => {
+                    let errs = Json::Arr(
+                        errors
+                            .iter()
+                            .map(|e| repair::diagnostic_json(e, &src, &file_label))
+                            .collect(),
+                    );
+                    let obj = Json::Obj(vec![
+                        ("ok".to_string(), Json::Bool(false)),
+                        ("errors".to_string(), errs),
+                    ]);
+                    (to_json_string(&obj), false)
+                }
+            }
+        }
         "version" => (format!("qantara {}", SERVER_VERSION), false),
         other => (format!("unknown tool: {}", other), true),
     }

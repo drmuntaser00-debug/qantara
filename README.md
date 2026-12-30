@@ -4,7 +4,7 @@
 
 ## الحالة
 
-نسخة v0.31.0. فيه **ثلاث واجهات أمامية**:
+نسخة v0.32.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
 2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
@@ -27,7 +27,8 @@
 | **`src/js/`** | **واجهة JavaScript/TypeScript**: `ast.rs`, `lexer.rs`, `parser.rs`, `codegen.rs`, `js_emit.rs` (مسح الأنواع لـJavaScript), `runtime.txt`, `mod.rs` |
 | **`src/go/`** | **واجهة Go**: `ast.rs`, `lexer.rs` (فاصلة منقوطة تلقائية), `parser.rs`/`parser2.rs`, `codegen.rs`..`codegen4.rs` (Rust بأنواع حقيقية), `v29.rs` (قيم رجوع متعددة و`error` و`defer` وتحويلات), `mod.rs` |
 | `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
-| `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version |
+| `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/repair_request/try_fix/version |
+| **`src/repair.rs`** | **الإصلاح بالـAI (v0.32.0)**: بناء JSON الـrepair hook، تشغيل `--repair-cmd`/`--repair-rounds`، وأدوات MCP |
 | `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo و`tests/project.rs` لوضع المشروع |
 | `fixtures_go/` | fixtures للـGo (16) |
 | `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (93) وللـJavaScript (22) وللـTypeScript (10) |
@@ -283,9 +284,49 @@ rustc out.rs -o out && ./out
 
 ## وضع HTTP وMCP
 
-- `qantara-mcp` خادم MCP على stdio (JSON-RPC 2.0) بأدوات: `convert` (Python/JavaScript/TypeScript/Go → Rust)، `check`، `verify` (تصريف الكود المولّد بـ`rustc` ومقارنة الناتج مع `python3` أو `node` أو `go run` أو `expected_stdout`)، و`version`. كل أداة تقبل `path` أو `source`، و`filename`، و`lang` (`py|js|ts|go`، واكتشاف تلقائي من `.js`/`.mjs`/`.ts`/`.mts`/`.go`).
+- `qantara-mcp` خادم MCP على stdio (JSON-RPC 2.0) بأدوات: `convert` (Python/JavaScript/TypeScript/Go → Rust)، `check`، `verify` (تصريف الكود المولّد بـ`rustc` ومقارنة الناتج مع `python3` أو `node` أو `go run` أو `expected_stdout`)، و`repair_request`/`try_fix` (الإصلاح بالـAI)، و`version`. كل أداة تقبل `path` أو `source`، و`filename`، و`lang` (`py|js|ts|go`، واكتشاف تلقائي من `.js`/`.mjs`/`.ts`/`.mts`/`.go`).
 - وضع HTTP بـ`--http [addr:port]` (افتراضي `127.0.0.1:8765`): `POST /mcp`، `GET /health`، فحص `Origin` (localhost فقط إلا بـ`QANTARA_MCP_ALLOW_ORIGIN`)، وتوكن اختياري `QANTARA_MCP_TOKEN` عبر `Authorization: Bearer` أو `?token=`.
 - تفاصيل التسجيل في Claude Desktop/Cursor و`docs/MCP.md`.
+
+## الإصلاح بالـAI (repair hook)
+
+قنطرة نفسها محرك حتمي وstd فقط — مفيش أي عميل AI أو TLS جوه الـbinary. بدل كده، لما التحويل يفشل تقدر تبعث التشخيصات لأي أمر خارجي (سكريبت، `claude -p`، `codex`، `ollama`...) يصلّح الكود وقنطرة تتحقق منه وتجرّب التحويل تاني:
+
+    qantara app.py --repair-cmd 'python3 ai_repair.py' --repair-rounds 2
+    QANTARA_REPAIR_CMD='python3 ai_repair.py' qantara app.py
+
+- الأمر بيشتغل بـ`sh -c <command>` (أو تنفيذ مباشر لو الأمر مفيهوش مسافات)، والـpayload بيتبعت له على stdin كـJSON:
+
+    {
+      "file": "app.py",
+      "language": "py",
+      "source": "x = 1\ny = BROKEN\nprint(y)\n",
+      "errors": [
+        { "code": "E020", "line": 2, "column": 5, "message": "unknown variable 'BROKEN'", "help": null }
+      ],
+      "supported": ["Python subset: functions ...", "control flow: ...", "..."]
+    }
+
+- الأمر يرجّع على stdout إما JSON بالشكل `{"source": "<الكود المعدّل>"}` أو الكود المعدّل خام (لازم يكون داخل النطاق المدعوم).
+- كل جولة تشخيصاتها بتتطبع على stderr؛ ولو التحويل نجح بعد الإصلاح بتظهر ملاحظة `note: source repaired by external command (N round/s)` على stderr والـRust العادي على stdout (أو يتكتب في `-o`/`--emit-dir`). الحد الافتراضي جولتين (`--repair-rounds N`). لو الأمر فشل (exit code ≠ 0) أو خرجه مش صالح، قنطرة توقف وتطبع أخطاء التحويل الأصلية.
+- مثال wrapper بموديل AI (أي CLI بيرجّع نص):
+
+    #!/usr/bin/env python3
+    # ai_repair.py: يقرا JSON الـrepair من stdin ويرجّع {"source": "..."}
+    import json, subprocess, sys
+    req = json.load(sys.stdin)
+    prompt = (
+        "Fix this %s source so it stays inside Qantara's supported subset.\n"
+        "Errors: %s\nSupported: %s\nSource:\n%s"
+        % (req["language"], json.dumps(req["errors"], ensure_ascii=False),
+           "\n".join(req["supported"]), req["source"])
+    )
+    out = subprocess.run(["claude", "-p", prompt], capture_output=True, text=True, check=True).stdout
+    print(json.dumps({"source": out.strip()}))
+
+  (بدّل `claude -p` بأي أمر تاني زي `codex exec` أو `ollama run <model>` أو سكريبت محلي.)
+
+- تدفق MCP: نادِ `repair_request` بـ`{source, filename?, lang?}` ترجع نفس الـJSON payload → الموديل يعيد كتابة الكود → نادِ `try_fix` بـ`{source: "<الكود المعدّل>", filename?, lang?}` ترجع `{"ok": true, "rust": "..."}` أو `{"ok": false, "errors": [...]}`. الأداتان شغالين على stdio والـHTTP.
 
 ## حدود التوافق
 
@@ -302,6 +343,12 @@ rustc out.rs -o out && ./out
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.32.0
+
+- **الإصلاح بالـAI (repair hook)**: `--repair-cmd <command>` (أو `QANTARA_REPAIR_CMD`) يبني JSON فيه الملف واللغة والمصدر والأخطاء المنظّمة (`{code,line,column,message,help}`) وملخص النطاق المدعوم، يبعته لـcommand خارجي على stdin، ويجرّب التحويل تاني بالكود المعدّل لحد `--repair-rounds N` (افتراضي 2). تشخيصات كل جولة تُطبع على stderr، وملاحظة الإصلاح على stderr، والـRust على stdout.
+- **MCP**: أداتان جديدتان `repair_request` و`try_fix` بنفس الـpayload (stdio وHTTP).
+- **اختبارات**: `tests/repair.rs` (سكربت إصلاح وهمي بينده python3، النجاح بعد الإصلاح، حد الجولات، فشل الأمر، خرج غير صالح، وأعلام CLI) واختبار `repair_request_and_try_fix_tools` في `tests/mcp.rs`.
 
 ## ما الجديد في v0.31.0
 

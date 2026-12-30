@@ -1,5 +1,13 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.32.0 (2026-12-30) — الإصلاح بالـAI (repair hook) عبر MCP
+
+- **`--repair-cmd <command>`** (أو `QANTARA_REPAIR_CMD`): لما التحويل يفشل، قنطرة بتبني JSON فيه `{file, language, source, errors:[{code, line, column, message, help}], supported}` وتبعته للـcommand على stdin، تشغّله بـ`sh -c` (أو تنفيذ مباشر لو مفيش مسافات)، تقرا من stdout إما `{"source": "..."}` أو كود خام، وتحاول التحويل تاني — لحد `--repair-rounds N` (افتراضي 2). تشخيصات كل جولة بتتطبع على stderr، ولو نجح الإصلاح بتطبع ملاحظة على stderr والـRust العادي على stdout؛ ولو الأمر فشل أو خرجه غلط بتوقف وتطبع أخطاء التحويل الأصلية.
+- **أدوات MCP**: `repair_request` (نفس الـJSON payload لموديل AI) و`try_fix` (يحوّل الكود المعدّل ويرجّع `{ok:true, rust}` أو `{ok:false, errors}`) — متاحين على stdio والـHTTP.
+- قنطرة نفسها لسه بدون أي عميل AI أو TLS جوه الـbinary (std فقط) — الربط الخارجي اختياري.
+- **اختبارات**: `tests/repair.rs` (سكربت إصلاح وهمي في temp dir بينده python3، نجاح بعد الإصلاح، حد الجولات، فشل الأمر، خرج JSON غلط، واختبارات أعلام CLI) + اختبار MCP جديد في `tests/mcp.rs`.
+- **توثيق**: README قسم «الإصلاح بالـAI (repair hook)» + `docs/MCP.md` + Cargo.toml/Cargo.lock 0.32.0.
+
 ## v0.31.0 (2026-12-30) — وضع المشروع: لغات مختلطة في crate واحد
 
 - **`qantara build <dir> -o <outdir>`** (و`qantara project <dir>`): يمشي على مجلد مشروع ويصنّف الملفات بالامتداد — `.py`، `.js`/`.mjs`، `.ts`/`.mts`، `.go` تتحوّل لوحدات Rust مستقلة تحت `src/<lang>/<module>.rs` بالواجهات الحالية، وأي حاجة تانية (`.dart`، `.html`، `.css`، `.java`، `.rb`، `.rs`، `.json`/`.yaml`/`.md`...) تتسجّل `skipped` بسبب واضح مش خطأ.

@@ -487,3 +487,84 @@ fn http_transport_token_auth() {
     let (status, _, _) = http_roundtrip(port, &health_req);
     assert_eq!(status, 200);
 }
+
+#[test]
+fn repair_request_and_try_fix_tools() {
+    let broken = "x = 1\\ny = nope_var\\nprint(y)\\n";
+    let fixed = "x = 1\\ny = x + 1\\nprint(y)\\n";
+    let list = r#"{"jsonrpc":"2.0","id":61,"method":"tools/list"}"#;
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":62,"method":"tools/call","params":{{"name":"repair_request","arguments":{{"source":"{}","filename":"app.py"}}}}}}"#,
+        broken
+    );
+    let try_bad = format!(
+        r#"{{"jsonrpc":"2.0","id":63,"method":"tools/call","params":{{"name":"try_fix","arguments":{{"source":"{}"}}}}}}"#,
+        broken
+    );
+    let try_good = format!(
+        r#"{{"jsonrpc":"2.0","id":64,"method":"tools/call","params":{{"name":"try_fix","arguments":{{"source":"{}"}}}}}}"#,
+        fixed
+    );
+    let replies = run_session(&[list, &req, &try_bad, &try_good]);
+    assert_eq!(replies.len(), 4);
+
+    let listed = parse_json(&replies[0]).unwrap();
+    let names: Vec<String> = match listed.get("result").and_then(|r| r.get("tools")) {
+        Some(Json::Arr(items)) => items
+            .iter()
+            .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+            .collect(),
+        other => panic!("expected tools array, got {:?}", other),
+    };
+    for tool in ["repair_request", "try_fix"] {
+        assert!(names.iter().any(|n| n == tool), "missing tool {}", tool);
+    }
+
+    let (payload_text, payload_err) = content_text(&replies[1]);
+    assert!(!payload_err, "repair_request error: {}", payload_text);
+    let payload = parse_json(&payload_text).expect("repair_request returns JSON");
+    assert_eq!(
+        payload.get("language").and_then(|x| x.as_str()),
+        Some("py")
+    );
+    assert_eq!(
+        payload.get("file").and_then(|x| x.as_str()),
+        Some("app.py")
+    );
+    assert!(payload.get("source").and_then(|x| x.as_str()).is_some());
+    match payload.get("errors") {
+        Some(Json::Arr(items)) => {
+            assert!(!items.is_empty(), "expected conversion errors");
+            for key in ["code", "line", "column", "message", "help"] {
+                assert!(items[0].get(key).is_some(), "missing error field {}", key);
+            }
+        }
+        other => panic!("expected errors array, got {:?}", other),
+    }
+    match payload.get("supported") {
+        Some(Json::Arr(items)) => assert!(!items.is_empty()),
+        other => panic!("expected supported array, got {:?}", other),
+    }
+
+    let (bad_text, bad_err) = content_text(&replies[2]);
+    assert!(!bad_err, "try_fix should return JSON, not a tool error: {}", bad_text);
+    let bad_json = parse_json(&bad_text).expect("try_fix returns JSON");
+    assert_eq!(bad_json.get("ok").and_then(|x| x.as_bool()), Some(false));
+    match bad_json.get("errors") {
+        Some(Json::Arr(items)) => {
+            assert!(!items.is_empty());
+            assert!(items[0].get("code").is_some());
+        }
+        other => panic!("expected errors array, got {:?}", other),
+    }
+
+    let (good_text, good_err) = content_text(&replies[3]);
+    assert!(!good_err, "try_fix failed: {}", good_text);
+    let good_json = parse_json(&good_text).expect("try_fix returns JSON");
+    assert_eq!(good_json.get("ok").and_then(|x| x.as_bool()), Some(true));
+    let rust = good_json
+        .get("rust")
+        .and_then(|x| x.as_str())
+        .expect("rust field");
+    assert!(rust.contains("fn main()"), "rust: {}", rust);
+}

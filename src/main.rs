@@ -35,6 +35,8 @@ fn print_help() {
     println!("    --color <auto|always|never>  ANSI colors on stderr (default: auto, only on a TTY)");
     println!("    --no-optimize  disable the IR optimizer (constant folding + dead code removal)");
     println!("    --lenient      translate what can be translated; stub functions that fail with a panic and print a warning (or QANTARA_LENIENT=1)");
+    println!("    --repair-cmd <command>  on failure, pipe a JSON repair request to an external command and retry with its revised source (or QANTARA_REPAIR_CMD)");
+    println!("    --repair-rounds N  maximum repair rounds when --repair-cmd is set (default: 2)");
     println!("    --optimize <basic|off>  choose optimizer level (default: basic)");
     println!("    -j, --jobs <N>  convert modules in parallel with N worker threads (default: cores, max 8)");
     println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or set QANTARA_CACHE)");
@@ -219,6 +221,11 @@ fn main() {
     let mut optimize = true;
     let mut lenient = false;
     let mut lang_opt: Option<String> = None;
+    let mut repair_cmd: Option<String> = env::var("QANTARA_REPAIR_CMD")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let mut repair_rounds: usize = 2;
     let mut i = 1usize;
     while i < args.len() {
         let a = &args[i];
@@ -349,6 +356,42 @@ fn main() {
             i += 2;
         } else if let Some(v) = a.strip_prefix("--lang=") {
             lang_opt = Some(v.to_string());
+            i += 1;
+        } else if a == "--repair-cmd" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --repair-cmd needs a command");
+                process::exit(2);
+            }
+            repair_cmd = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--repair-cmd=") {
+            if v.trim().is_empty() {
+                eprintln!("error: --repair-cmd needs a command");
+                process::exit(2);
+            }
+            repair_cmd = Some(v.to_string());
+            i += 1;
+        } else if a == "--repair-rounds" {
+            if i + 1 >= args.len() {
+                eprintln!("error: --repair-rounds needs a positive number");
+                process::exit(2);
+            }
+            match args[i + 1].parse::<usize>() {
+                Ok(n) if n >= 1 => repair_rounds = n,
+                _ => {
+                    eprintln!("error: --repair-rounds needs a positive number");
+                    process::exit(2);
+                }
+            }
+            i += 2;
+        } else if let Some(v) = a.strip_prefix("--repair-rounds=") {
+            match v.parse::<usize>() {
+                Ok(n) if n >= 1 => repair_rounds = n,
+                _ => {
+                    eprintln!("error: --repair-rounds needs a positive number");
+                    process::exit(2);
+                }
+            }
             i += 1;
         } else if a == "--lenient" {
             lenient = true;
@@ -494,71 +537,104 @@ fn main() {
         }
         return;
     }
-    let result = if lang == "js" {
-        let label = if path == "-" {
+    let convert_label = if lang == "js" {
+        if path == "-" {
             "main.js".to_string()
         } else {
             path.clone()
-        };
-        qantara::js::convert_opts(&src, &label)
+        }
     } else if lang == "ts" {
-        let label = if path == "-" {
+        if path == "-" {
             "main.ts".to_string()
         } else {
             path.clone()
-        };
-        qantara::js::convert_ts_opts(&src, &label)
+        }
     } else if lang == "go" {
-        let label = if path == "-" {
+        if path == "-" {
             "main.go".to_string()
         } else {
             path.clone()
-        };
-        qantara::go::convert_opts(&src, &label)
-    } else if path == "-" {
-        qantara::convert_file_opts(&src, Path::new("main.py"), &opts)
-    } else {
-        qantara::convert_file_opts(&src, Path::new(&path), &opts)
-    };
-    match result {
-        Ok(code) => {
-            if let Some(dir) = emit_dir {
-                let root = Path::new(&dir);
-                let src_dir = root.join("src");
-                if let Err(e) = fs::create_dir_all(&src_dir) {
-                    eprintln!("cannot create {}: {}", src_dir.display(), e);
-                    process::exit(1);
-                }
-                let cargo = "[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
-                if let Err(e) = fs::write(root.join("Cargo.toml"), cargo) {
-                    eprintln!("cannot write Cargo.toml: {}", e);
-                    process::exit(1);
-                }
-                if let Err(e) = fs::write(root.join("src").join("main.rs"), code) {
-                    eprintln!("cannot write src/main.rs: {}", e);
-                    process::exit(1);
-                }
-                return;
-            }
-            match out_path {
-                Some(p) => {
-                    if Path::new(&p).is_dir() {
-                        eprintln!(
-                            "error: -o expects a .rs file, not a directory: qantara merges everything into one Rust file"
-                        );
-                        process::exit(2);
-                    }
-                    if let Err(e) = fs::write(&p, code) {
-                        eprintln!("cannot write {}: {}", p, e);
-                        process::exit(1);
-                    }
-                }
-                None => print!("{}", code),
-            }
         }
-        Err(errs) => {
-            report_errors(&errs, &src, &file_label, json_diag, quiet, color);
+    } else if path == "-" {
+        "main.py".to_string()
+    } else {
+        path.clone()
+    };
+    let convert_once = |src_text: &str| -> Result<String, Vec<String>> {
+        if lang == "js" {
+            qantara::js::convert_opts(src_text, &convert_label)
+        } else if lang == "ts" {
+            qantara::js::convert_ts_opts(src_text, &convert_label)
+        } else if lang == "go" {
+            qantara::go::convert_opts(src_text, &convert_label)
+        } else if path == "-" {
+            qantara::convert_file_opts(src_text, Path::new("main.py"), &opts)
+        } else {
+            qantara::convert_file_opts(src_text, Path::new(&path), &opts)
+        }
+    };
+    let outcome = qantara::repair::convert_with_repair(
+        &src,
+        &file_label,
+        lang,
+        repair_cmd.as_deref(),
+        repair_rounds,
+        convert_once,
+        |current_src, errs| {
+            report_errors(errs, current_src, &file_label, json_diag, quiet, color);
+        },
+    );
+    let rounds_used = outcome.rounds_used;
+    let repair_error = outcome.repair_error;
+    let code = match outcome.rust {
+        Some(code) => {
+            if rounds_used > 0 {
+                eprintln!(
+                    "note: source repaired by external command ({} round{})",
+                    rounds_used,
+                    if rounds_used == 1 { "" } else { "s" }
+                );
+            }
+            code
+        }
+        None => {
+            if let Some(e) = &repair_error {
+                eprintln!("note: repair failed: {}", e);
+            }
             process::exit(1);
         }
+    };
+    if let Some(dir) = emit_dir {
+        let root = Path::new(&dir);
+        let src_dir = root.join("src");
+        if let Err(e) = fs::create_dir_all(&src_dir) {
+            eprintln!("cannot create {}: {}", src_dir.display(), e);
+            process::exit(1);
+        }
+        let cargo = "[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        if let Err(e) = fs::write(root.join("Cargo.toml"), cargo) {
+            eprintln!("cannot write Cargo.toml: {}", e);
+            process::exit(1);
+        }
+        if let Err(e) = fs::write(root.join("src").join("main.rs"), code) {
+            eprintln!("cannot write src/main.rs: {}", e);
+            process::exit(1);
+        }
+        return;
+    }
+    match out_path {
+        Some(p) => {
+            if Path::new(&p).is_dir() {
+                eprintln!(
+                    "error: -o expects a .rs file, not a directory: qantara merges everything into one Rust file"
+                );
+                process::exit(2);
+            }
+            if let Err(e) = fs::write(&p, code) {
+                eprintln!("cannot write {}: {}", p, e);
+                process::exit(1);
+            }
+        }
+        None => print!("{}", code),
     }
 }

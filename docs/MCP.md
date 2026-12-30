@@ -32,9 +32,13 @@ Qantara.
 | `convert` | `path` or `source` (+ optional `filename`) | Generated standalone Rust (std only). Same single-file / local-import merge rules as the CLI. |
 | `check` | `path` or `source` (+ optional `filename`) | `ok`, or an error message with the line number. |
 | `verify` | `path` or `source`, optional `expected_stdout` | Converts, compiles the generated Rust with `rustc` in a temp dir, runs it, runs the original Python with `python3` when available, and returns a compact JSON summary: `compiled`, `output_match`, `diffs`, `rust_stdout`, `python_stdout`, etc. If `rustc` or `python3` is missing the summary says so. |
+| `repair_request` | `path` or `source`, optional `filename`, `lang` | JSON repair payload: `{file, language, source, errors:[{code,line,column,message,help}], supported:[...]}` — ready to hand to an AI model. |
+| `try_fix` | `path` or `source`, optional `filename`, `lang` | Converts a revised source and returns JSON `{ok:true, rust:"..."}` or `{ok:false, errors:[{code,line,column,message,help}]}`. |
 | `version` | none | `qantara <version>`. |
 
 Tool failures are returned as `isError: true` content.
+
+Repair flow with an AI client: call `repair_request` on source that fails conversion, rewrite the source inside the returned `supported` subset, then call `try_fix` with the revised source. The CLI exposes the same payload to any external command through `--repair-cmd <command>` (or `QANTARA_REPAIR_CMD`) and `--repair-rounds N` (default 2).
 
 ## Register in Claude Desktop
 
