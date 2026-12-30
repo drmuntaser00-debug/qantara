@@ -761,10 +761,10 @@ impl Gen {
                                 ));
                             }
                             Ok(format!(
-                                "{{ let __ni = __qidx({}usize, {}); match __ni {{ {} _ => panic!(\"namedtuple index out of range\"), }} }}",
+                                "{{ let __ni = __qidx({}usize, {}); match __ni {{ {}, _ => panic!(\"namedtuple index out of range\"), }} }}",
                                 fields.len(),
                                 iv,
-                                arms.join(" ")
+                                arms.join(", ")
                             ))
                         }
                     }
