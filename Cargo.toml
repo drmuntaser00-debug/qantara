@@ -2,7 +2,7 @@
 name = "qantara"
 version = "0.34.0"
 edition = "2021"
-description = "Qantara: a Python, JavaScript, TypeScript and Go to Rust source translator and deterministic project planner (declared subset)"
+description = "Qantara: a Python, JavaScript, TypeScript and Go to Rust source translator, with a deterministic project planner (declared subset)"
 
 [lib]
 name = "qantara"
