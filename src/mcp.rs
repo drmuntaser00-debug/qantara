@@ -1062,6 +1062,9 @@ fn verify_tool(args: &Json) -> (String, bool) {
         }
     }
 
+    let needs_input = py_stderr.contains("EOFError")
+        || py_stderr.contains("input()")
+        || py_stderr.contains("prompt");
     let py_failed = has_python && py_code_opt != Some(0);
     let rust_norm = normalize_output(&rust_stdout);
     let mut output_match: Option<bool> = None;
@@ -1146,6 +1149,12 @@ fn verify_tool(args: &Json) -> (String, bool) {
         summary.push(("stub_functions".to_string(), Json::Arr(stub_names)));
     }
     summary.push(("python_failed".to_string(), Json::Bool(py_failed)));
+    if needs_input {
+        summary.push((
+            "input_required".to_string(),
+            Json::Bool(true),
+        ));
+    }
     if py_failed {
         let code_str = match py_code_opt {
             Some(c) => format!("python3 exited with code {}", c),
@@ -1156,7 +1165,32 @@ fn verify_tool(args: &Json) -> (String, bool) {
             Json::Str(format!("{}: {}", code_str, truncate_chars(py_stderr.trim(), 500))),
         ));
     }
-    let ok = compiled && stub_count == 0 && !py_failed && !matches!(output_match, Some(false));
+    let empty_run = compiled
+        && rust_stdout.trim().is_empty()
+        && py_stdout_opt
+            .as_ref()
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false)
+        && expected.is_none();
+    if empty_run {
+        summary.push(("empty_output".to_string(), Json::Bool(true)));
+        if output_match == Some(true) {
+            output_match = None;
+            summary.push((
+                "note".to_string(),
+                Json::Str(
+                    "neither python nor the Rust binary printed anything: this is a vacuous match, not a verified run (use --call with --args to invoke a function directly)"
+                        .to_string(),
+                ),
+            ));
+            output_match = None;
+        }
+    }
+    let ok = compiled
+        && stub_count == 0
+        && !py_failed
+        && !empty_run
+        && !matches!(output_match, Some(false));
     summary.push(("ok".to_string(), Json::Bool(ok)));
 
     let _ = std::fs::remove_dir_all(&dir);
