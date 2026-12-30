@@ -1,0 +1,31 @@
+name: qfix-42
+
+on:
+  push:
+    paths:
+      - '.github/workflows/qfix-42.yml'
+      - '.qapply42.py'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply
+        run: python3 .qapply42.py
+      - name: Verify version
+        run: grep -q '0.42.0' Cargo.toml
+      - name: Commit
+        run: |
+          git config user.name "Muntaser"
+          git config user.email "drmuntaser00@icloud.com"
+          git add -A
+          git rm -q --ignore-unmatch .qapply42.py .github/workflows/qfix-42.yml
+          git commit -m "v0.42.0: docs, version, tests/v042, verify input/empty-output"
+          git push
