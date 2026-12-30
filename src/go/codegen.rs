@@ -291,6 +291,11 @@ impl Codegen {
             self.out.push('(');
         }
         let mut scope: HashMap<String, Type> = HashMap::new();
+        if is_method {
+            if let Some((rname, rty)) = &f.receiver {
+                scope.insert(rname.clone(), rty.clone());
+            }
+        }
         for (i, p) in f.params.iter().enumerate() {
             if is_method || i > 0 {
                 self.out.push_str(", ");
