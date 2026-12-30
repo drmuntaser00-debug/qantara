@@ -11,6 +11,24 @@ use super::{
 
 /// محوّل AST → IR. بيقرأ بيئة الأنواع الحالية (المتغيرات والدوال والأصناف والوحدات)
 /// باش كل عقدة IR تطلع بنوعها المحلول.
+fn expr_has_splat(e: &Expr) -> bool {
+    match e {
+        Expr::Call { name, args, kwargs } => {
+            name == "__qantara_args_splat"
+                || name == "__qantara_dict_splat"
+                || args.iter().any(expr_has_splat)
+                || kwargs.iter().any(|(_, v)| expr_has_splat(v))
+        }
+        Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+            items.iter().any(expr_has_splat)
+        }
+        Expr::Dict(pairs) => pairs
+            .iter()
+            .any(|(k, v)| expr_has_splat(k) || expr_has_splat(v)),
+        _ => false,
+    }
+}
+
 pub struct Lowerer<'a> {
     pub env: &'a HashMap<String, Ty>,
     pub funcs: &'a HashMap<String, FuncSig>,
@@ -184,22 +202,25 @@ impl<'a> Lowerer<'a> {
                 cond: cond.as_ref().map(|c| Box::new(self.lower_expr(c))),
             },
             Expr::List(items) => {
-                if !matches!(&ty, Ty::List(_)) {
+                if expr_has_splat(e) || !matches!(&ty, Ty::List(_)) {
                     return self.fallback(e);
                 }
                 IrExprKind::List(items.iter().map(|it| self.lower_expr(it)).collect())
             }
             Expr::Tuple(items) => {
+                if expr_has_splat(e) {
+                    return self.fallback(e);
+                }
                 IrExprKind::Tuple(items.iter().map(|it| self.lower_expr(it)).collect())
             }
             Expr::Set(items) => {
-                if !matches!(&ty, Ty::Set(_)) {
+                if expr_has_splat(e) || !matches!(&ty, Ty::Set(_)) {
                     return self.fallback(e);
                 }
                 IrExprKind::Set(items.iter().map(|it| self.lower_expr(it)).collect())
             }
             Expr::Dict(pairs) => {
-                if !matches!(&ty, Ty::Dict(_, _)) {
+                if expr_has_splat(e) || !matches!(&ty, Ty::Dict(_, _)) {
                     return self.fallback(e);
                 }
                 IrExprKind::Dict(
