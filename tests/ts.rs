@@ -306,6 +306,6 @@ fn ts_mcp_tools_accept_ts_by_filename_or_lang() {
     let verify = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"verify","arguments":{"source":"const x: number = 21;\nconsole.log(x * 2);\n","filename":"prog.ts","expected_stdout":"42\n"}}}"#;
     let reply4 = qantara::mcp::handle_message(verify).unwrap();
     assert!(reply4.contains("\"isError\":false"), "got: {}", reply4);
-    assert!(reply4.contains("\"compiled\":true"), "got: {}", reply4);
-    assert!(reply4.contains("\"output_match\":true"), "got: {}", reply4);
+    assert!(reply4.contains("\\\"compiled\\\":true"), "got: {}", reply4);
+    assert!(reply4.contains("\\\"output_match\\\":true"), "got: {}", reply4);
 }
