@@ -1,0 +1,11 @@
+diff --git a/src/cache.rs b/src/cache.rs
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@ -734,6 +734,6 @@
+                 body: dec_stmts_from(garr(v, "body")?)?,
+                 is_static: gbool(v, "is_static")?,
+                 is_property: gbool(v, "is_property")?,
+-                is_lru_cache: gopt_bool(v, "is_lru_cache").unwrap_or(false),
++                is_lru_cache: gopt_bool(v, "is_lru_cache")?.unwrap_or(false),
+             }
+         }
