@@ -15,6 +15,10 @@ pl = pl.replace(
     "if inp.rust.is_none() || infos[idx].pkg.is_empty() {",
     "if infos[idx].pkg.is_empty() {",
 )
+pl = pl.replace(
+    "            if !go_uses_name(&inp.source, &f.name) {\n                continue;\n            }\n",
+    "",
+)
 wr("src/project_links.rs", pl)
 
 pm = rd("src/project_mode.rs")
