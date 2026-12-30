@@ -1,0 +1,14 @@
+name: v35patch
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply v0.35 patch
+        run: |
+          base64 -d .v35_patch.py.gz.b64 | gunzip > .v35_patch.py
+          rm .v35_patch.py.gz.b64
+          python3 .v35_patch.py
