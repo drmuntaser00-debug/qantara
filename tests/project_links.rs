@@ -76,7 +76,7 @@ fn python_project_links_functions_across_files() {
     write(&proj.join("a.py"), "def add(a, b):\n    return a + b\n");
     write(
         &proj.join("b.py"),
-        "from .a import add\nimport a\n\n\ndef use_add():\n    return add(10, 20)\n\n\nprint(add(2, 3))\nprint(a.add(4, 5))\nprint(use_add())\n",
+        "from .a import add\nimport a\n\n\ndef use_add():\n    return add(10, 20)\n\n\nif __name__ == \"__main__\":\n    print(add(2, 3))\n    print(a.add(4, 5))\n    print(use_add())\n",
     );
 
     let res = Command::new(bin())

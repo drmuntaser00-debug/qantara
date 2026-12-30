@@ -285,7 +285,12 @@ fn project_mode_strict_errors_and_lenient_stub() {
     let main2 = fs::read_to_string(lenient_out.join("src/main.rs")).unwrap();
     assert!(
         !main2.contains("py::bad::__qantara_entry();"),
-        "stub modules must not be called from main.rs: {}",
+        "stub module must not be run from main:\n{}",
+        main2
+    );
+    assert!(
+        main2.contains("stub module"),
+        "main should warn about stub modules:\n{}",
         main2
     );
 
@@ -363,8 +368,8 @@ fn project_mode_sanitizes_and_dedupes_module_names() {
     assert!(out.join("src/py/m_2fast.rs").is_file());
     let main_rs = fs::read_to_string(out.join("src/main.rs")).unwrap();
     assert!(
-        main_rs.contains("py::data_tools::__qantara_entry();"),
-        "{}",
+        !main_rs.contains("py::data_tools::__qantara_entry();"),
+        "files without __main__ guard are not entry points:\n{}",
         main_rs
     );
 
