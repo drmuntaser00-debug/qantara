@@ -1,4 +1,4 @@
-//! Tests for the TypeScript frontend (v0.26.0).
+//! Tests for the TypeScript frontend (v0.27.0).
 //!
 //! Every `fixtures_ts/*.ts` file is translated to Rust, compiled with rustc,
 //! run, and its stdout compared byte-for-byte with `node` running the source
@@ -143,12 +143,36 @@ fn ts_check_reports_line_and_column() {
 
 #[test]
 fn ts_convert_rejects_unsupported_features() {
-    assert!(qantara::js::convert_ts("class A { get x(): number { return 1; } }\n").is_err());
-    assert!(qantara::js::convert_ts("let f = function() { return 1; };\n").is_err());
-    assert!(qantara::js::convert_ts("let a: number = 1;\nlet b: number = a & 2;\n").is_err());
     assert!(qantara::js::convert_ts("enum E { A = foo() }\n").is_err());
+    assert!(qantara::js::convert_ts("import x from 'y';\n").is_err());
+    let err = qantara::js::convert_ts("console.log(Math.random());\n").unwrap_err();
+    assert!(err.contains("Math.random"), "got: {}", err);
     let err = qantara::js::convert_ts("console.log(unknownFn(1));\n").unwrap_err();
     assert!(err.contains("unknown function 'unknownFn'"), "got: {}", err);
+}
+
+#[test]
+fn ts_v027_supports_new_features() {
+    assert!(qantara::js::convert_ts(
+        "class A { get x(): number { return 1; } set x(v: number) { this.y = v; } }\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert_ts(
+        "let f = function(a: number): number { return a + 1; };\nconsole.log(f(1));\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert_ts(
+        "let a: number = 5;\nlet b: number = (a & 3) | (1 << 2);\nconsole.log(b, ~a);\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert_ts(
+        "const g = ({ a, b }: { a: number; b: number }, k: number = 1): number => (a + b) * k;\nconsole.log(g({ a: 1, b: 2 }));\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert_ts(
+        "const o = { a: 1 };\nconsole.log(o instanceof Array, Object.keys(o));\n"
+    )
+    .is_ok());
 }
 
 #[test]

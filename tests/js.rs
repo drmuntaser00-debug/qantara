@@ -1,4 +1,4 @@
-//! Tests for the JavaScript frontend (v0.25.0).
+//! Tests for the JavaScript frontend (v0.27.0).
 //!
 //! Every `fixtures_js/*.js` file is translated to Rust, compiled with rustc,
 //! run, and its stdout compared byte-for-byte with `node <file>`. When node
@@ -120,14 +120,51 @@ fn js_check_reports_line_and_column() {
 
 #[test]
 fn js_convert_rejects_unsupported_features() {
-    assert!(qantara::js::convert("class A { get x() { return 1; } }\n").is_err());
-    assert!(qantara::js::convert("let f = function() { return 1; };\n").is_err());
-    assert!(qantara::js::convert("let a = 1;\ntypeof a;\n").is_err());
-    assert!(qantara::js::convert("let a = 1;\nlet b = a & 2;\n").is_err());
+    assert!(qantara::js::convert("import x from 'y';\n").is_err());
+    assert!(qantara::js::convert("let x = 1;\nvoid x;\n").is_err());
+    let err = qantara::js::convert("console.log(Math.random());\n").unwrap_err();
+    assert!(err.contains("Math.random"), "got: {}", err);
+    assert!(err.contains("deterministic"), "got: {}", err);
     let err = qantara::js::convert("console.log(unknownFn(1));\n").unwrap_err();
     assert!(err.contains("unknown function 'unknownFn'"), "got: {}", err);
     assert!(err.contains("line 1:22:"), "got: {}", err);
     assert!(qantara::js::convert("let x = 1;\nlet y = x +;\n").is_err());
+}
+
+#[test]
+fn js_v027_supports_new_features() {
+    assert!(qantara::js::convert(
+        "class A { constructor() { this.x = 1; } get x2() { return this.x * 2; } set x2(v) { this.x = v; } }\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "const f = function(a) { return a + 1; };\nconsole.log(f(1));\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "let x = 1;\nconsole.log(typeof x, x instanceof Array);\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "const o = { a: 1 };\nfor (const k in o) { console.log(k); }\nlet n = 0;\ndo { n++; } while (n < 2);\nconsole.log(delete o.a);\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "console.log(5 & 3, 5 | 2, 5 ^ 1, ~5, 1 << 3, 8 >> 1, -1 >>> 0);\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "let total = 0;\nconst add = (n) => { total += n; };\nadd(2);\nconsole.log(total);\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "const f = ({ a, b } = { a: 1, b: 2 }) => a + b;\nconsole.log(f(), f({ a: 2, b: 3 }));\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "const a = [1, 2, 3];\nconsole.log(Object.keys({ a: 1 }), Array.from(a), a.splice(1, 1));\nconsole.log(Number.isInteger(2), (255).toString(16));\n"
+    )
+    .is_ok());
 }
 
 #[test]

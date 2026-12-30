@@ -18,6 +18,7 @@ const BUILTINS: &[&str] = &[
     "console",
     "Math",
     "JSON",
+    "Object",
     "Array",
     "Number",
     "String",
@@ -58,6 +59,8 @@ struct Lower {
     class_shapes: HashMap<String, ClassShape>,
     class_fields: HashMap<usize, Vec<(String, JsExpr)>>,
     class_attached: HashMap<usize, Vec<(String, usize)>>,
+    class_chains_id: HashMap<usize, Vec<String>>,
+    class_chains_name: HashMap<String, Vec<String>>,
     errors: Vec<String>,
     declared: HashSet<String>,
 }
@@ -99,6 +102,11 @@ fn collect_locals(stmts: &[JsStmt], out: &mut HashSet<String>) {
                 out.insert(name.clone());
                 collect_locals(body, out);
             }
+            JsStmt::ForIn { name, body, .. } => {
+                out.insert(name.clone());
+                collect_locals(body, out);
+            }
+            JsStmt::DoWhile { body, .. } => collect_locals(body, out),
             JsStmt::Switch { cases, .. } => {
                 for c in cases {
                     collect_locals(&c.body, out);
@@ -222,6 +230,8 @@ impl Walk {
                 ArrowBody::Expr(x) => self.expr(x, fn_ids, class_ids),
                 ArrowBody::Block(b) => self.stmts(b, fn_ids, class_ids),
             },
+            JsExpr::Func { body, .. } => self.stmts(body, fn_ids, class_ids),
+            JsExpr::Delete(inner) => self.expr(inner, fn_ids, class_ids),
             JsExpr::FnRef { id } => self.edges.push(*id),
             JsExpr::Spread(inner) => self.expr(inner, fn_ids, class_ids),
             _ => {}
@@ -287,6 +297,14 @@ impl Walk {
             JsStmt::ForOf { iter, body, .. } => {
                 self.expr(iter, fn_ids, class_ids);
                 self.stmts(body, fn_ids, class_ids);
+            }
+            JsStmt::ForIn { obj, body, .. } => {
+                self.expr(obj, fn_ids, class_ids);
+                self.stmts(body, fn_ids, class_ids);
+            }
+            JsStmt::DoWhile { body, cond } => {
+                self.stmts(body, fn_ids, class_ids);
+                self.expr(cond, fn_ids, class_ids);
             }
             JsStmt::Switch { disc, cases } => {
                 self.expr(disc, fn_ids, class_ids);
@@ -497,6 +515,15 @@ impl Lower {
                 iter: self.lower_expr(iter),
                 body: self.lower_stmts(body),
             },
+            JsStmt::ForIn { name, obj, body } => JsStmt::ForIn {
+                name: name.clone(),
+                obj: self.lower_expr(obj),
+                body: self.lower_stmts(body),
+            },
+            JsStmt::DoWhile { body, cond } => JsStmt::DoWhile {
+                body: self.lower_stmts(body),
+                cond: self.lower_expr(cond),
+            },
             JsStmt::Switch { disc, cases } => JsStmt::Switch {
                 disc: self.lower_expr(disc),
                 cases: cases
@@ -638,6 +665,24 @@ impl Lower {
                 self.defs[id] = d;
                 JsExpr::FnRef { id }
             }
+            JsExpr::Func {
+                name,
+                params,
+                rest,
+                body,
+            } => {
+                self.note_params(params, rest);
+                let id = self.new_def();
+                let lb = self.lower_stmts(body);
+                let mut d = self.defs[id].clone();
+                d.params = params.clone();
+                d.rest = rest.clone();
+                d.body = lb;
+                self.defs[id] = d;
+                let _ = name;
+                JsExpr::FnRef { id }
+            }
+            JsExpr::Delete(inner) => JsExpr::Delete(Box::new(self.lower_expr(inner))),
             JsExpr::FnRef { id } => JsExpr::FnRef { id: *id },
             JsExpr::Spread(inner) => JsExpr::Spread(Box::new(self.lower_expr(inner))),
         }
@@ -732,6 +777,7 @@ impl Lower {
                     rest: c.rest.clone(),
                     body,
                     is_static: false,
+                    accessor: Accessor::None,
                 }
             }
             None => match &shape.ctor {
@@ -742,6 +788,7 @@ impl Lower {
                     rest: None,
                     body: Vec::new(),
                     is_static: false,
+                    accessor: Accessor::None,
                 },
             },
         };
@@ -775,7 +822,12 @@ impl Lower {
             d.rest = m.rest.clone();
             d.body = lb;
             self.defs[id] = d;
-            attached.push((m.name.clone(), id));
+            let attach_name = match m.accessor {
+                Accessor::Get => format!("__qget_{}", m.name),
+                Accessor::Set => format!("__qset_{}", m.name),
+                Accessor::None => m.name.clone(),
+            };
+            attached.push((attach_name, id));
             method_ids.push(id);
         }
         self.note_params(&eff_ctor.params, &eff_ctor.rest);
@@ -793,8 +845,19 @@ impl Lower {
         self.class_ids.insert(name.to_string(), cid);
         self.class_fields.insert(cid, lowered_fields);
         self.class_attached.insert(cid, attached);
+        let mut chain: Vec<String> = vec![name.to_string()];
+        if let Some(p) = parent {
+            if let Some(pc) = self.class_chains_name.get(p) {
+                chain.extend(pc.clone());
+            }
+        }
+        self.class_chains_name.insert(name.to_string(), chain.clone());
+        self.class_chains_id.insert(cid, chain);
         let statics = shape.statics.clone();
-        let mut static_entries: Vec<ObjItem> = Vec::new();
+        let mut static_entries: Vec<ObjItem> = vec![ObjItem::Prop(
+            "__qname".to_string(),
+            JsExpr::Str(name.to_string()),
+        )];
         for m in statics.iter() {
             self.note_params(&m.params, &m.rest);
             let id = self.new_def();
@@ -831,11 +894,13 @@ struct Gen {
     class_ids: HashMap<String, usize>,
     var_names: HashSet<String>,
     free: Vec<Vec<String>>,
+    boxed: HashSet<String>,
     errors: Vec<String>,
     loop_stack: Vec<LoopKind>,
     try_depth: usize,
     class_fields: HashMap<usize, Vec<(String, JsExpr)>>,
     class_attached: HashMap<usize, Vec<(String, usize)>>,
+    class_chains: HashMap<usize, Vec<String>>,
     defs: Vec<FnDef>,
 }
 
@@ -886,6 +951,8 @@ pub fn generate(stmts: &[JsStmt], label: &str) -> Result<String, Vec<String>> {
         class_shapes: HashMap::new(),
         class_fields: HashMap::new(),
         class_attached: HashMap::new(),
+        class_chains_id: HashMap::new(),
+        class_chains_name: HashMap::new(),
         errors: Vec::new(),
         declared: HashSet::new(),
     };
@@ -893,6 +960,14 @@ pub fn generate(stmts: &[JsStmt], label: &str) -> Result<String, Vec<String>> {
     compute_free(&mut lower.defs, &lower.fn_ids, &lower.class_ids);
     let defs_len = lower.defs.len();
     let free: Vec<Vec<String>> = lower.defs.iter().map(|d| d.free.clone()).collect();
+    let mut boxed: HashSet<String> = HashSet::new();
+    for d in lower.defs.iter() {
+        for f in d.free.iter() {
+            if f != "this" {
+                boxed.insert(f.clone());
+            }
+        }
+    }
     let mut g = Gen {
         out: String::new(),
         indent: 0,
@@ -901,16 +976,18 @@ pub fn generate(stmts: &[JsStmt], label: &str) -> Result<String, Vec<String>> {
         class_ids: lower.class_ids,
         var_names: lower.declared,
         free,
+        boxed,
         errors: lower.errors,
         loop_stack: Vec::new(),
         try_depth: 0,
         class_fields: lower.class_fields,
         class_attached: lower.class_attached,
+        class_chains: lower.class_chains_id,
         defs: lower.defs,
     };
     g.emit_header(label);
     g.indent = 0;
-    g.line("fn __js_dispatch(id: usize, env: &[(String, JsVal)], args: &[JsVal]) -> JsVal {");
+    g.line("fn __js_dispatch(id: usize, env: &[(String, EnvEntry)], args: &[JsVal]) -> JsVal {");
     g.indent += 1;
     g.line("match id {");
     for i in 0..defs_len {
@@ -980,11 +1057,18 @@ impl Gen {
         };
         let mut parts: Vec<String> = Vec::new();
         for v in vars {
-            parts.push(format!(
-                "({}.to_string(), __v_{}.clone())",
-                rust_string(&v),
-                rname(&v)
-            ));
+            if v == "this" {
+                parts.push(format!(
+                    "({}.to_string(), EnvEntry::Val(__v_this.clone()))",
+                    rust_string(&v)
+                ));
+            } else {
+                parts.push(format!(
+                    "({}.to_string(), EnvEntry::Cell(__v_{}.clone()))",
+                    rust_string(&v),
+                    rname(&v)
+                ));
+            }
         }
         format!("vec![{}]", parts.join(", "))
     }
@@ -993,7 +1077,7 @@ impl Gen {
         let def = self.defs[id].clone();
         self.indent = 0;
         self.line(&format!(
-            "fn __f_{}(__env: &[(String, JsVal)], __args: &[JsVal]) -> JsVal {{",
+            "fn __f_{}(__env: &[(String, EnvEntry)], __args: &[JsVal]) -> JsVal {{",
             id
         ));
         self.indent += 1;
@@ -1006,11 +1090,19 @@ impl Gen {
             if f == "this" {
                 continue;
             }
-            self.line(&format!(
-                "let mut __v_{} = js_env_get(__env, {});",
-                rname(&f),
-                rust_string(&f)
-            ));
+            if self.boxed.contains(&f) {
+                self.line(&format!(
+                    "let __v_{}: JsCell = js_env_cell(__env, {});",
+                    rname(&f),
+                    rust_string(&f)
+                ));
+            } else {
+                self.line(&format!(
+                    "let mut __v_{} = js_env_get(__env, {});",
+                    rname(&f),
+                    rust_string(&f)
+                ));
+            }
         }
         self.line("match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> JsVal {");
         self.indent += 1;
@@ -1039,20 +1131,45 @@ impl Gen {
                     mv
                 ));
             }
+            let chain = self.class_chains.get(&id).cloned().unwrap_or_default();
+            let chparts: Vec<String> = chain
+                .iter()
+                .map(|n| format!("JsVal::Str({}.to_string())", rust_string(n)))
+                .collect();
+            self.line(&format!(
+                "js_set_member(&mut __v_this, &JsVal::Str("__qclass".to_string()), JsVal::Arr(vec![{}]));",
+                chparts.join(", ")
+            ));
         }
         for (i, p) in def.params.iter().enumerate() {
-            self.line(&format!(
-                "let mut __v_{} = __args.get({}).cloned().unwrap_or(JsVal::Undef);",
-                rname(p),
-                i
-            ));
+            if self.boxed.contains(p) {
+                self.line(&format!(
+                    "let __v_{}: JsCell = Rc::new(RefCell::new(__args.get({}).cloned().unwrap_or(JsVal::Undef)));",
+                    rname(p),
+                    i
+                ));
+            } else {
+                self.line(&format!(
+                    "let mut __v_{} = __args.get({}).cloned().unwrap_or(JsVal::Undef);",
+                    rname(p),
+                    i
+                ));
+            }
         }
         if let Some(r) = &def.rest {
-            self.line(&format!(
-                "let mut __v_{} = js_rest(__args, {});",
-                rname(r),
-                def.params.len()
-            ));
+            if self.boxed.contains(r) {
+                self.line(&format!(
+                    "let __v_{}: JsCell = Rc::new(RefCell::new(js_rest(__args, {})));",
+                    rname(r),
+                    def.params.len()
+                ));
+            } else {
+                self.line(&format!(
+                    "let mut __v_{} = js_rest(__args, {});",
+                    rname(r),
+                    def.params.len()
+                ));
+            }
         }
         let prev_try = self.try_depth;
         self.try_depth = 0;
@@ -1091,7 +1208,15 @@ impl Gen {
                     Some(e) => self.emit_expr(e),
                     None => "JsVal::Undef".to_string(),
                 };
-                self.line(&format!("let mut __v_{}: JsVal = {};", rname(name), val));
+                if self.boxed.contains(name) {
+                    self.line(&format!(
+                        "let __v_{}: JsCell = Rc::new(RefCell::new({}));",
+                        rname(name),
+                        val
+                    ));
+                } else {
+                    self.line(&format!("let mut __v_{}: JsVal = {};", rname(name), val));
+                }
             }
             JsStmt::ExprStmt(e) => {
                 let v = self.emit_expr(e);
@@ -1177,14 +1302,73 @@ impl Gen {
                 let it = self.emit_expr(iter);
                 self.line(&format!("for {} in js_iter(&{}) {{", iv, it));
                 self.indent += 1;
-                self.line(&format!(
-                    "let mut __v_{} = {}.clone();",
-                    rname(name),
-                    iv
-                ));
+                if self.boxed.contains(name) {
+                    self.line(&format!(
+                        "let __v_{}: JsCell = Rc::new(RefCell::new({}.clone()));",
+                        rname(name),
+                        iv
+                    ));
+                } else {
+                    self.line(&format!(
+                        "let mut __v_{} = {}.clone();",
+                        rname(name),
+                        iv
+                    ));
+                }
                 self.loop_stack.push(LoopKind::Plain);
                 self.emit_stmts(body);
                 self.loop_stack.pop();
+                self.indent -= 1;
+                self.line("}");
+            }
+            JsStmt::ForIn { name, obj, body } => {
+                let id = self.new_tmp();
+                let iv = format!("__ik{}", id);
+                let it = self.emit_expr(obj);
+                self.line(&format!("for {} in js_for_in_keys(&{}) {{", iv, it));
+                self.indent += 1;
+                if self.boxed.contains(name) {
+                    self.line(&format!(
+                        "let __v_{}: JsCell = Rc::new(RefCell::new({}.clone()));",
+                        rname(name),
+                        iv
+                    ));
+                } else {
+                    self.line(&format!(
+                        "let mut __v_{} = {}.clone();",
+                        rname(name),
+                        iv
+                    ));
+                }
+                self.loop_stack.push(LoopKind::Plain);
+                self.emit_stmts(body);
+                self.loop_stack.pop();
+                self.indent -= 1;
+                self.line("}");
+            }
+            JsStmt::DoWhile { body, cond } => {
+                let id = self.new_tmp();
+                let brk = format!("'o{}", id);
+                let cont = format!("'i{}", id);
+                self.line("{");
+                self.indent += 1;
+                self.line(&format!("{}: loop {{", brk));
+                self.indent += 1;
+                self.line(&format!("{}: loop {{", cont));
+                self.indent += 1;
+                self.loop_stack.push(LoopKind::Labeled {
+                    brk: brk.clone(),
+                    cont: cont.clone(),
+                });
+                self.emit_stmts(body);
+                self.loop_stack.pop();
+                self.indent -= 1;
+                self.line(&format!("break {};", cont));
+                self.line("}");
+                let c = self.emit_expr(cond);
+                self.line(&format!("if !js_truthy(&{}) {{ break {}; }}", c, brk));
+                self.indent -= 1;
+                self.line("}");
                 self.indent -= 1;
                 self.line("}");
             }
@@ -1269,11 +1453,19 @@ impl Gen {
                     self.indent -= 1;
                     self.line("}");
                     if let Some(n) = catch_name {
-                        self.line(&format!(
-                            "let mut __v_{} = js_exc_value({}.as_ref());",
-                            rname(n),
-                            pv
-                        ));
+                        if self.boxed.contains(n) {
+                            self.line(&format!(
+                                "let __v_{}: JsCell = Rc::new(RefCell::new(js_exc_value({}.as_ref())));",
+                                rname(n),
+                                pv
+                            ));
+                        } else {
+                            self.line(&format!(
+                                "let mut __v_{} = js_exc_value({}.as_ref());",
+                                rname(n),
+                                pv
+                            ));
+                        }
                     }
                     self.line(&format!(
                         "let {} = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{",
@@ -1401,6 +1593,8 @@ impl Gen {
                     "__v_this.clone()".to_string()
                 } else if let Some(&id) = self.fn_ids.get(name) {
                     format!("__fn_val({})", id)
+                } else if self.boxed.contains(name) {
+                    format!("js_cell_get(&__v_{})", rname(name))
                 } else {
                     format!("__v_{}.clone()", rname(name))
                 }
@@ -1493,6 +1687,10 @@ impl Gen {
                     UnOp::Neg => format!("JsVal::Num(-js_num(&{}))", v),
                     UnOp::Plus => format!("JsVal::Num(js_num(&{}))", v),
                     UnOp::Not => format!("JsVal::Bool(!js_truthy(&{}))", v),
+                    UnOp::TypeOf => {
+                        format!("JsVal::Str(js_typeof(&{}).to_string())", v)
+                    }
+                    UnOp::BitNot => format!("JsVal::Num(js_bit_not(&{}))", v),
                 }
             }
             JsExpr::Binary { op, left, right } => {
@@ -1513,6 +1711,19 @@ impl Gen {
                     BinOp::Le => format!("JsVal::Bool(js_le(&{}, &{}))", l, r),
                     BinOp::Gt => format!("JsVal::Bool(js_gt(&{}, &{}))", l, r),
                     BinOp::Ge => format!("JsVal::Bool(js_ge(&{}, &{}))", l, r),
+                    BinOp::BitAnd => format!("JsVal::Num(js_bit_and(&{}, &{}))", l, r),
+                    BinOp::BitOr => format!("JsVal::Num(js_bit_or(&{}, &{}))", l, r),
+                    BinOp::BitXor => format!("JsVal::Num(js_bit_xor(&{}, &{}))", l, r),
+                    BinOp::Shl => format!("JsVal::Num(js_bit_shl(&{}, &{}))", l, r),
+                    BinOp::Shr => format!("JsVal::Num(js_bit_shr(&{}, &{}))", l, r),
+                    BinOp::UShr => format!("JsVal::Num(js_bit_ushr(&{}, &{}))", l, r),
+                    BinOp::InstanceOf => {
+                        if matches!(&**right, JsExpr::Ident(n) if n == "Array") {
+                            format!("JsVal::Bool(matches!(&{}, JsVal::Arr(_)))", l)
+                        } else {
+                            format!("JsVal::Bool(js_instanceof(&{}, &{}))", l, r)
+                        }
+                    }
                 }
             }
             JsExpr::Logical { op, left, right } => {
@@ -1557,7 +1768,24 @@ impl Gen {
                 match &**target {
                     JsExpr::Ident(name) => {
                         let n = rname(name);
-                        if *prefix {
+                        if self.boxed.contains(name) {
+                            if *prefix {
+                                format!(
+                                    "{{ let __uv = JsVal::Num(js_num(&js_cell_get(&__v_{n})) {d} 1.0); js_cell_set(&__v_{n}, __uv) }}",
+                                    n = n,
+                                    d = delta
+                                )
+                            } else {
+                                let id = self.new_tmp();
+                                let old = format!("__u{}", id);
+                                format!(
+                                    "{{ let {old} = js_cell_get(&__v_{n}); let __uv = JsVal::Num(js_num(&{old}) {d} 1.0); js_cell_set(&__v_{n}, __uv); {old} }}",
+                                    old = old,
+                                    n = n,
+                                    d = delta
+                                )
+                            }
+                        } else if *prefix {
                             format!(
                                 "{{ __v_{n} = JsVal::Num(js_num(&__v_{n}) {d} 1.0); __v_{n}.clone() }}",
                                 n = n,
@@ -1682,6 +1910,44 @@ impl Gen {
                 let i = self.emit_expr(index);
                 format!("js_get(&{}, &{})", o, i)
             }
+            JsExpr::Delete(inner) => match &**inner {
+                JsExpr::Member { obj, prop } => {
+                    let obj_code = self.emit_expr(obj);
+                    let id = self.new_tmp();
+                    let tmp = format!("__dl{}", id);
+                    let wb = self.write_back(obj, &tmp);
+                    format!(
+                        "{{ let mut {tmp} = {oc}; let __dr = js_delete_key(&mut {tmp}, &JsVal::Str({key}.to_string())); {wb} JsVal::Bool(__dr) }}",
+                        tmp = tmp,
+                        oc = obj_code,
+                        key = rust_string(prop),
+                        wb = wb
+                    )
+                }
+                JsExpr::Index { obj, index } => {
+                    let obj_code = self.emit_expr(obj);
+                    let idx_code = self.emit_expr(index);
+                    let id = self.new_tmp();
+                    let tmp = format!("__dl{}", id);
+                    let wb = self.write_back(obj, &tmp);
+                    format!(
+                        "{{ let mut {tmp} = {oc}; let __dr = js_delete_key(&mut {tmp}, &{ic}); {wb} JsVal::Bool(__dr) }}",
+                        tmp = tmp,
+                        oc = obj_code,
+                        ic = idx_code,
+                        wb = wb
+                    )
+                }
+                other => {
+                    let e = self.emit_expr(other);
+                    format!("{{ let _ = {}; JsVal::Bool(true) }}", e)
+                }
+            },
+            JsExpr::Func { .. } => {
+                self.errors
+                    .push("internal: unlowered function expression".to_string());
+                "JsVal::Undef".to_string()
+            }
             JsExpr::Arrow { .. } => {
                 self.errors.push("internal: unlowered arrow function".to_string());
                 "JsVal::Undef".to_string()
@@ -1723,6 +1989,13 @@ impl Gen {
                     }
                     _ => {
                         if self.var_names.contains(name) {
+                            if self.boxed.contains(name) {
+                                return format!(
+                                    "js_call(&js_cell_get(&__v_{}), {})",
+                                    rname(name),
+                                    arr
+                                );
+                            }
                             return format!(
                                 "js_call(&__v_{}.clone(), {})",
                                 rname(name),
@@ -1743,6 +2016,14 @@ impl Gen {
                         return format!("js_log({})", arr);
                     }
                     if oname == "Math" {
+                        if prop == "random" {
+                            self.err(
+                                line,
+                                col,
+                                "Math.random is not supported: generated programs must be deterministic",
+                            );
+                            return "JsVal::Undef".to_string();
+                        }
                         let arr = self.emit_args(args);
                         return format!("js_math({}, {})", rust_string(prop), arr);
                     }
@@ -1750,6 +2031,41 @@ impl Gen {
                         let arr = self.emit_args(args);
                         return format!(
                             "JsVal::Bool(matches!(js_arg({}, 0), JsVal::Arr(_)))",
+                            arr
+                        );
+                    }
+                    if oname == "Array" && prop == "from" {
+                        let arr = self.emit_args(args);
+                        return format!(
+                            "js_array_from(&js_arg({}, 0), &js_arg({}, 1))",
+                            arr, arr
+                        );
+                    }
+                    if oname == "Object" {
+                        let arr = self.emit_args(args);
+                        match prop.as_str() {
+                            "keys" => {
+                                return format!("js_object_keys(&js_arg({}, 0))", arr);
+                            }
+                            "values" => {
+                                return format!("js_object_values(&js_arg({}, 0))", arr);
+                            }
+                            "entries" => {
+                                return format!("js_object_entries(&js_arg({}, 0))", arr);
+                            }
+                            "assign" => {
+                                return format!(
+                                    "{{ let __oa: &[JsVal] = {arr}; if __oa.is_empty() {{ JsVal::Undef }} else {{ js_object_assign(&__oa[0], &__oa[1..]) }} }}",
+                                    arr = arr
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
+                    if oname == "Number" && prop == "isInteger" {
+                        let arr = self.emit_args(args);
+                        return format!(
+                            "JsVal::Bool(js_number_is_integer(&js_arg({}, 0)))",
                             arr
                         );
                     }
@@ -1778,7 +2094,7 @@ impl Gen {
                 }
                 let arr = format!("&[{}]", arg_names.join(", "));
                 match &**obj {
-                    JsExpr::Ident(name) => {
+                    JsExpr::Ident(name) if !self.boxed.contains(name) => {
                         format!(
                             "{{ {}js_method(&mut __v_{}, {}, {}) }}",
                             pre,
@@ -1816,7 +2132,11 @@ impl Gen {
         match target {
             JsExpr::Ident(name) => {
                 let n = rname(name);
-                format!("{{ __v_{n} = {v}; __v_{n}.clone() }}", n = n, v = value)
+                if self.boxed.contains(name) {
+                    format!("js_cell_set(&__v_{n}, {v})", n = n, v = value)
+                } else {
+                    format!("{{ __v_{n} = {v}; __v_{n}.clone() }}", n = n, v = value)
+                }
             }
             JsExpr::Member { obj, prop } => {
                 let obj_code = self.emit_expr(obj);
@@ -1860,7 +2180,13 @@ impl Gen {
 
     fn write_back(&mut self, target: &JsExpr, val: &str) -> String {
         match target {
-            JsExpr::Ident(name) => format!("__v_{} = {}.clone();", rname(name), val),
+            JsExpr::Ident(name) => {
+                if self.boxed.contains(name) {
+                    format!("js_cell_set(&__v_{}, {}.clone());", rname(name), val)
+                } else {
+                    format!("__v_{} = {}.clone();", rname(name), val)
+                }
+            }
             JsExpr::Member { obj, prop } => {
                 let obj_code = self.emit_expr(obj);
                 let id = self.new_tmp();

@@ -1,10 +1,18 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+type JsCell = Rc<RefCell<JsVal>>;
+
+#[derive(Clone, Debug)]
+enum EnvEntry {
+    Val(JsVal),
+    Cell(JsCell),
+}
+
 #[derive(Clone, Debug)]
 struct JsClosure {
     id: usize,
-    env: Vec<(String, JsVal)>,
+    env: Vec<(String, EnvEntry)>,
 }
 
 #[derive(Clone, Debug)]
@@ -37,23 +45,55 @@ fn js_obj_set(obj: &mut Vec<(String, JsVal)>, key: &str, val: JsVal) {
     }
 }
 
+fn js_is_hidden(k: &str) -> bool {
+    k.starts_with("__q")
+}
+
 fn js_obj_entries(v: &JsVal) -> Vec<(String, JsVal)> {
     match v {
-        JsVal::Obj(m) => m.borrow().clone(),
+        JsVal::Obj(m) => m
+            .borrow()
+            .iter()
+            .filter(|(k, _)| !js_is_hidden(k))
+            .cloned()
+            .collect(),
         _ => Vec::new(),
     }
 }
 
-fn js_env_get(env: &[(String, JsVal)], name: &str) -> JsVal {
+fn js_env_get(env: &[(String, EnvEntry)], name: &str) -> JsVal {
     for (k, v) in env.iter().rev() {
         if k == name {
-            return v.clone();
+            return match v {
+                EnvEntry::Val(x) => x.clone(),
+                EnvEntry::Cell(c) => c.borrow().clone(),
+            };
         }
     }
     JsVal::Undef
 }
 
-fn __make_fn(id: usize, env: Vec<(String, JsVal)>) -> JsVal {
+fn js_env_cell(env: &[(String, EnvEntry)], name: &str) -> JsCell {
+    for (k, v) in env.iter().rev() {
+        if k == name {
+            if let EnvEntry::Cell(c) = v {
+                return Rc::clone(c);
+            }
+        }
+    }
+    Rc::new(RefCell::new(JsVal::Undef))
+}
+
+fn js_cell_get(c: &JsCell) -> JsVal {
+    c.borrow().clone()
+}
+
+fn js_cell_set(c: &JsCell, v: JsVal) -> JsVal {
+    *c.borrow_mut() = v.clone();
+    v
+}
+
+fn __make_fn(id: usize, env: Vec<(String, EnvEntry)>) -> JsVal {
     JsVal::Fn(Rc::new(JsClosure { id, env }))
 }
 
@@ -75,7 +115,7 @@ fn js_call_this(callee: &JsVal, this_val: &JsVal, args: &[JsVal]) -> JsVal {
     match callee {
         JsVal::Fn(c) => {
             let mut env = c.env.clone();
-            env.push(("this".to_string(), this_val.clone()));
+            env.push(("this".to_string(), EnvEntry::Val(this_val.clone())));
             __js_dispatch(c.id, &env, args)
         }
         _ => JsVal::Undef,
@@ -87,6 +127,254 @@ fn js_rest(args: &[JsVal], start: usize) -> JsVal {
         JsVal::Arr(Vec::new())
     } else {
         JsVal::Arr(args[start..].to_vec())
+    }
+}
+
+fn js_typeof(v: &JsVal) -> &'static str {
+    match v {
+        JsVal::Undef => "undefined",
+        JsVal::Null => "object",
+        JsVal::Bool(_) => "boolean",
+        JsVal::Num(_) => "number",
+        JsVal::Str(_) => "string",
+        JsVal::Arr(_) | JsVal::Obj(_) => "object",
+        JsVal::Fn(_) => "function",
+    }
+}
+
+fn js_to_int32(v: &JsVal) -> i32 {
+    let n = js_num(v);
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let t = n.trunc();
+    let mut m = t % 4294967296.0;
+    if m < 0.0 {
+        m += 4294967296.0;
+    }
+    (m as u64 as u32) as i32
+}
+
+fn js_to_uint32(v: &JsVal) -> u32 {
+    js_to_int32(v) as u32
+}
+
+fn js_bit_and(a: &JsVal, b: &JsVal) -> f64 {
+    (js_to_int32(a) & js_to_int32(b)) as f64
+}
+
+fn js_bit_or(a: &JsVal, b: &JsVal) -> f64 {
+    (js_to_int32(a) | js_to_int32(b)) as f64
+}
+
+fn js_bit_xor(a: &JsVal, b: &JsVal) -> f64 {
+    (js_to_int32(a) ^ js_to_int32(b)) as f64
+}
+
+fn js_bit_not(a: &JsVal) -> f64 {
+    (!js_to_int32(a)) as f64
+}
+
+fn js_bit_shl(a: &JsVal, b: &JsVal) -> f64 {
+    let sh = js_to_uint32(b) & 31;
+    js_to_int32(a).wrapping_shl(sh) as f64
+}
+
+fn js_bit_shr(a: &JsVal, b: &JsVal) -> f64 {
+    let sh = js_to_uint32(b) & 31;
+    js_to_int32(a).wrapping_shr(sh) as f64
+}
+
+fn js_bit_ushr(a: &JsVal, b: &JsVal) -> f64 {
+    let sh = js_to_uint32(b) & 31;
+    (js_to_int32(a) as u32).wrapping_shr(sh) as f64
+}
+
+fn js_number_is_integer(v: &JsVal) -> bool {
+    matches!(v, JsVal::Num(n) if n.is_finite() && n.fract() == 0.0)
+}
+
+fn js_delete_key(obj: &mut JsVal, key: &JsVal) -> bool {
+    let k = js_prop_key(key);
+    match obj {
+        JsVal::Obj(m) => {
+            let gk = format!("__qget_{}", k);
+            let sk = format!("__qset_{}", k);
+            let mut b = m.borrow_mut();
+            b.retain(|(kk, _)| kk != &k && kk != &gk && kk != &sk);
+            true
+        }
+        JsVal::Arr(a) => {
+            if k == "length" {
+                return false;
+            }
+            if let Ok(i) = k.parse::<usize>() {
+                if i < a.len() {
+                    a[i] = JsVal::Undef;
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+fn js_instanceof(v: &JsVal, ctor: &JsVal) -> bool {
+    let cname = match ctor {
+        JsVal::Obj(cm) => {
+            let b = cm.borrow();
+            match b.iter().find(|(k, _)| k == "__qname") {
+                Some((_, JsVal::Str(s))) => Some(s.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let name = match cname {
+        Some(n) => n,
+        None => return false,
+    };
+    match v {
+        JsVal::Obj(vm) => {
+            let b = vm.borrow();
+            match b.iter().find(|(k, _)| k == "__qclass") {
+                Some((_, JsVal::Arr(names))) => {
+                    names.iter().any(|x| matches!(x, JsVal::Str(s) if s == &name))
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn js_own_keys(v: &JsVal) -> Vec<String> {
+    match v {
+        JsVal::Obj(m) => m
+            .borrow()
+            .iter()
+            .filter(|(k, _)| !js_is_hidden(k))
+            .map(|(k, _)| k.clone())
+            .collect(),
+        JsVal::Arr(a) => (0..a.len()).map(|i| i.to_string()).collect(),
+        JsVal::Str(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn js_for_in_keys(v: &JsVal) -> Vec<JsVal> {
+    js_own_keys(v)
+        .into_iter()
+        .map(JsVal::Str)
+        .collect()
+}
+
+fn js_object_keys(v: &JsVal) -> JsVal {
+    JsVal::Arr(js_own_keys(v).into_iter().map(JsVal::Str).collect())
+}
+
+fn js_object_values(v: &JsVal) -> JsVal {
+    let mut out: Vec<JsVal> = Vec::new();
+    for k in js_own_keys(v) {
+        out.push(js_get(v, &JsVal::Str(k)));
+    }
+    JsVal::Arr(out)
+}
+
+fn js_object_entries(v: &JsVal) -> JsVal {
+    let mut out: Vec<JsVal> = Vec::new();
+    for k in js_own_keys(v) {
+        let val = js_get(v, &JsVal::Str(k.clone()));
+        out.push(JsVal::Arr(vec![JsVal::Str(k), val]));
+    }
+    JsVal::Arr(out)
+}
+
+fn js_object_assign(target: &JsVal, args: &[JsVal]) -> JsVal {
+    let mut t = target.clone();
+    for src in args {
+        for (k, val) in js_obj_entries(src) {
+            js_set_member(&mut t, &JsVal::Str(k), val);
+        }
+        if let JsVal::Arr(a) = src {
+            for (i, val) in a.iter().enumerate() {
+                js_set_member(&mut t, &JsVal::Num(i as f64), val.clone());
+            }
+        }
+    }
+    t
+}
+
+fn js_array_from(v: &JsVal, map: &JsVal) -> JsVal {
+    let mut items: Vec<JsVal> = Vec::new();
+    match v {
+        JsVal::Arr(a) => items.extend(a.iter().cloned()),
+        JsVal::Str(s) => {
+            for c in s.chars() {
+                items.push(JsVal::Str(c.to_string()));
+            }
+        }
+        JsVal::Obj(_) => {
+            let len_v = js_get(v, &JsVal::Str("length".to_string()));
+            if let JsVal::Num(n) = len_v {
+                if n.is_finite() && n > 0.0 {
+                    let len = n.trunc() as usize;
+                    for i in 0..len {
+                        items.push(js_get(v, &JsVal::Num(i as f64)));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    if matches!(map, JsVal::Fn(_)) {
+        let mut out: Vec<JsVal> = Vec::new();
+        for (i, x) in items.iter().enumerate() {
+            out.push(js_call(map, &[x.clone(), JsVal::Num(i as f64)]));
+        }
+        JsVal::Arr(out)
+    } else {
+        JsVal::Arr(items)
+    }
+}
+
+fn js_num_to_radix(n: f64, radix: u32) -> String {
+    if n.is_nan() || n.is_infinite() || radix < 2 || radix > 36 {
+        return js_num_to_str(n);
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    let neg = n < 0.0;
+    let a = n.abs();
+    if a.fract() != 0.0 || a > 9007199254740992.0 {
+        return js_num_to_str(n);
+    }
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut v = a as u64;
+    let mut out: Vec<char> = Vec::new();
+    while v > 0 {
+        let d = (v % radix as u64) as usize;
+        out.push(digits[d] as char);
+        v /= radix as u64;
+    }
+    if neg {
+        out.push('-');
+    }
+    out.iter().rev().collect()
+}
+
+fn js_num_method(n: f64, args: &[JsVal]) -> JsVal {
+    let rv = js_num(&js_arg(args, 0));
+    let radix = if rv.is_nan() {
+        10
+    } else {
+        rv.trunc() as u32
+    };
+    if radix == 10 || args.is_empty() {
+        JsVal::Str(js_num_to_str(n))
+    } else {
+        JsVal::Str(js_num_to_radix(n, radix))
     }
 }
 
@@ -322,7 +610,12 @@ fn js_inspect(v: &JsVal, depth: usize) -> String {
             format!("[ {} ]", parts.join(", "))
         }
         JsVal::Obj(m) => {
-            let entries = m.borrow().clone();
+            let entries: Vec<(String, JsVal)> = m
+                .borrow()
+                .iter()
+                .filter(|(k, _)| !js_is_hidden(k))
+                .cloned()
+                .collect();
             if entries.is_empty() {
                 return "{}".to_string();
             }
@@ -452,6 +745,20 @@ fn js_get(obj: &JsVal, key: &JsVal) -> JsVal {
         }
         JsVal::Obj(m) => {
             let k = js_prop_key(key);
+            if js_is_hidden(&k) {
+                return JsVal::Undef;
+            }
+            let getter_key = format!("__qget_{}", k);
+            let getter: Option<JsVal> = {
+                let b = m.borrow();
+                b.iter()
+                    .find(|(kk, _)| kk == &getter_key)
+                    .map(|(_, v)| v.clone())
+            };
+            if let Some(g) = getter {
+                let this_val = JsVal::Obj(Rc::clone(m));
+                return js_call_this(&g, &this_val, &[]);
+            }
             for (kk, vv) in m.borrow().iter() {
                 if kk == &k {
                     return vv.clone();
@@ -501,6 +808,26 @@ fn js_set_member(obj: &mut JsVal, key: &JsVal, val: JsVal) {
         }
         JsVal::Obj(m) => {
             let k = js_prop_key(key);
+            let setter_key = format!("__qset_{}", k);
+            let getter_key = format!("__qget_{}", k);
+            let setter: Option<JsVal> = {
+                let b = m.borrow();
+                b.iter()
+                    .find(|(kk, _)| kk == &setter_key)
+                    .map(|(_, v)| v.clone())
+            };
+            if let Some(sv) = setter {
+                let this_val = JsVal::Obj(Rc::clone(m));
+                let _ = js_call_this(&sv, &this_val, &[val]);
+                return;
+            }
+            let has_getter = {
+                let b = m.borrow();
+                b.iter().any(|(kk, _)| kk == &getter_key)
+            };
+            if has_getter {
+                return;
+            }
             let mut b = m.borrow_mut();
             let mut found = false;
             for item in b.iter_mut() {
@@ -781,6 +1108,40 @@ fn js_arr_method(a: &mut Vec<JsVal>, name: &str, args: &[JsVal]) -> JsVal {
                 JsVal::Arr(a[x..y].to_vec())
             }
         }
+        "splice" => {
+            let len = a.len() as i64;
+            let sr = if args.is_empty() {
+                0.0
+            } else {
+                js_num(&js_arg(args, 0))
+            };
+            let mut start = if sr.is_nan() { 0 } else { sr.trunc() as i64 };
+            if start < 0 {
+                start = (len + start).max(0);
+            }
+            if start > len {
+                start = len;
+            }
+            let del = if args.len() < 2 {
+                len - start
+            } else {
+                let d = js_num(&js_arg(args, 1));
+                if d.is_nan() {
+                    0
+                } else {
+                    (d.trunc() as i64).max(0)
+                }
+            };
+            let del = del.min(len - start) as usize;
+            let start = start as usize;
+            let ins: Vec<JsVal> = if args.len() > 2 {
+                args[2..].to_vec()
+            } else {
+                Vec::new()
+            };
+            let removed: Vec<JsVal> = a.splice(start..start + del, ins).collect();
+            JsVal::Arr(removed)
+        }
         "reverse" => {
             a.reverse();
             JsVal::Arr(a.clone())
@@ -928,7 +1289,13 @@ fn js_obj_method(m: &Rc<RefCell<Vec<(String, JsVal)>>>, name: &str, args: &[JsVa
     match name {
         "hasOwnProperty" => {
             let k = js_prop_key(&js_arg(args, 0));
-            JsVal::Bool(m.borrow().iter().any(|(kk, _)| kk == &k))
+            if js_is_hidden(&k) {
+                return JsVal::Bool(false);
+            }
+            let gk = format!("__qget_{}", k);
+            let sk = format!("__qset_{}", k);
+            let b = m.borrow();
+            JsVal::Bool(b.iter().any(|(kk, _)| kk == &k || kk == &gk || kk == &sk))
         }
         "toString" => JsVal::Str("[object Object]".to_string()),
         _ => JsVal::Undef,
@@ -940,6 +1307,21 @@ fn js_method(recv: &mut JsVal, name: &str, args: &[JsVal]) -> JsVal {
         JsVal::Str(s) => js_str_method(s.as_str(), name, args),
         JsVal::Arr(a) => js_arr_method(a, name, args),
         JsVal::Obj(m) => {
+            let getter_key = format!("__qget_{}", name);
+            let getter: Option<JsVal> = {
+                let b = m.borrow();
+                b.iter()
+                    .find(|(k, _)| k == &getter_key)
+                    .map(|(_, v)| v.clone())
+            };
+            if let Some(g) = getter {
+                let this_val = JsVal::Obj(Rc::clone(m));
+                let v = js_call_this(&g, &this_val, &[]);
+                if matches!(v, JsVal::Fn(_)) {
+                    return js_call_this(&v, &this_val, args);
+                }
+                return v;
+            }
             let prop = {
                 let b = m.borrow();
                 let mut found: Option<JsVal> = None;
@@ -959,6 +1341,23 @@ fn js_method(recv: &mut JsVal, name: &str, args: &[JsVal]) -> JsVal {
                 return JsVal::Undef;
             }
             js_obj_method(m, name, args)
+        }
+        JsVal::Num(n) => {
+            if name == "toString" {
+                return js_num_method(*n, args);
+            }
+            if name == "toFixed" {
+                let d = js_num(&js_arg(args, 0));
+                let digs = if d.is_nan() || d < 0.0 {
+                    0
+                } else if d > 100.0 {
+                    100
+                } else {
+                    d as usize
+                };
+                return JsVal::Str(format!("{:.*}", digs, n));
+            }
+            JsVal::Undef
         }
         other => {
             if name == "toString" {
@@ -1150,7 +1549,12 @@ fn js_json_write(v: &JsVal, out: &mut String) {
         }
         JsVal::Obj(m) => {
             out.push('{');
-            let entries = m.borrow().clone();
+            let entries: Vec<(String, JsVal)> = m
+                .borrow()
+                .iter()
+                .filter(|(k, _)| !js_is_hidden(k))
+                .cloned()
+                .collect();
             let mut first = true;
             for (k, x) in entries.iter() {
                 if matches!(x, JsVal::Undef | JsVal::Fn(_)) {

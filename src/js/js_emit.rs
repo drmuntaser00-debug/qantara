@@ -71,6 +71,14 @@ fn prop_name(k: &str) -> String {
     }
 }
 
+fn property_key_text(k: &str) -> String {
+    if is_ident_name(k) {
+        k.to_string()
+    } else {
+        quote(k)
+    }
+}
+
 impl Gen {
     fn line(&mut self, s: &str) {
         for _ in 0..self.indent {
@@ -130,8 +138,19 @@ impl Gen {
                     if let Some(r) = &m.rest {
                         ps.push(format!("...{}", r));
                     }
+                    let acc_prefix = match m.accessor {
+                        Accessor::Get => "get ",
+                        Accessor::Set => "set ",
+                        Accessor::None => "",
+                    };
                     let prefix = if m.is_static { "static " } else { "" };
-                    self.line(&format!("{}{}({}) {{", prefix, m.name, ps.join(", ")));
+                    self.line(&format!(
+                        "{}{}{}({}) {{",
+                        prefix,
+                        acc_prefix,
+                        m.name,
+                        ps.join(", ")
+                    ));
                     self.indent += 1;
                     self.stmts(&m.body);
                     self.indent -= 1;
@@ -203,6 +222,22 @@ impl Gen {
                 self.stmts(body);
                 self.indent -= 1;
                 self.line("}");
+            }
+            JsStmt::ForIn { name, obj, body } => {
+                let o = self.expr(obj);
+                self.line(&format!("for (const {} in {}) {{", name, o));
+                self.indent += 1;
+                self.stmts(body);
+                self.indent -= 1;
+                self.line("}");
+            }
+            JsStmt::DoWhile { body, cond } => {
+                self.line("do {");
+                self.indent += 1;
+                self.stmts(body);
+                self.indent -= 1;
+                let c = self.expr(cond);
+                self.line(&format!("}} while ({});", c));
             }
             JsStmt::Switch { disc, cases } => {
                 let d = self.expr(disc);
@@ -339,7 +374,37 @@ impl Gen {
                 for it in items {
                     match it {
                         ObjItem::Prop(k, v) => {
-                            parts.push(format!("{}: {}", prop_name(k), self.expr(v)));
+                            let accessor = if k.starts_with("__qget_") {
+                                Some(("get", &k[7..]))
+                            } else if k.starts_with("__qset_") {
+                                Some(("set", &k[7..]))
+                            } else {
+                                None
+                            };
+                            if let (Some((kind, name)), JsExpr::Func { params, rest, body, .. }) =
+                                (accessor, v)
+                            {
+                                let mut ps = params.clone();
+                                if let Some(r) = rest {
+                                    ps.push(format!("...{}", r));
+                                }
+                                let mut g = Gen {
+                                    out: String::new(),
+                                    indent: self.indent + 1,
+                                };
+                                g.stmts(body);
+                                let pad = "  ".repeat(self.indent);
+                                parts.push(format!(
+                                    "{} {}({}) {{\n{}{}}}",
+                                    kind,
+                                    property_key_text(name),
+                                    ps.join(", "),
+                                    g.out,
+                                    pad
+                                ));
+                            } else {
+                                parts.push(format!("{}: {}", prop_name(k), self.expr(v)));
+                            }
                         }
                         ObjItem::Spread(x) => {
                             parts.push(format!("...{}", self.expr(x)));
@@ -349,10 +414,15 @@ impl Gen {
                 format!("{{{}}}", parts.join(", "))
             }
             JsExpr::Unary { op, expr } => {
+                if *op == UnOp::TypeOf {
+                    return format!("(typeof {})", self.expr(expr));
+                }
                 let o = match op {
                     UnOp::Neg => "-",
                     UnOp::Not => "!",
                     UnOp::Plus => "+",
+                    UnOp::BitNot => "~",
+                    UnOp::TypeOf => "typeof ",
                 };
                 format!("({}{})", o, self.expr(expr))
             }
@@ -372,6 +442,13 @@ impl Gen {
                     BinOp::Le => "<=",
                     BinOp::Gt => ">",
                     BinOp::Ge => ">=",
+                    BinOp::InstanceOf => "instanceof",
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    BinOp::UShr => ">>>",
                 };
                 format!("({} {} {})", self.expr(left), o, self.expr(right))
             }
@@ -451,6 +528,31 @@ impl Gen {
                         format!("({}) => {{\n{}{}}}", plist, g.out, pad)
                     }
                 }
+            }
+            JsExpr::Func {
+                name,
+                params,
+                rest,
+                body,
+            } => {
+                let mut ps = params.clone();
+                if let Some(r) = rest {
+                    ps.push(format!("...{}", r));
+                }
+                let fname = match name {
+                    Some(n) => format!(" {}", n),
+                    None => String::new(),
+                };
+                let mut g = Gen {
+                    out: String::new(),
+                    indent: self.indent + 1,
+                };
+                g.stmts(body);
+                let pad = "  ".repeat(self.indent);
+                format!("function{}({}) {{\n{}{}}}", fname, ps.join(", "), g.out, pad)
+            }
+            JsExpr::Delete(inner) => {
+                format!("(delete ({}))", self.expr(inner))
             }
             JsExpr::FnRef { .. } => "undefined".to_string(),
             JsExpr::Spread(inner) => format!("...{}", self.expr(inner)),

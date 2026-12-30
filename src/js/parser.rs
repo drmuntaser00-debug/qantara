@@ -40,19 +40,24 @@ enum Pat {
 fn is_unsupported_kw(s: &str) -> bool {
     matches!(
         s,
-        "do" | "typeof"
-            | "instanceof"
-            | "delete"
-            | "void"
-            | "import"
-            | "export"
-            | "async"
-            | "await"
-            | "yield"
-            | "super"
-            | "with"
-            | "debugger"
+        "void" | "import" | "export" | "async" | "await" | "yield" | "super" | "with" | "debugger"
     )
+}
+
+fn default_param_init(name: &str, expr: JsExpr) -> JsStmt {
+    JsStmt::If {
+        cond: JsExpr::Binary {
+            op: BinOp::StrictEq,
+            left: Box::new(JsExpr::Ident(name.to_string())),
+            right: Box::new(JsExpr::Undef),
+        },
+        then_body: vec![JsStmt::ExprStmt(JsExpr::Assign {
+            op: AssignOp::Assign,
+            target: Box::new(JsExpr::Ident(name.to_string())),
+            value: Box::new(expr),
+        })],
+        else_body: Vec::new(),
+    }
 }
 
 fn is_lvalue(e: &JsExpr) -> bool {
@@ -100,6 +105,8 @@ fn describe(k: &Tok) -> String {
         Tok::Question => "'?'".to_string(),
         Tok::Amp => "'&'".to_string(),
         Tok::Pipe => "'|'".to_string(),
+        Tok::Caret => "'^'".to_string(),
+        Tok::Tilde => "'~'".to_string(),
         other => format!("{:?}", other),
     }
 }
@@ -125,6 +132,15 @@ impl Parser {
     fn peek_kind(&self, off: usize) -> Tok {
         let i = (self.pos + off).min(self.tokens.len() - 1);
         self.tokens[i].kind.clone()
+    }
+
+    fn tok_adjacent(&self, i: usize, j: usize) -> bool {
+        if i >= self.tokens.len() || j >= self.tokens.len() {
+            return false;
+        }
+        let a = &self.tokens[i];
+        let b = &self.tokens[j];
+        a.line == b.line && a.col + 1 == b.col
     }
 
     fn line(&self) -> usize {
@@ -292,6 +308,7 @@ impl Parser {
                     "switch" => return self.parse_switch(),
                     "throw" => return self.parse_throw(),
                     "try" => return self.parse_try(),
+                    "do" => return self.parse_do(),
                     _ => {}
                 }
                 if is_unsupported_kw(s) {
@@ -448,11 +465,12 @@ impl Parser {
             self.skip_angle_generics()?;
         }
         self.expect(&Tok::LParen, "'('")?;
-        let (params, rest) = self.parse_params()?;
+        let (params, rest, pre) = self.parse_params()?;
         if self.ts {
             self.skip_type_annotation();
         }
-        let body = self.parse_block()?;
+        let mut body = pre;
+        body.extend(self.parse_block()?);
         Ok(JsStmt::FuncDecl {
             name,
             params,
@@ -463,9 +481,10 @@ impl Parser {
         })
     }
 
-    fn parse_params(&mut self) -> Result<(Vec<String>, Option<String>), String> {
+    fn parse_params(&mut self) -> Result<(Vec<String>, Option<String>, Vec<JsStmt>), String> {
         let mut params = Vec::new();
         let mut rest: Option<String> = None;
+        let mut pre: Vec<JsStmt> = Vec::new();
         while !self.at(&Tok::RParen) {
             if self.ts {
                 loop {
@@ -493,18 +512,68 @@ impl Parser {
                 rest = Some(rn);
                 break;
             }
-            let p = self.expect_ident()?;
-            if self.ts {
-                self.eat(&Tok::Question);
-                self.skip_type_annotation();
+            if self.at(&Tok::LBracket) || self.at(&Tok::LBrace) {
+                let (line, col) = (self.line(), self.col());
+                let pat = self.parse_pattern()?;
+                let synth = format!("__p{}", self.desugar_n);
+                self.desugar_n += 1;
+                if self.ts {
+                    self.eat(&Tok::Question);
+                    self.skip_type_annotation();
+                }
+                params.push(synth.clone());
+                if self.eat(&Tok::Eq) {
+                    let d = self.parse_assignment()?;
+                    pre.push(default_param_init(&synth, d));
+                }
+                match pat {
+                    Pat::Arr(names) => {
+                        for (i, n) in names.into_iter().enumerate() {
+                            if let Some(nm) = n {
+                                pre.push(JsStmt::VarDecl {
+                                    name: nm,
+                                    init: Some(JsExpr::Index {
+                                        obj: Box::new(JsExpr::Ident(synth.clone())),
+                                        index: Box::new(JsExpr::Num(i as f64)),
+                                    }),
+                                    line,
+                                    col,
+                                });
+                            }
+                        }
+                    }
+                    Pat::Obj(pairs) => {
+                        for (key, local) in pairs {
+                            pre.push(JsStmt::VarDecl {
+                                name: local,
+                                init: Some(JsExpr::Member {
+                                    obj: Box::new(JsExpr::Ident(synth.clone())),
+                                    prop: key,
+                                }),
+                                line,
+                                col,
+                            });
+                        }
+                    }
+                }
+            } else {
+                let p = self.expect_ident()?;
+                if self.ts {
+                    self.eat(&Tok::Question);
+                    self.skip_type_annotation();
+                }
+                if self.eat(&Tok::Eq) {
+                    let d = self.parse_assignment()?;
+                    pre.push(default_param_init(&p, d));
+                }
+                params.push(p);
             }
-            params.push(p);
             if !self.eat(&Tok::Comma) {
                 break;
             }
         }
         self.expect(&Tok::RParen, "')'")?;
-        Ok((params, rest))
+        Ok((params, rest, pre))
     }
 
     fn parse_class(&mut self) -> Result<JsStmt, String> {
@@ -542,7 +611,7 @@ impl Parser {
                 return self.fail("unexpected end of file in class body");
             }
             let is_static = self.eat_member_modifiers();
-            let mname = match self.kind() {
+            let mut mname = match self.kind() {
                 Tok::Ident(s) => {
                     self.bump();
                     s
@@ -553,8 +622,29 @@ impl Parser {
                 }
                 _ => return self.fail("expected class member name"),
             };
-            if (mname == "get" || mname == "set") && matches!(self.kind(), Tok::Ident(_)) {
-                return self.fail("getters and setters are not supported");
+            let mut accessor = Accessor::None;
+            if (mname == "get" || mname == "set")
+                && matches!(self.kind(), Tok::Ident(_) | Tok::Str(_))
+            {
+                accessor = if mname == "get" {
+                    Accessor::Get
+                } else {
+                    Accessor::Set
+                };
+                mname = match self.kind() {
+                    Tok::Ident(s) => {
+                        self.bump();
+                        s
+                    }
+                    Tok::Str(s) => {
+                        self.bump();
+                        s
+                    }
+                    _ => return self.fail("expected property name after get/set"),
+                };
+                if is_static {
+                    return self.fail("static getters and setters are not supported");
+                }
             }
             if self.ts {
                 self.eat(&Tok::Question);
@@ -564,17 +654,19 @@ impl Parser {
             }
             if self.at(&Tok::LParen) {
                 self.bump();
-                let (params, rest) = self.parse_params()?;
+                let (params, rest, pre) = self.parse_params()?;
                 if self.ts {
                     self.skip_type_annotation();
                 }
-                let body = self.parse_block()?;
+                let mut body = pre;
+                body.extend(self.parse_block()?);
                 methods.push(JsMethod {
                     name: mname,
                     params,
                     rest,
                     body,
                     is_static,
+                    accessor,
                 });
             } else {
                 if self.ts {
@@ -1069,6 +1161,25 @@ impl Parser {
         })
     }
 
+    fn parse_do(&mut self) -> Result<JsStmt, String> {
+        self.bump();
+        let body = stmt_to_body(self.parse_stmt()?);
+        if let Tok::Ident(ref s) = self.kind() {
+            if s == "while" {
+                self.bump();
+            } else {
+                return self.fail("expected 'while' after do body");
+            }
+        } else {
+            return self.fail("expected 'while' after do body");
+        }
+        self.expect(&Tok::LParen, "'(' after do..while")?;
+        let cond = self.parse_expr()?;
+        self.expect(&Tok::RParen, "')' after do..while condition")?;
+        self.eat(&Tok::Semi);
+        Ok(JsStmt::DoWhile { body, cond })
+    }
+
     fn parse_if(&mut self) -> Result<JsStmt, String> {
         self.bump();
         self.expect(&Tok::LParen, "'(' after if")?;
@@ -1101,6 +1212,26 @@ impl Parser {
         self.bump();
         self.expect(&Tok::LParen, "'(' after for")?;
         let is_var_kw = matches!(self.kind(), Tok::KwLet | Tok::KwConst | Tok::KwVar);
+        let is_var_in = is_var_kw
+            && matches!(self.peek_kind(1), Tok::Ident(_))
+            && self.peek_kind(2) == Tok::KwIn;
+        let is_plain_in =
+            matches!(self.kind(), Tok::Ident(_)) && self.peek_kind(1) == Tok::KwIn;
+        if is_var_in || is_plain_in {
+            if is_var_kw {
+                self.bump();
+            }
+            let name = self.expect_ident()?;
+            if self.ts {
+                self.eat(&Tok::Question);
+                self.skip_type_annotation();
+            }
+            self.bump();
+            let obj = self.parse_expr()?;
+            self.expect(&Tok::RParen, "')' after for..in")?;
+            let body = stmt_to_body(self.parse_stmt()?);
+            return Ok(JsStmt::ForIn { name, obj, body });
+        }
         if is_var_kw
             && matches!(self.peek_kind(1), Tok::Ident(_))
             && self.peek_kind(2) == Tok::KwOf
@@ -1220,12 +1351,54 @@ impl Parser {
     }
 
     fn parse_and(&mut self) -> Result<JsExpr, String> {
-        let mut left = self.parse_equality()?;
+        let mut left = self.parse_bitor()?;
         while self.at(&Tok::AndAnd) {
             self.bump();
-            let right = self.parse_equality()?;
+            let right = self.parse_bitor()?;
             left = JsExpr::Logical {
                 op: LogOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bitor(&mut self) -> Result<JsExpr, String> {
+        let mut left = self.parse_bitxor()?;
+        while self.at(&Tok::Pipe) {
+            self.bump();
+            let right = self.parse_bitxor()?;
+            left = JsExpr::Binary {
+                op: BinOp::BitOr,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<JsExpr, String> {
+        let mut left = self.parse_bitand()?;
+        while self.at(&Tok::Caret) {
+            self.bump();
+            let right = self.parse_bitand()?;
+            left = JsExpr::Binary {
+                op: BinOp::BitXor,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_bitand(&mut self) -> Result<JsExpr, String> {
+        let mut left = self.parse_equality()?;
+        while self.at(&Tok::Amp) {
+            self.bump();
+            let right = self.parse_equality()?;
+            left = JsExpr::Binary {
+                op: BinOp::BitAnd,
                 left: Box::new(left),
                 right: Box::new(right),
             };
@@ -1255,12 +1428,10 @@ impl Parser {
     }
 
     fn parse_relational(&mut self) -> Result<JsExpr, String> {
-        let mut left = self.parse_additive()?;
+        let mut left = self.parse_shift()?;
         loop {
-            if matches!(self.kind(), Tok::Amp | Tok::Pipe) {
-                return self.fail("bitwise operators are not supported");
-            }
             let op = match self.kind() {
+                Tok::Ident(ref s) if s == "instanceof" => BinOp::InstanceOf,
                 Tok::Lt => BinOp::Lt,
                 Tok::Le => BinOp::Le,
                 Tok::Gt => BinOp::Gt,
@@ -1268,6 +1439,43 @@ impl Parser {
                 _ => break,
             };
             self.bump();
+            let right = self.parse_shift()?;
+            left = JsExpr::Binary {
+                op,
+                left: Box::new(left),
+                right: Box::new(right),
+            };
+        }
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self) -> Result<JsExpr, String> {
+        let mut left = self.parse_additive()?;
+        loop {
+            let op = if self.at(&Tok::Lt)
+                && self.peek_kind(1) == Tok::Lt
+                && self.tok_adjacent(self.pos, self.pos + 1)
+            {
+                self.bump();
+                self.bump();
+                BinOp::Shl
+            } else if self.at(&Tok::Gt)
+                && self.peek_kind(1) == Tok::Gt
+                && self.tok_adjacent(self.pos, self.pos + 1)
+            {
+                if self.peek_kind(2) == Tok::Gt && self.tok_adjacent(self.pos + 1, self.pos + 2) {
+                    self.bump();
+                    self.bump();
+                    self.bump();
+                    BinOp::UShr
+                } else {
+                    self.bump();
+                    self.bump();
+                    BinOp::Shr
+                }
+            } else {
+                break;
+            };
             let right = self.parse_additive()?;
             left = JsExpr::Binary {
                 op,
@@ -1332,6 +1540,29 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<JsExpr, String> {
+        if self.at(&Tok::Tilde) {
+            self.bump();
+            let e = self.parse_unary()?;
+            return Ok(JsExpr::Unary {
+                op: UnOp::BitNot,
+                expr: Box::new(e),
+            });
+        }
+        if let Tok::Ident(ref s) = self.kind() {
+            if s == "typeof" {
+                self.bump();
+                let e = self.parse_unary()?;
+                return Ok(JsExpr::Unary {
+                    op: UnOp::TypeOf,
+                    expr: Box::new(e),
+                });
+            }
+            if s == "delete" {
+                self.bump();
+                let e = self.parse_unary()?;
+                return Ok(JsExpr::Delete(Box::new(e)));
+            }
+        }
         if self.at(&Tok::Bang) {
             self.bump();
             let e = self.parse_unary()?;
@@ -1545,7 +1776,61 @@ impl Parser {
         }
     }
 
+    fn arrow_with_preamble(
+        &self,
+        params: Vec<String>,
+        rest: Option<String>,
+        pre: Vec<JsStmt>,
+        body: ArrowBody,
+    ) -> JsExpr {
+        let new_body = if pre.is_empty() {
+            body
+        } else {
+            match body {
+                ArrowBody::Expr(x) => {
+                    let mut b = pre;
+                    b.push(JsStmt::Return(Some(*x)));
+                    ArrowBody::Block(b)
+                }
+                ArrowBody::Block(mut b) => {
+                    let mut nb = pre;
+                    nb.append(&mut b);
+                    ArrowBody::Block(nb)
+                }
+            }
+        };
+        JsExpr::Arrow {
+            params,
+            rest,
+            body: new_body,
+        }
+    }
+
     fn parse_primary(&mut self) -> Result<JsExpr, String> {
+        if self.at(&Tok::KwFunction) {
+            self.bump();
+            let name = if matches!(self.kind(), Tok::Ident(_)) {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            if self.ts && self.at(&Tok::Lt) {
+                self.skip_angle_generics()?;
+            }
+            self.expect(&Tok::LParen, "'('")?;
+            let (params, rest, pre) = self.parse_params()?;
+            if self.ts {
+                self.skip_type_annotation();
+            }
+            let mut body = pre;
+            body.extend(self.parse_block()?);
+            return Ok(JsExpr::Func {
+                name,
+                params,
+                rest,
+                body,
+            });
+        }
         if self.ts && self.at(&Tok::Lt) {
             let save = self.pos;
             if self.skip_angle_generics().is_ok()
@@ -1553,11 +1838,11 @@ impl Parser {
                 && self.looks_like_arrow()
             {
                 self.bump();
-                let (params, rest) = self.parse_params()?;
+                let (params, rest, pre) = self.parse_params()?;
                 self.skip_type_annotation();
                 self.expect(&Tok::Arrow, "'=>'")?;
                 let body = self.parse_arrow_body()?;
-                return Ok(JsExpr::Arrow { params, rest, body });
+                return Ok(self.arrow_with_preamble(params, rest, pre, body));
             }
             self.pos = save;
             return self.fail("unexpected '<' in expression");
@@ -1598,13 +1883,13 @@ impl Parser {
         }
         if self.at(&Tok::LParen) && self.looks_like_arrow() {
             self.bump();
-            let (params, rest) = self.parse_params()?;
+            let (params, rest, pre) = self.parse_params()?;
             if self.ts {
                 self.skip_type_annotation();
             }
             self.expect(&Tok::Arrow, "'=>'")?;
             let body = self.parse_arrow_body()?;
-            return Ok(JsExpr::Arrow { params, rest, body });
+            return Ok(self.arrow_with_preamble(params, rest, pre, body));
         }
         let tok = self.bump();
         match tok.kind {
@@ -1662,6 +1947,51 @@ impl Parser {
                             break;
                         }
                         continue;
+                    }
+                    if let Tok::Ident(ref s) = self.kind() {
+                        if (s == "get" || s == "set")
+                            && matches!(self.peek_kind(1), Tok::Ident(_) | Tok::Str(_))
+                            && self.peek_kind(2) == Tok::LParen
+                        {
+                            let acc = s.clone();
+                            self.bump();
+                            let pname = match self.kind() {
+                                Tok::Ident(s) => {
+                                    self.bump();
+                                    s
+                                }
+                                Tok::Str(s) => {
+                                    self.bump();
+                                    s
+                                }
+                                _ => return self.fail("expected property name"),
+                            };
+                            self.expect(&Tok::LParen, "'('")?;
+                            let (params, rest, pre) = self.parse_params()?;
+                            if self.ts {
+                                self.skip_type_annotation();
+                            }
+                            let mut body = pre;
+                            body.extend(self.parse_block()?);
+                            let keyname = if acc == "get" {
+                                format!("__qget_{}", pname)
+                            } else {
+                                format!("__qset_{}", pname)
+                            };
+                            entries.push(ObjItem::Prop(
+                                keyname,
+                                JsExpr::Func {
+                                    name: None,
+                                    params,
+                                    rest,
+                                    body,
+                                },
+                            ));
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
+                            continue;
+                        }
                     }
                     let key = match self.kind() {
                         Tok::Ident(s) => {

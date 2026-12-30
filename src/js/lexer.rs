@@ -59,6 +59,8 @@ pub enum Tok {
     OrOr,
     Amp,
     Pipe,
+    Caret,
+    Tilde,
     Bang,
     LParen,
     RParen,
@@ -524,6 +526,8 @@ impl Lexer {
                     Tok::Pipe
                 }
             }
+            '^' => Tok::Caret,
+            '~' => Tok::Tilde,
             '(' => Tok::LParen,
             ')' => Tok::RParen,
             '{' => Tok::LBrace,
