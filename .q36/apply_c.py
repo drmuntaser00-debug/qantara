@@ -19,6 +19,10 @@ pl = pl.replace(
     "            if !go_uses_name(&inp.source, &f.name) {\n                continue;\n            }\n",
     "",
 )
+pl = pl.replace(
+    "            let stub_name = format!(\"__q_link_g{}\", count);\n            count += 1;\n",
+    "            let stub_name = f.name.clone();\n",
+)
 wr("src/project_links.rs", pl)
 
 pm = rd("src/project_mode.rs")
@@ -120,6 +124,7 @@ fn go_project_links_functions_in_same_package() {
     assert!(a_rs.contains("pub fn add("), "{}", a_rs);
     let b_rs = fs::read_to_string(out.join("src/go/b.rs")).unwrap();
     assert!(b_rs.contains("crate::go::a::add("), "{}", b_rs);
+    assert!(!b_rs.contains("\\nfn add("), "{}", b_rs);
 
     if let Some(stdout) = build_and_run(&out, "goproj") {
         assert!(stdout.contains("5"), "stdout: {}", stdout);
