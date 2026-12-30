@@ -19,9 +19,9 @@ jobs:
           rustc --version
           cargo --version
           python3 --version
-      - name: Download qantara v0.32.0
+      - name: Download qantara v0.32.1
         run: |
-          curl -fsSL -o /tmp/qantara https://github.com/drmuntaser00-debug/qantara/releases/download/v0.32.0/qantara-linux-x86_64
+          curl -fsSL -o /tmp/qantara https://github.com/drmuntaser00-debug/qantara/releases/download/v0.32.1/qantara-linux-x86_64
           chmod +x /tmp/qantara
           /tmp/qantara --version
       - name: Fetch ehsan-social source
@@ -155,3 +155,4 @@ jobs:
             /tmp/run.exit
             /tmp/out-lenient/report.json
             /tmp/out-strict/report.json
+            /tmp/out-lenient.tar.gz
