@@ -735,7 +735,7 @@ impl Gen {
                         let rt = format!("__rt{}", id);
                         let wb = self.write_back(other, &rn);
                         format!(
-                            "{{ let {rn} = {rc}; {pre}let {rt} = js_method(&mut {rn}, {prop}, {arr}); {wb} {rt} }}",
+                            "{{ let mut {rn} = {rc}; {pre}let {rt} = js_method(&mut {rn}, {prop}, {arr}); {wb} {rt} }}",
                             rn = rn,
                             rc = recv_code,
                             pre = pre,
