@@ -943,6 +943,20 @@ fn rust_string(s: &str) -> String {
     out
 }
 
+thread_local! {
+    static PROJECT_LINKS: std::cell::Cell<bool> = std::cell::Cell::new(false);
+}
+
+/// Project mode: emit `__qantara_fn_ids()` (function name -> dispatch id) so
+/// cross-file linking can resolve imported functions.
+pub fn set_project_links(v: bool) {
+    PROJECT_LINKS.with(|c| c.set(v));
+}
+
+fn project_links_enabled() -> bool {
+    PROJECT_LINKS.with(|c| c.get())
+}
+
 pub fn generate(stmts: &[JsStmt], label: &str) -> Result<String, Vec<String>> {
     let mut lower = Lower {
         defs: Vec::new(),
@@ -998,6 +1012,23 @@ pub fn generate(stmts: &[JsStmt], label: &str) -> Result<String, Vec<String>> {
     g.indent -= 1;
     g.line("}");
     g.out.push('\n');
+    if project_links_enabled() {
+        let mut ids: Vec<(String, usize)> = g
+            .fn_ids
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        ids.sort();
+        let parts: Vec<String> = ids
+            .iter()
+            .map(|(n, i)| format!("({}, {}usize)", rust_string(n), i))
+            .collect();
+        g.indent = 0;
+        g.line(&format!(
+            "pub fn __qantara_fn_ids() -> &'static [(&'static str, usize)] {{ &[{}] }}",
+            parts.join(", ")
+        ));
+    }
     for i in 0..defs_len {
         g.emit_function(i);
     }

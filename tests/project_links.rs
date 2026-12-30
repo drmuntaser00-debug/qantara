@@ -209,3 +209,45 @@ fn go_project_links_functions_in_same_package() {
         assert!(stdout.contains("5"), "stdout: {}", stdout);
     }
 }
+
+#[test]
+fn js_project_links_imported_function() {
+    let base = temp_dir("js");
+    let proj = base.join("jsproj");
+    let out = base.join("out");
+
+    write(
+        &proj.join("a.js"),
+        "export function add(a, b) {\n  return a + b;\n}\n",
+    );
+    write(
+        &proj.join("b.js"),
+        "import { add } from \"./a.js\";\nconsole.log(add(2, 3));\n",
+    );
+
+    let res = Command::new(bin())
+        .arg("build")
+        .arg(&proj)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "qantara build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&res.stdout),
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let report = fs::read_to_string(out.join("report.json")).unwrap();
+    assert!(report.contains("\"from_file\": \"b.js\""), "{}", report);
+    assert!(report.contains("\"to_file\": \"a.js\""), "{}", report);
+    assert!(report.contains("\"symbol\": \"add\""), "{}", report);
+    assert!(report.contains("\"status\": \"linked\""), "{}", report);
+    let b_rs = fs::read_to_string(out.join("src/js/b.rs")).unwrap();
+    assert!(b_rs.contains("crate::js::a::__f_"), "{}", b_rs);
+    assert!(b_rs.contains("use super::rt::*;"), "{}", b_rs);
+
+    if let Some(stdout) = build_and_run(&out, "jsproj") {
+        assert!(stdout.contains("5"), "stdout: {}", stdout);
+    }
+}

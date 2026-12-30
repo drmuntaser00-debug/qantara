@@ -582,11 +582,22 @@ pub fn build_project(
         slots.push(Slot::Job(idx));
     }
 
-    // Phase 1: standalone conversion of every file.
+    // Phase 1: standalone conversion of every file. JS/TS sources get their
+    // `export` markers stripped and the project link table enabled.
     for j in jobs.iter_mut() {
         let mut fopts = opts.clone();
         fopts.standalone = true;
-        match crate::convert_file_opts(&j.source, &j.abs, &fopts) {
+        let mut conv_src = j.source.clone();
+        let is_js = j.lang == Lang::Js || j.lang == Lang::Ts;
+        if is_js {
+            conv_src = crate::project_links::js_clean_source(&j.source);
+            crate::js::codegen::set_project_links(true);
+        }
+        let phase1_res = crate::convert_file_opts(&conv_src, &j.abs, &fopts);
+        if is_js {
+            crate::js::codegen::set_project_links(false);
+        }
+        match phase1_res {
             Ok(rust) => {
                 j.rust = Some(rust);
                 j.status = "converted".to_string();
@@ -711,6 +722,109 @@ pub fn build_project(
         }
     }
 
+    // JS/TS: link imported functions across modules via a shared runtime (v0.36.0).
+    let mut js_rt: HashMap<String, String> = HashMap::new();
+    {
+        let js_idx: Vec<usize> = (0..jobs.len())
+            .filter(|&i| jobs[i].lang == Lang::Js || jobs[i].lang == Lang::Ts)
+            .collect();
+        let inputs: Vec<crate::project_links::JsFileInput> = js_idx
+            .iter()
+            .map(|&i| crate::project_links::JsFileInput {
+                rel: jobs[i].rel.clone(),
+                full: jobs[i].full.clone(),
+                lang: jobs[i].lang.dir().to_string(),
+                source: jobs[i].source.clone(),
+                rust: jobs[i].rust.clone(),
+            })
+            .collect();
+        let plans = crate::project_links::plan_js(&inputs);
+        for (k, &ji) in js_idx.iter().enumerate() {
+            let plan = &plans[k];
+            for w in &plan.warnings {
+                eprintln!("qantara project: {}", w);
+            }
+            links.extend(plan.links.iter().cloned());
+            if let Some(new_src) = &plan.new_source {
+                let mut fopts = opts.clone();
+                fopts.standalone = true;
+                crate::js::codegen::set_project_links(true);
+                let res = crate::convert_file_opts(new_src, &jobs[ji].abs, &fopts);
+                crate::js::codegen::set_project_links(false);
+                match res {
+                    Ok(rust) => {
+                        jobs[ji].rust = Some(rust);
+                        jobs[ji].error = None;
+                    }
+                    Err(errs) => {
+                        let reason = if errs.is_empty() {
+                            "conversion failed".to_string()
+                        } else {
+                            errs.join("; ")
+                        };
+                        jobs[ji].rust = None;
+                        jobs[ji].error = Some(reason);
+                    }
+                }
+            }
+        }
+        for lang in [Lang::Js, Lang::Ts] {
+            let ld = lang.dir();
+            let idxs: Vec<usize> = js_idx
+                .iter()
+                .cloned()
+                .filter(|&i| jobs[i].lang == lang && jobs[i].rust.is_some())
+                .collect();
+            if idxs.len() < 2 {
+                continue;
+            }
+            let mut prefix: Option<String> = None;
+            let mut ok = true;
+            for &i in &idxs {
+                let code = jobs[i].rust.as_deref().unwrap_or("");
+                match crate::project_links::js_runtime_prefix(code) {
+                    Some(p) => match &prefix {
+                        None => prefix = Some(p),
+                        Some(q) => {
+                            if *q != p {
+                                ok = false;
+                            }
+                        }
+                    },
+                    None => ok = false,
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let p = match prefix {
+                Some(p) => p,
+                None => continue,
+            };
+            let rt = crate::project_links::js_make_runtime(&p);
+            let mut any = false;
+            for (k, &ji) in js_idx.iter().enumerate() {
+                if jobs[ji].lang != lang {
+                    continue;
+                }
+                if let Some(rust) = jobs[ji].rust.take() {
+                    match crate::project_links::js_rewrite_module(&rust, &plans[k].rewrites) {
+                        Some(newr) => {
+                            jobs[ji].rust = Some(newr);
+                            any = true;
+                        }
+                        None => {
+                            jobs[ji].rust = Some(rust);
+                        }
+                    }
+                }
+            }
+            if any {
+                js_rt.insert(ld.to_string(), rt);
+            }
+        }
+    }
+
     // Write modules, per-language mod.rs files and collect entry calls.
     let mut lang_mods: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut by_lang: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -817,6 +931,11 @@ pub fn build_project(
         let lang_dir = src_root.join(ld);
         fs::create_dir_all(&lang_dir)
             .map_err(|e| format!("cannot create {}: {}", lang_dir.display(), e))?;
+        if let Some(rt) = js_rt.get(*ld) {
+            fs::write(lang_dir.join("rt.rs"), rt)
+                .map_err(|e| format!("cannot write {}/rt.rs: {}", lang_dir.display(), e))?;
+            m.push_str("pub mod rt;\n");
+        }
         fs::write(lang_dir.join("mod.rs"), m)
             .map_err(|e| format!("cannot write {}/mod.rs: {}", lang_dir.display(), e))?;
         mod_decls.push_str(&format!("mod {};\n", ld));
