@@ -1,5 +1,15 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.31.0 (2026-12-30) — وضع المشروع: لغات مختلطة في crate واحد
+
+- **`qantara build <dir> -o <outdir>`** (و`qantara project <dir>`): يمشي على مجلد مشروع ويصنّف الملفات بالامتداد — `.py`، `.js`/`.mjs`، `.ts`/`.mts`، `.go` تتحوّل لوحدات Rust مستقلة تحت `src/<lang>/<module>.rs` بالواجهات الحالية، وأي حاجة تانية (`.dart`، `.html`، `.css`، `.java`، `.rb`، `.rs`، `.json`/`.yaml`/`.md`...) تتسجّل `skipped` بسبب واضح مش خطأ.
+- **الشجرة الناتجة**: `Cargo.toml` (edition 2021، بدون تبعيات) + `src/main.rs` (تعريفات `mod` ونداء `__qantara_entry()` لكل module عنده نقطة دخول: Python `if __name__ == "__main__"`/`main()`، Go `func main`، JS/TS دائمًا) + `src/<lang>/mod.rs` + `src/<lang>/<module>.rs`.
+- **أسماء آمنة ومتفرّدة**: حروف صغيرة، غير الـalnum → `_`، البداية برقم → `m_`، كلمة Rust محجوزة → `_m`، والتكرار → `_2`/`_3`.
+- **`report.json`**: لكل ملف `{path, lang, status, rust_module, reason}` + `summary` (`total`/`converted`/`skipped`/`error`/`by_lang`)، والأمر بيطبع ملخص بشري.
+- **الأخطاء**: strict افتراضيًا (الملف `error`، الأمر يخرج 1، وباقي الـcrate يتكتب)؛ `--lenient` يكتب stub فيه `panic!` ويدخله في `main.rs`.
+- **الحدود المعلنة**: مفيش نداءات بين اللغات في v0.31 (كل module مستقل)، والمجلدات المتجاهلة: `.git`/`node_modules`/`target`/`build`/`dist`/`__pycache__`/`.venv`/`venv`/`vendor`/`testdata`/`fixtures*`/أي مجلد يبدأ بنقطة/مجلد المخرجات لو جوه المشروع.
+- **اختبارات**: `tests/project.rs` (مشروع مختلط Python+JS+Go مع ملفات skipped، فحص الشجرة و`report.json`، `cargo build` وتشغيل الـcrate والتأكد من ترتيب السطور، strict/lenient، تنقية وتفريد الأسماء) + README (قسم «وضع المشروع (لغات مختلطة)») + Cargo.toml/Cargo.lock إلى 0.31.0.
+
 ## v0.30.0 (2026-12-30) — Python: توسيع QVal + stdlib جزء 3
 
 - **QVal breadth**: معاملات الدوال بتتحدد `QVal` لو call sites بتمرّر أكتر من نوع بدائي (`int/float/str/bool`)، والدوال بترجّع `QVal` لو الـreturn expressions مختلطة، والقوائم الحرفية المختلطة بقت `Vec<QVal>` مع `for` و`len()` والفهرسة و`append/remove/index/count/insert` و`in`، مع إبقاء أخطاء صريحة لاختلاط الأنواع غير البدائية. QVal بيشيل `Int/Float/Str/Bool` فقط.
