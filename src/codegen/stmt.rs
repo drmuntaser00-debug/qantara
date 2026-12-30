@@ -59,6 +59,10 @@ impl Gen {
                 let tmp = self.fresh("__unpack");
                 self.line(&format!("let {} = {};", tmp, raw));
                 for (i, (tgt, t)) in targets.iter().zip(ts.iter()).enumerate() {
+                    if tgt == "_" {
+                        self.line(&format!("let _ = {}.{};", tmp, i));
+                        continue;
+                    }
                     if self.declared.contains(tgt) {
                         let old = self.env.get(tgt).cloned().unwrap_or(Ty::Int);
                         if old != *t {
@@ -350,8 +354,10 @@ impl Gen {
                     for (v, t) in vars.iter().zip(ts.iter()) {
                         self.env.insert(v.clone(), t.clone());
                     }
-                    let pat: Vec<String> =
-                        vars.iter().map(|v| format!("mut {}", v)).collect();
+                    let pat: Vec<String> = vars
+                        .iter()
+                        .map(|v| if v == "_" { "_".to_string() } else { format!("mut {}", v) })
+                        .collect();
                     self.line(&format!(
                         "for ({}) in {} {{",
                         pat.join(", "),

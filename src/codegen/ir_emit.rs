@@ -409,8 +409,10 @@ impl Gen {
                     for (v, t) in vars.iter().zip(ts.iter()) {
                         self.env.insert(v.clone(), t.clone());
                     }
-                    let pat: Vec<String> =
-                        vars.iter().map(|v| format!("mut {}", v)).collect();
+                    let pat: Vec<String> = vars
+                        .iter()
+                        .map(|v| if v == "_" { "_".to_string() } else { format!("mut {}", v) })
+                        .collect();
                     self.line(&format!("for ({}) in {} {{", pat.join(", "), vec_code));
                     self.block_ir(body)?;
                     self.line("}");
