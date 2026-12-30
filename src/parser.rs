@@ -7,21 +7,22 @@ pub struct Parser {
     cols: Vec<usize>,
     pos: usize,
     pub lenient: bool,
+    gensym: usize,
 }
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
         let n = toks.len();
-        Parser { toks, lines: vec![0; n], cols: vec![0; n], pos: 0, lenient: false }
+        Parser { toks, lines: vec![0; n], cols: vec![0; n], pos: 0, lenient: false, gensym: 0 }
     }
 
     pub fn with_lines(toks: Vec<Token>, lines: Vec<usize>) -> Self {
         let n = toks.len();
-        Parser { toks, lines, cols: vec![0; n], pos: 0, lenient: false }
+        Parser { toks, lines, cols: vec![0; n], pos: 0, lenient: false, gensym: 0 }
     }
 
     pub fn with_spans(toks: Vec<Token>, lines: Vec<usize>, cols: Vec<usize>) -> Self {
-        Parser { toks, lines, cols, pos: 0, lenient: false }
+        Parser { toks, lines, cols, pos: 0, lenient: false, gensym: 0 }
     }
 
     pub fn parse_module(&mut self) -> Result<Vec<Stmt>, String> {
@@ -184,7 +185,69 @@ impl Parser {
                 }
                 Token::Comma | Token::Assign if depth == 0 => return Ok(()),
                 Token::Eof => return Ok(()),
+                Token::Newline | Token::Indent | Token::Dedent if depth == 0 => return Ok(()),
                 Token::Colon if depth == 0 => return Ok(()),
+                _ => {
+                    self.next();
+                }
+            }
+        }
+    }
+
+    fn capture_annotation(&mut self) -> Result<String, String> {
+        let mut depth = 0i32;
+        let mut out = String::new();
+        loop {
+            match self.peek() {
+                Token::LParen | Token::LBracket | Token::LBrace => {
+                    depth += 1;
+                    let t = self.next();
+                    match t {
+                        Token::LParen => out.push('('),
+                        Token::LBracket => out.push('['),
+                        _ => out.push('{'),
+                    }
+                }
+                Token::RParen | Token::RBracket | Token::RBrace => {
+                    if depth == 0 {
+                        return Ok(out);
+                    }
+                    depth -= 1;
+                    let t = self.next();
+                    match t {
+                        Token::RParen => out.push(')'),
+                        Token::RBracket => out.push(']'),
+                        _ => out.push('}'),
+                    }
+                }
+                Token::Comma | Token::Assign | Token::Colon if depth == 0 => return Ok(out),
+                Token::Eof | Token::Newline | Token::Indent | Token::Dedent if depth == 0 => {
+                    return Ok(out)
+                }
+                Token::Name(n) => {
+                    out.push_str(&n);
+                    self.next();
+                }
+                Token::Str(x) => {
+                    out.push_str(&x);
+                    self.next();
+                }
+                Token::Dot => {
+                    out.push('.');
+                    self.next();
+                }
+                Token::Comma => {
+                    out.push(',');
+                    self.next();
+                }
+                Token::Pipe => {
+                    out.push('|');
+                    self.next();
+                }
+                Token::Star => {
+                    out.push('*');
+                    self.next();
+                }
                 _ => {
                     self.next();
                 }
@@ -333,12 +396,20 @@ impl Parser {
             if self.at(&Token::Pow) {
                 self.next();
                 let name = self.expect_name()?;
+                let annot = if self.at(&Token::Colon) {
+                    self.next();
+                    let a = self.capture_annotation()?;
+                    if a.is_empty() { None } else { Some(a) }
+                } else {
+                    None
+                };
                 params.push(Param {
                     name,
                     default: None,
                     vararg: false,
                     varkw: true,
                     kwonly: true,
+                    annot,
                 });
                 seen_varkw = true;
                 if self.at(&Token::Comma) {
@@ -370,10 +441,13 @@ impl Parser {
                 }
                 seen_star = true;
                 let name = self.expect_name()?;
-                if self.at(&Token::Colon) {
+                let annot = if self.at(&Token::Colon) {
                     self.next();
-                    self.skip_annotation()?;
-                }
+                    let a = self.capture_annotation()?;
+                    if a.is_empty() { None } else { Some(a) }
+                } else {
+                    None
+                };
                 if self.at(&Token::Assign) {
                     return Err("*args cannot have a default value".to_string());
                 }
@@ -383,6 +457,7 @@ impl Parser {
                     vararg: true,
                     varkw: false,
                     kwonly: false,
+                    annot,
                 });
                 kwonly_mode = true;
                 if self.at(&Token::Comma) {
@@ -393,10 +468,13 @@ impl Parser {
                 continue;
             }
             let name = self.expect_name()?;
-            if self.at(&Token::Colon) {
+            let annot = if self.at(&Token::Colon) {
                 self.next();
-                self.skip_annotation()?;
-            }
+                let a = self.capture_annotation()?;
+                if a.is_empty() { None } else { Some(a) }
+            } else {
+                None
+            };
             let default = if self.at(&Token::Assign) {
                 self.next();
                 Some(self.parse_expr()?)
@@ -418,6 +496,7 @@ impl Parser {
                 vararg: false,
                 varkw: false,
                 kwonly: kwonly_mode,
+                annot,
             });
             if self.at(&Token::Comma) {
                 self.next();
@@ -457,6 +536,7 @@ impl Parser {
             Token::PipeAssign => Some(BinOp::BitOr),
             Token::AmpAssign => Some(BinOp::BitAnd),
             Token::CaretAssign => Some(BinOp::BitXor),
+            Token::PercentAssign => Some(BinOp::Mod),
             _ => None,
         }
     }
@@ -706,25 +786,56 @@ impl Parser {
                 let mut base = None;
                 if self.at(&Token::LParen) {
                     self.next();
-                    if !self.at(&Token::RParen) {
-                        let b = self.parse_dotted_name()?;
+                    while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
                         if self.at(&Token::Comma) {
-                            if self.lenient {
-                                eprintln!(
-                                    "line {}: warning[E010]: multiple inheritance is not supported; keeping first base only",
-                                    self.cur_line()
-                                );
-                                while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
+                            self.next();
+                            continue;
+                        }
+                        let is_kw = matches!(self.peek(), Token::Name(_))
+                            && self.peek_at(1) == &Token::Assign;
+                        if is_kw {
+                            self.next();
+                            self.next();
+                            let _ = self.parse_expr()?;
+                        } else {
+                            let mut b = self.parse_dotted_name()?;
+                            while self.at(&Token::LBracket) {
+                                self.next();
+                                let mut d = 1usize;
+                                while d > 0 && !self.at(&Token::Eof) {
+                                    match self.peek() {
+                                        Token::LBracket => d += 1,
+                                        Token::RBracket => d -= 1,
+                                        _ => {}
+                                    }
                                     self.next();
                                 }
+                                b.push_str("[]");
+                            }
+                            if base.is_some() {
+                                if self.lenient {
+                                    eprintln!(
+                                        "line {}: warning[E010]: multiple inheritance is not supported; keeping first base only",
+                                        self.cur_line()
+                                    );
+                                } else {
+                                    return Err(
+                                        "multiple inheritance is not supported; only a single base class is allowed"
+                                            .to_string(),
+                                    );
+                                }
                             } else {
-                                return Err(
-                                    "multiple inheritance is not supported; only a single base class is allowed"
-                                        .to_string(),
-                                );
+                                base = Some(b);
                             }
                         }
-                        base = Some(b);
+                        if self.at(&Token::Comma) {
+                            self.next();
+                        } else if !self.at(&Token::RParen) {
+                            return Err(self.pos_err(format!(
+                                "expected RParen, found {:?}",
+                                self.peek()
+                            )));
+                        }
                     }
                     self.expect(&Token::RParen)?;
                 }
@@ -759,22 +870,52 @@ impl Parser {
                 self.next();
                 let mut cond = self.parse_expr()?;
                 self.expect(&Token::Colon)?;
-                let body = self.parse_block()?;
+                let mut body = self.parse_block()?;
+                let mut else_info: Option<(String, Vec<Stmt>)> = None;
+                if self.at(&Token::KwElse) {
+                    self.next();
+                    self.expect(&Token::Colon)?;
+                    let eb = self.parse_block()?;
+                    self.gensym += 1;
+                    let flag = format!("__q_loop_else_{}", self.gensym);
+                    body = rewrite_loop_else_breaks(&body, &flag);
+                    else_info = Some((flag, eb));
+                }
                 let mut pre: Vec<(String, Expr)> = Vec::new();
                 extract_walrus(&mut cond, &mut pre);
-                if pre.is_empty() {
-                    Ok(Stmt::While { cond, body })
+                let base_stmt = if pre.is_empty() {
+                    Stmt::While { cond, body }
                 } else {
                     let mut stmts: Vec<Stmt> = pre
                         .into_iter()
                         .map(|(n, v)| Stmt::Assign { name: n, value: v })
                         .collect();
                     stmts.push(Stmt::While { cond, body });
-                    Ok(Stmt::If {
+                    Stmt::If {
                         cond: Expr::Bool(true),
                         body: stmts,
                         orelse: Vec::new(),
+                    }
+                };
+                if let Some((flag, eb)) = else_info {
+                    Ok(Stmt::If {
+                        cond: Expr::Bool(true),
+                        body: vec![
+                            Stmt::Assign {
+                                name: flag.clone(),
+                                value: Expr::Bool(true),
+                            },
+                            base_stmt,
+                            Stmt::If {
+                                cond: Expr::Name(flag),
+                                body: eb,
+                                orelse: Vec::new(),
+                            },
+                        ],
+                        orelse: Vec::new(),
                     })
+                } else {
+                    Ok(base_stmt)
                 }
             }
             Token::KwFor => {
@@ -800,29 +941,64 @@ impl Parser {
                 self.expect(&Token::KwIn)?;
                 let iter = self.parse_expr()?;
                 self.expect(&Token::Colon)?;
-                let body = self.parse_block()?;
+                let mut body = self.parse_block()?;
+                let mut else_info: Option<(String, Vec<Stmt>)> = None;
+                if self.at(&Token::KwElse) {
+                    self.next();
+                    self.expect(&Token::Colon)?;
+                    let eb = self.parse_block()?;
+                    self.gensym += 1;
+                    let flag = format!("__q_loop_else_{}", self.gensym);
+                    body = rewrite_loop_else_breaks(&body, &flag);
+                    else_info = Some((flag, eb));
+                }
+                let mut range_stmt = None;
                 if vars.len() == 1 {
                     if let Expr::Call { name, args, kwargs } = iter.clone() {
                         if name == "range" && kwargs.is_empty() {
                             if args.is_empty() || args.len() > 3 {
                                 return Err("range() takes 1 to 3 arguments".to_string());
                             }
-                            let (start, end, step) = match args.len() {
+                            let (start_e, end_e, step_e) = match args.len() {
                                 1 => (Expr::Int(0), args[0].clone(), None),
                                 2 => (args[0].clone(), args[1].clone(), None),
                                 _ => (args[0].clone(), args[1].clone(), Some(args[2].clone())),
                             };
-                            return Ok(Stmt::ForRange {
+                            range_stmt = Some(Stmt::ForRange {
                                 var: vars.remove(0),
-                                start,
-                                end,
-                                step,
-                                body,
+                                start: start_e,
+                                end: end_e,
+                                step: step_e,
+                                body: body.clone(),
                             });
                         }
                     }
                 }
-                Ok(Stmt::ForIn { vars, iter, body })
+                let base_stmt = if let Some(r) = range_stmt {
+                    r
+                } else {
+                    Stmt::ForIn { vars, iter, body }
+                };
+                if let Some((flag, eb)) = else_info {
+                    Ok(Stmt::If {
+                        cond: Expr::Bool(true),
+                        body: vec![
+                            Stmt::Assign {
+                                name: flag.clone(),
+                                value: Expr::Bool(true),
+                            },
+                            base_stmt,
+                            Stmt::If {
+                                cond: Expr::Name(flag),
+                                body: eb,
+                                orelse: Vec::new(),
+                            },
+                        ],
+                        orelse: Vec::new(),
+                    })
+                } else {
+                    Ok(base_stmt)
+                }
             }
             Token::KwReturn => {
                 self.next();
@@ -887,9 +1063,16 @@ impl Parser {
             Token::KwFrom => {
                 self.next();
                 let mut level = 0usize;
-                while self.at(&Token::Dot) {
-                    self.next();
-                    level += 1;
+                loop {
+                    if self.at(&Token::Dot) {
+                        self.next();
+                        level += 1;
+                    } else if self.at(&Token::Ellipsis) {
+                        self.next();
+                        level += 3;
+                    } else {
+                        break;
+                    }
                 }
                 let mut module = if matches!(self.peek(), Token::Name(_)) {
                     self.parse_dotted_name()?
@@ -1164,16 +1347,35 @@ impl Parser {
             }
             Token::KwWith => {
                 self.next();
-                let mut items: Vec<(Expr, Option<String>)> = Vec::new();
+                let mut items: Vec<(Expr, Option<Vec<String>>)> = Vec::new();
                 loop {
                     let e = self.parse_expr()?;
-                    let as_name = if self.at(&Token::KwAs) {
+                    let as_names = if self.at(&Token::KwAs) {
                         self.next();
-                        Some(self.expect_name()?)
+                        let mut names: Vec<String> = Vec::new();
+                        if self.at(&Token::LParen) {
+                            self.next();
+                            while !self.at(&Token::RParen) && !self.at(&Token::Eof) {
+                                if self.at(&Token::Comma) {
+                                    self.next();
+                                    continue;
+                                }
+                                names.push(self.expect_name()?);
+                                if self.at(&Token::Comma) {
+                                    self.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                            self.expect(&Token::RParen)?;
+                        } else {
+                            names.push(self.expect_name()?);
+                        }
+                        Some(names)
                     } else {
                         None
                     };
-                    items.push((e, as_name));
+                    items.push((e, as_names));
                     if self.at(&Token::Comma) {
                         self.next();
                         if self.at(&Token::Colon) {
@@ -1185,7 +1387,9 @@ impl Parser {
                 }
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
-                if items.len() == 1 && items[0].1.is_some() {
+                if items.len() == 1
+                    && matches!(&items[0].1, Some(n) if n.len() == 1)
+                {
                     let open_parts = match &items[0].0 {
                         Expr::Call { name, args, kwargs }
                             if name == "open"
@@ -1204,7 +1408,7 @@ impl Parser {
                         _ => None,
                     };
                     if let Some((path_expr, mode)) = open_parts {
-                        let as_name = items.remove(0).1.unwrap();
+                        let as_name = items.remove(0).1.unwrap().remove(0);
                         return Ok(Stmt::With {
                             path: path_expr,
                             mode,
@@ -1218,10 +1422,20 @@ impl Parser {
                     self.cur_line()
                 );
                 let mut wrapped: Vec<Stmt> = Vec::new();
-                for (expr, as_name) in items {
-                    match as_name {
-                        Some(n) => wrapped.push(Stmt::Assign { name: n, value: expr }),
+                for (expr, as_names) in items {
+                    match as_names {
                         None => wrapped.push(Stmt::ExprStmt(expr)),
+                        Some(mut names) if names.len() == 1 => wrapped.push(Stmt::Assign {
+                            name: names.remove(0),
+                            value: expr,
+                        }),
+                        Some(names) => {
+                            let targets: Vec<Expr> =
+                                names.into_iter().map(Expr::Name).collect();
+                            self.gensym += 1;
+                            let uniq = self.gensym;
+                            wrapped.push(build_tuple_assign(targets, expr, uniq)?);
+                        }
                     }
                 }
                 wrapped.extend(body);
@@ -1342,37 +1556,7 @@ impl Parser {
                 );
                 if is_assign && self.peek_at(1) == &Token::Assign {
                     let first = self.expect_name()?;
-                    self.next();
-                    let mut rhs = self.parse_assign_rhs()?;
-                    let mut names = vec![first];
-                    while self.at(&Token::Assign) {
-                        if let Expr::Name(n) = &rhs {
-                            names.push(n.clone());
-                        } else {
-                            return Err("chained assignment targets must be names".to_string());
-                        }
-                        self.next();
-                        rhs = self.parse_assign_rhs()?;
-                    }
-                    self.expect(&Token::Newline)?;
-                    if names.len() == 1 {
-                        return Ok(Stmt::Assign {
-                            name: names.remove(0),
-                            value: rhs,
-                        });
-                    }
-                    let body = names
-                        .into_iter()
-                        .map(|n| Stmt::Assign {
-                            name: n,
-                            value: rhs.clone(),
-                        })
-                        .collect();
-                    return Ok(Stmt::If {
-                        cond: Expr::Bool(true),
-                        body,
-                        orelse: Vec::new(),
-                    });
+                    return self.finish_assign_or_expr(Expr::Name(first));
                 }
                 if is_assign {
                     let name = self.expect_name()?;
@@ -1395,6 +1579,11 @@ impl Parser {
             | Token::Float(_) | Token::Str(_) | Token::FStr(_) => {
                 let e = self.parse_expr()?;
                 self.finish_assign_or_expr(e)
+            }
+            Token::Ellipsis => {
+                self.next();
+                self.expect(&Token::Newline)?;
+                Ok(Stmt::Pass)
             }
             other => Err(format!("unsupported statement starting with {:?}", other)),
         }
@@ -1427,6 +1616,42 @@ impl Parser {
             out.push(self.expect_name()?);
         }
         Ok(())
+    }
+
+    fn emit_assign_target(&mut self, target: Expr, value: Expr, uniq: usize) -> Result<Stmt, String> {
+        match target {
+            Expr::Index { obj, idx } => Ok(Stmt::IndexAssign {
+                obj: *obj,
+                idx: *idx,
+                value,
+            }),
+            Expr::Attr { obj, name } => Ok(Stmt::AttrAssign {
+                obj: *obj,
+                attr: name,
+                value,
+            }),
+            Expr::Name(n) => Ok(Stmt::Assign { name: n, value }),
+            Expr::Tuple(items) | Expr::List(items) => build_tuple_assign(items, value, uniq),
+            Expr::Slice { obj, start, stop, step } => {
+                if step.is_some() {
+                    return Err("slice assignment with a step is not supported".to_string());
+                }
+                let start_e = match start {
+                    Some(x) => *x,
+                    None => Expr::None,
+                };
+                let stop_e = match stop {
+                    Some(x) => *x,
+                    None => Expr::None,
+                };
+                Ok(Stmt::ExprStmt(Expr::Call {
+                    name: "__qantara_slice_assign".to_string(),
+                    args: vec![*obj, start_e, stop_e, value],
+                    kwargs: Vec::new(),
+                }))
+            }
+            _ => Err("unsupported assignment target".to_string()),
+        }
     }
 
     fn finish_assign_or_expr(&mut self, e: Expr) -> Result<Stmt, String> {
@@ -1533,45 +1758,40 @@ impl Parser {
             return build_tuple_assign(targets, value, uniq);
         }
         if self.at(&Token::Assign) {
-            self.next();
-            let value = self.parse_assign_rhs()?;
+            let mut targets: Vec<Expr> = vec![e];
+            let mut value_opt: Option<Expr> = None;
+            loop {
+                self.next();
+                let rhs = self.parse_assign_rhs()?;
+                if self.at(&Token::Assign) {
+                    targets.push(rhs);
+                    continue;
+                }
+                value_opt = Some(rhs);
+                break;
+            }
+            let value = value_opt.unwrap();
             self.expect(&Token::Newline)?;
             let uniq = self.pos;
-            return match e {
-                Expr::Index { obj, idx } => Ok(Stmt::IndexAssign {
-                    obj: *obj,
-                    idx: *idx,
-                    value,
-                }),
-                Expr::Attr { obj, name } => Ok(Stmt::AttrAssign {
-                    obj: *obj,
-                    attr: name,
-                    value,
-                }),
-                Expr::Name(n) => Ok(Stmt::Assign { name: n, value }),
-                Expr::Tuple(items) => build_tuple_assign(items, value, uniq),
-                Expr::Slice { obj, start, stop, step } => {
-                    if step.is_some() {
-                        return Err(
-                            "slice assignment with a step is not supported".to_string()
-                        );
-                    }
-                    let start_e = match start {
-                        Some(x) => *x,
-                        None => Expr::None,
-                    };
-                    let stop_e = match stop {
-                        Some(x) => *x,
-                        None => Expr::None,
-                    };
-                    Ok(Stmt::ExprStmt(Expr::Call {
-                        name: "__qantara_slice_assign".to_string(),
-                        args: vec![*obj, start_e, stop_e, value],
-                        kwargs: Vec::new(),
-                    }))
-                }
-                _ => Err("unsupported assignment target".to_string()),
-            };
+            if targets.len() == 1 {
+                let t = targets.remove(0);
+                return self.emit_assign_target(t, value, uniq);
+            }
+            self.gensym += 1;
+            let tmp = format!("__q_chain_{}", self.gensym);
+            let mut body = vec![Stmt::Assign {
+                name: tmp.clone(),
+                value,
+            }];
+            for t in targets {
+                let st = self.emit_assign_target(t, Expr::Name(tmp.clone()), uniq)?;
+                body.push(st);
+            }
+            return Ok(Stmt::If {
+                cond: Expr::Bool(true),
+                body,
+                orelse: Vec::new(),
+            });
         }
         if let Some(bop) = Self::is_aug_assign(self.peek()) {
             self.next();
@@ -1589,6 +1809,18 @@ impl Parser {
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
         let body = self.parse_or()?;
+        if self.at(&Token::Colon) && self.peek_at(1) == &Token::Assign {
+            if let Expr::Name(n) = body.clone() {
+                self.next();
+                self.next();
+                let val = self.parse_expr()?;
+                return Ok(Expr::Call {
+                    name: "__qantara_walrus".to_string(),
+                    args: vec![Expr::Str(n), val],
+                    kwargs: Vec::new(),
+                });
+            }
+        }
         if self.at(&Token::KwIf) {
             self.next();
             let cond = self.parse_or()?;
@@ -1826,6 +2058,14 @@ impl Parser {
             Token::Plus => {
                 self.next();
                 self.parse_unary()
+            }
+            Token::Tilde => {
+                self.next();
+                let e = self.parse_unary()?;
+                Ok(Expr::Unary {
+                    op: UnOp::BitNot,
+                    e: Box::new(e),
+                })
             }
             _ => self.parse_power(),
         }
@@ -2092,23 +2332,107 @@ impl Parser {
         Ok(cond.map(Box::new))
     }
 
-    fn parse_comp_tail(&mut self) -> Result<(String, Expr, Option<Box<Expr>>), String> {
-        self.expect(&Token::KwFor)?;
-        let var = self.parse_comp_var_list()?;
-        self.expect(&Token::KwIn)?;
-        let iter = self.parse_or()?;
-        let cond = self.parse_comp_cond()?;
-        Ok((var, iter, cond))
+    fn parse_comp_clauses(&mut self) -> Result<Vec<(String, Expr, Option<Box<Expr>>)>, String> {
+        let mut out = Vec::new();
+        while self.at(&Token::KwFor) {
+            self.next();
+            let var = self.parse_comp_var_list()?;
+            self.expect(&Token::KwIn)?;
+            let iter = self.parse_or()?;
+            let cond = self.parse_comp_cond()?;
+            out.push((var, iter, cond));
+        }
+        if out.is_empty() {
+            return Err(self.pos_err("expected 'for' in comprehension".to_string()));
+        }
+        Ok(out)
+    }
+
+    fn build_list_comp(
+        &mut self,
+        elem: Expr,
+        clauses: Vec<(String, Expr, Option<Box<Expr>>)>,
+    ) -> Expr {
+        if clauses.len() == 1 {
+            let (var, iter, cond) = clauses.into_iter().next().unwrap();
+            return Expr::ListComp {
+                elem: Box::new(elem),
+                var,
+                iter: Box::new(iter),
+                cond,
+            };
+        }
+        let mut args = vec![elem];
+        for (var, iter, cond) in clauses {
+            args.push(Expr::Str(var));
+            args.push(iter);
+            args.push(cond.map(|c| *c).unwrap_or(Expr::Bool(true)));
+        }
+        Expr::Call {
+            name: "__qantara_listcomp_chain".to_string(),
+            args,
+            kwargs: Vec::new(),
+        }
+    }
+
+    fn build_synthetic_comp(
+        &mut self,
+        kind: &str,
+        k: Option<Expr>,
+        elem: Expr,
+        clauses: Vec<(String, Expr, Option<Box<Expr>>)>,
+    ) -> Expr {
+        if clauses.len() == 1 {
+            let (var, iter, cond) = clauses.into_iter().next().unwrap();
+            if kind == "dict" {
+                return Expr::Call {
+                    name: "__qantara_dictcomp".to_string(),
+                    args: vec![
+                        k.unwrap(),
+                        elem,
+                        iter,
+                        Expr::Str(var),
+                        cond.map(|c| *c).unwrap_or(Expr::Bool(true)),
+                    ],
+                    kwargs: Vec::new(),
+                };
+            }
+            return Expr::Call {
+                name: "__qantara_setcomp".to_string(),
+                args: vec![
+                    elem,
+                    iter,
+                    Expr::Str(var),
+                    cond.map(|c| *c).unwrap_or(Expr::Bool(true)),
+                ],
+                kwargs: Vec::new(),
+            };
+        }
+        let mut args = Vec::new();
+        if kind == "dict" {
+            args.push(k.unwrap());
+        }
+        args.push(elem);
+        for (var, iter, cond) in clauses {
+            args.push(Expr::Str(var));
+            args.push(iter);
+            args.push(cond.map(|c| *c).unwrap_or(Expr::Bool(true)));
+        }
+        let name = if kind == "dict" {
+            "__qantara_dictcomp_chain"
+        } else {
+            "__qantara_setcomp_chain"
+        };
+        Expr::Call {
+            name: name.to_string(),
+            args,
+            kwargs: Vec::new(),
+        }
     }
 
     fn parse_comp(&mut self, elem: Expr) -> Result<Expr, String> {
-        let (var, iter, cond) = self.parse_comp_tail()?;
-        Ok(Expr::ListComp {
-            elem: Box::new(elem),
-            var,
-            iter: Box::new(iter),
-            cond,
-        })
+        let clauses = self.parse_comp_clauses()?;
+        Ok(self.build_list_comp(elem, clauses))
     }
 
     fn parse_star_splat_item(&mut self) -> Result<Option<Expr>, String> {
@@ -2153,6 +2477,10 @@ impl Parser {
                 Ok(Expr::Bool(false))
             }
             Token::KwNone => {
+                self.next();
+                Ok(Expr::None)
+            }
+            Token::Ellipsis => {
                 self.next();
                 Ok(Expr::None)
             }
@@ -2369,19 +2697,9 @@ impl Parser {
                     self.next();
                     let v = self.parse_expr()?;
                     if self.at(&Token::KwFor) {
-                        let (var, iter, cond) = self.parse_comp_tail()?;
+                        let clauses = self.parse_comp_clauses()?;
                         self.expect(&Token::RBrace)?;
-                        return Ok(Expr::Call {
-                            name: "__qantara_dictcomp".to_string(),
-                            args: vec![
-                                first,
-                                v,
-                                iter,
-                                Expr::Str(var),
-                                cond.map(|c| *c).unwrap_or(Expr::Bool(true)),
-                            ],
-                            kwargs: Vec::new(),
-                        });
+                        return Ok(self.build_synthetic_comp("dict", Some(first), v, clauses));
                     }
                     pairs.push((first, v));
                     while self.at(&Token::Comma) {
@@ -2410,18 +2728,9 @@ impl Parser {
                     self.expect(&Token::RBrace)?;
                     Ok(Expr::Dict(pairs))
                 } else if self.at(&Token::KwFor) {
-                    let (var, iter, cond) = self.parse_comp_tail()?;
+                    let clauses = self.parse_comp_clauses()?;
                     self.expect(&Token::RBrace)?;
-                    Ok(Expr::Call {
-                        name: "__qantara_setcomp".to_string(),
-                        args: vec![
-                            first,
-                            iter,
-                            Expr::Str(var),
-                            cond.map(|c| *c).unwrap_or(Expr::Bool(true)),
-                        ],
-                        kwargs: Vec::new(),
-                    })
+                    Ok(self.build_synthetic_comp("set", None, first, clauses))
                 } else {
                     let mut items = vec![first];
                     while self.at(&Token::Comma) {
@@ -2658,7 +2967,7 @@ fn build_tuple_assign(targets: Vec<Expr>, value: Expr, uniq: usize) -> Result<St
                 attr: name,
                 value,
             }),
-            Expr::Tuple(items) => {
+            Expr::Tuple(items) | Expr::List(items) => {
                 for (j, it) in items.into_iter().enumerate() {
                     let sub = Expr::Index {
                         obj: Box::new(value.clone()),
@@ -2783,4 +3092,63 @@ fn extract_walrus(e: &mut Expr, out: &mut Vec<(String, Expr)>) {
         }
         _ => {}
     }
+}
+
+
+fn rewrite_loop_else_breaks(stmts: &[Stmt], flag: &str) -> Vec<Stmt> {
+    let mut out = Vec::new();
+    for s in stmts {
+        match s {
+            Stmt::Break => {
+                out.push(Stmt::Assign {
+                    name: flag.to_string(),
+                    value: Expr::Bool(false),
+                });
+                out.push(Stmt::Break);
+            }
+            Stmt::If { cond, body, orelse } => out.push(Stmt::If {
+                cond: cond.clone(),
+                body: rewrite_loop_else_breaks(body, flag),
+                orelse: rewrite_loop_else_breaks(orelse, flag),
+            }),
+            Stmt::Try { body, handlers, orelse, finally } => {
+                let handlers2 = handlers
+                    .iter()
+                    .map(|h| ExceptHandler {
+                        kinds: h.kinds.clone(),
+                        name: h.name.clone(),
+                        body: rewrite_loop_else_breaks(&h.body, flag),
+                    })
+                    .collect();
+                out.push(Stmt::Try {
+                    body: rewrite_loop_else_breaks(body, flag),
+                    handlers: handlers2,
+                    orelse: rewrite_loop_else_breaks(orelse, flag),
+                    finally: rewrite_loop_else_breaks(finally, flag),
+                });
+            }
+            Stmt::With { path, mode, as_name, body } => out.push(Stmt::With {
+                path: path.clone(),
+                mode: mode.clone(),
+                as_name: as_name.clone(),
+                body: rewrite_loop_else_breaks(body, flag),
+            }),
+            Stmt::Match { subject, cases } => {
+                let cases2 = cases
+                    .iter()
+                    .map(|c| MatchCase {
+                        patterns: c.patterns.clone(),
+                        guard: c.guard.clone(),
+                        body: rewrite_loop_else_breaks(&c.body, flag),
+                    })
+                    .collect();
+                out.push(Stmt::Match {
+                    subject: subject.clone(),
+                    cases: cases2,
+                });
+            }
+            _ => out.push(s.clone()),
+        }
+    }
+    out
 }

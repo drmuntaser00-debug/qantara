@@ -22,6 +22,7 @@ pub enum BoolOp {
 pub enum UnOp {
     Not,
     Neg,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -58,6 +59,7 @@ pub struct Param {
     pub vararg: bool,
     pub varkw: bool,
     pub kwonly: bool,
+    pub annot: Option<String>,
 }
 
 #[derive(Debug, Clone)]

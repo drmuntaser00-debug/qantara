@@ -44,9 +44,12 @@ pub enum Token {
     Minus,
     Star,
     Pow,
+    Tilde,
+    Ellipsis,
     Slash,
     FloorDiv,
     Percent,
+    PercentAssign,
     Assign,
     PlusAssign,
     MinusAssign,
@@ -526,7 +529,7 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
             }
             return Err(format!("line {}:{}: unexpected '\\'", ln, col));
         }
-        if c.is_ascii_digit() {
+        if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) {
             let start = i;
             if c == '0'
                 && i + 1 < chars.len()
@@ -766,6 +769,7 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
                 ('|', '=') => Some(Token::PipeAssign),
                 ('&', '=') => Some(Token::AmpAssign),
                 ('^', '=') => Some(Token::CaretAssign),
+                ('%', '=') => Some(Token::PercentAssign),
                 _ => None,
             };
             if let Some(t) = t2 {
@@ -795,7 +799,16 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
             '}' => Token::RBrace,
             ',' => Token::Comma,
             ':' => Token::Colon,
-            '.' => Token::Dot,
+            '~' => Token::Tilde,
+            '.' => {
+                if i + 2 < chars.len() && chars[i + 1] == '.' && chars[i + 2] == '.' {
+                    out.push(Token::Ellipsis);
+                    out_spans.push((ln, col));
+                    i += 3;
+                    continue;
+                }
+                Token::Dot
+            }
             '@' => Token::At,
             _ => return Err(format!("line {}:{}: unexpected character '{}'", ln, col, c)),
         };

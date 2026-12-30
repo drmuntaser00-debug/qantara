@@ -87,11 +87,17 @@ fn split_top_level(
     let mut cur_cols: Vec<usize> = Vec::new();
     let mut indent = 0i32;
     let mut depth = 0i32;
+    let mut decorator_pending = false;
     let n = toks.len();
     for i in 0..n {
         let t = &toks[i];
         if matches!(t, Token::Eof) {
             break;
+        }
+        if cur_toks.iter().all(|x| matches!(x, Token::Newline | Token::Indent | Token::Dedent))
+            && matches!(t, Token::At)
+        {
+            decorator_pending = true;
         }
         cur_toks.push(t.clone());
         cur_lines.push(lines.get(i).copied().unwrap_or(0));
@@ -114,8 +120,31 @@ fn split_top_level(
         let is_nl = matches!(t, Token::Newline);
         let is_dedent = matches!(t, Token::Dedent);
         let next_is_indent = i + 1 < n && matches!(toks[i + 1], Token::Indent);
-        let boundary =
+        let mut next_significant = i + 1;
+        while next_significant < n
+            && matches!(
+                toks[next_significant],
+                Token::Newline | Token::Indent | Token::Dedent
+            )
+        {
+            next_significant += 1;
+        }
+        let next_continues = next_significant < n
+            && matches!(
+                toks[next_significant],
+                Token::KwElse
+                    | Token::KwElif
+                    | Token::KwExcept
+                    | Token::KwFinally
+            );
+        let mut boundary =
             depth == 0 && indent == 0 && ((is_nl && !next_is_indent) || is_dedent);
+        if boundary && next_continues {
+            boundary = false;
+        }
+        if boundary && is_nl && decorator_pending {
+            boundary = false;
+        }
         if boundary {
             let has_code = cur_toks
                 .iter()
@@ -131,6 +160,7 @@ fn split_top_level(
             cur_toks.clear();
             cur_lines.clear();
             cur_cols.clear();
+            decorator_pending = false;
         }
     }
     if !cur_toks.is_empty() {
