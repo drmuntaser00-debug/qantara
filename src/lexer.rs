@@ -133,6 +133,7 @@ fn read_quoted(
     triple: bool,
     start_col: usize,
     line_start: &mut usize,
+    raw: bool,
 ) -> Result<(String, usize), String> {
     let q = chars[start];
     let mut i = start + if triple { 3 } else { 1 };
@@ -165,6 +166,16 @@ fn read_quoted(
                 return Err(format!("line {}:{}: unterminated string", *ln, start_col));
             }
             let e = chars[i + 1];
+            if raw {
+                s2.push('\\');
+                s2.push(e);
+                if e == '\n' {
+                    *ln += 1;
+                    *line_start = i + 2;
+                }
+                i += 2;
+                continue;
+            }
             match e {
                 'n' => s2.push('\n'),
                 't' => s2.push('\t'),
@@ -191,6 +202,206 @@ fn read_quoted(
         i += 1;
     }
     Ok((s2, i))
+}
+
+/// Scan a Python f-string (including 3.12+ nested quotes inside {expr}).
+/// Literal text escapes are decoded (unless raw); expression text is kept
+/// verbatim so the expression tokenizer can decode its own strings.
+fn read_fstring(
+    chars: &[char],
+    start: usize,
+    ln: &mut usize,
+    triple: bool,
+    start_col: usize,
+    line_start: &mut usize,
+    raw: bool,
+) -> Result<(String, usize), String> {
+    let q = chars[start];
+    let mut i = start + if triple { 3 } else { 1 };
+    let mut out = String::new();
+    let mut depth: i32 = 0;
+    loop {
+        if i >= chars.len() {
+            return Err(format!("line {}:{}: unterminated f-string", *ln, start_col));
+        }
+        let ch = chars[i];
+        if depth == 0 {
+            if triple && ch == q && i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q {
+                i += 3;
+                break;
+            }
+            if !triple && ch == q {
+                i += 1;
+                break;
+            }
+            if ch == '\n' {
+                if !triple {
+                    return Err(format!("line {}:{}: unterminated f-string", *ln, start_col));
+                }
+                out.push('\n');
+                *ln += 1;
+                i += 1;
+                *line_start = i;
+                continue;
+            }
+            if ch == '\\' {
+                if i + 1 >= chars.len() {
+                    return Err(format!("line {}:{}: unterminated f-string", *ln, start_col));
+                }
+                let e = chars[i + 1];
+                if raw {
+                    out.push('\\');
+                    out.push(e);
+                    if e == '\n' {
+                        *ln += 1;
+                        *line_start = i + 2;
+                    }
+                    i += 2;
+                    continue;
+                }
+                match e {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    '\n' => {
+                        out.push('\n');
+                        if triple {
+                            *ln += 1;
+                            *line_start = i + 2;
+                        }
+                    }
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if ch == '{' {
+                if i + 1 < chars.len() && chars[i + 1] == '{' {
+                    out.push('{');
+                    out.push('{');
+                    i += 2;
+                    continue;
+                }
+                out.push('{');
+                depth = 1;
+                i += 1;
+                continue;
+            }
+            if ch == '}' {
+                if i + 1 < chars.len() && chars[i + 1] == '}' {
+                    out.push('}');
+                    out.push('}');
+                    i += 2;
+                    continue;
+                }
+                out.push('}');
+                i += 1;
+                continue;
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        // Inside a replacement field: handle nested strings.
+        if ch == '"' || ch == '\'' {
+            let nq = ch;
+            let ntriple = i + 2 < chars.len() && chars[i + 1] == nq && chars[i + 2] == nq;
+            out.push(ch);
+            i += 1;
+            if ntriple {
+                out.push(nq);
+                out.push(nq);
+                i += 2;
+            }
+            loop {
+                if i >= chars.len() {
+                    return Err(format!("line {}:{}: unterminated string in f-string", *ln, start_col));
+                }
+                let c = chars[i];
+                if ntriple && c == nq && i + 2 < chars.len() && chars[i + 1] == nq && chars[i + 2] == nq {
+                    out.push(c);
+                    out.push(nq);
+                    out.push(nq);
+                    i += 3;
+                    break;
+                }
+                if !ntriple && c == nq {
+                    out.push(c);
+                    i += 1;
+                    break;
+                }
+                if c == '\\' {
+                    if i + 1 >= chars.len() {
+                        return Err(format!("line {}:{}: unterminated string in f-string", *ln, start_col));
+                    }
+                    let e = chars[i + 1];
+                    out.push('\\');
+                    out.push(e);
+                    if e == '\n' {
+                        *ln += 1;
+                        *line_start = i + 2;
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == '\n' {
+                    if !ntriple {
+                        return Err(format!("line {}:{}: unterminated string in f-string", *ln, start_col));
+                    }
+                    *ln += 1;
+                    *line_start = i + 1;
+                }
+                out.push(c);
+                i += 1;
+            }
+            continue;
+        }
+        match ch {
+            '{' => {
+                depth += 1;
+                out.push('{');
+                i += 1;
+            }
+            '}' => {
+                depth -= 1;
+                out.push('}');
+                i += 1;
+            }
+            '\\' => {
+                out.push('\\');
+                i += 1;
+                if i < chars.len() {
+                    let e = chars[i];
+                    out.push(e);
+                    if e == '\n' {
+                        *ln += 1;
+                        *line_start = i + 1;
+                    }
+                    i += 1;
+                }
+            }
+            '\n' => {
+                if !triple {
+                    return Err(format!("line {}:{}: unterminated f-string", *ln, start_col));
+                }
+                *ln += 1;
+                out.push('\n');
+                i += 1;
+                *line_start = i;
+            }
+            _ => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    Ok((out, i))
 }
 
 /// Like tokenize, also returning the source line of each token.
@@ -355,24 +566,68 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
             out_spans.push((ln, col));
             continue;
         }
-        if (c == 'f' || c == 'F')
-            && i + 1 < chars.len()
-            && (chars[i + 1] == '"' || chars[i + 1] == '\'')
-        {
-            let q = chars[i + 1];
-            let triple = i + 3 < chars.len() && chars[i + 2] == q && chars[i + 3] == q;
-            let start_ln = ln;
-            let (s2, ni) =
-                read_quoted(&chars, i + 1, &mut ln, triple, col + 1, &mut line_start)?;
-            out.push(Token::FStr(s2));
-            out_spans.push((start_ln, col));
-            i = ni;
+        if c == ';' {
+            if brackets.is_empty() {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t' || chars[j] == '\r') {
+                    j += 1;
+                }
+                let next = if j < chars.len() { chars[j] } else { '\0' };
+                if next != '\n' && next != '#' && next != '\0' && next != ';' {
+                    out.push(Token::Newline);
+                    out_spans.push((ln, col));
+                }
+            }
+            i += 1;
             continue;
+        }
+        if c.is_ascii_alphabetic() {
+            let mut plen = 0usize;
+            let mut pref = String::new();
+            if i + 1 < chars.len() && (chars[i + 1] == '"' || chars[i + 1] == '\'') {
+                plen = 1;
+                pref.push(c.to_ascii_lowercase());
+            } else if i + 2 < chars.len()
+                && chars[i + 1].is_ascii_alphabetic()
+                && (chars[i + 2] == '"' || chars[i + 2] == '\'')
+            {
+                let p2: String = [c, chars[i + 1]]
+                    .iter()
+                    .map(|x| x.to_ascii_lowercase())
+                    .collect();
+                if matches!(p2.as_str(), "rb" | "br" | "fr" | "rf" | "ru" | "ur") {
+                    plen = 2;
+                    pref = p2;
+                }
+            }
+            if plen > 0
+                && matches!(
+                    pref.as_str(),
+                    "r" | "b" | "u" | "f" | "rb" | "br" | "fr" | "rf" | "ru" | "ur"
+                )
+            {
+                let qpos = i + plen;
+                let q = chars[qpos];
+                let triple =
+                    qpos + 2 < chars.len() && chars[qpos + 1] == q && chars[qpos + 2] == q;
+                let start_ln = ln;
+                let raw = pref.contains('r');
+                let isf = pref.contains('f');
+                let (s2, ni) = if isf {
+                    read_fstring(&chars, qpos, &mut ln, triple, col + plen, &mut line_start, raw)?
+                } else {
+                    read_quoted(&chars, qpos, &mut ln, triple, col + plen, &mut line_start, raw)?
+                };
+                out.push(if isf { Token::FStr(s2) } else { Token::Str(s2) });
+                out_spans.push((start_ln, col));
+                i = ni;
+                continue;
+            }
         }
         if c == '"' || c == '\'' {
             let triple = i + 2 < chars.len() && chars[i + 1] == c && chars[i + 2] == c;
             let start_ln = ln;
-            let (s2, ni) = read_quoted(&chars, i, &mut ln, triple, col, &mut line_start)?;
+            let (s2, ni) = read_quoted(&chars, i, &mut ln, triple, col, &mut line_start, false)?;
             out.push(Token::Str(s2));
             out_spans.push((start_ln, col));
             i = ni;

@@ -1372,6 +1372,51 @@ impl Parser {
         Ok(e)
     }
 
+    fn parse_string_concat(&mut self) -> Result<Expr, String> {
+        let mut parts: Vec<FStrPart> = Vec::new();
+        let mut is_fstr = false;
+        loop {
+            match self.peek().clone() {
+                Token::Str(s) => {
+                    self.next();
+                    parts.push(FStrPart::Lit(s));
+                }
+                Token::FStr(s) => {
+                    self.next();
+                    is_fstr = true;
+                    match parse_fstring(&s)? {
+                        Expr::FStr(ps) => parts.extend(ps),
+                        other => parts.push(FStrPart::Expr { expr: other, spec: None }),
+                    }
+                }
+                _ => break,
+            }
+            if !matches!(self.peek(), Token::Str(_) | Token::FStr(_)) {
+                break;
+            }
+        }
+        if !is_fstr {
+            let mut out = String::new();
+            for p in parts {
+                if let FStrPart::Lit(l) = p {
+                    out.push_str(&l);
+                }
+            }
+            return Ok(Expr::Str(out));
+        }
+        let mut merged: Vec<FStrPart> = Vec::new();
+        for p in parts {
+            if let Some(FStrPart::Lit(last)) = merged.last_mut() {
+                if let FStrPart::Lit(l) = &p {
+                    last.push_str(l);
+                    continue;
+                }
+            }
+            merged.push(p);
+        }
+        Ok(Expr::FStr(merged))
+    }
+
     fn parse_atom(&mut self) -> Result<Expr, String> {
         match self.peek().clone() {
             Token::Int(n) => {
@@ -1382,14 +1427,7 @@ impl Parser {
                 self.next();
                 Ok(Expr::Float(f))
             }
-            Token::Str(s) => {
-                self.next();
-                Ok(Expr::Str(s))
-            }
-            Token::FStr(s) => {
-                self.next();
-                parse_fstring(&s)
-            }
+            Token::Str(_) | Token::FStr(_) => self.parse_string_concat(),
             Token::KwTrue => {
                 self.next();
                 Ok(Expr::Bool(true))
@@ -1563,52 +1601,74 @@ fn parse_fstring(content: &str) -> Result<Expr, String> {
             }
             i += 1;
             let start = i;
-            let mut depth = 0i32;
-            let mut quote: Option<char> = None;
+            let mut bracket = 0i32;
+            let mut brace = 0i32;
+            let mut quote: Option<(char, bool)> = None;
             let mut escaped = false;
             let mut colon_at: Option<usize> = None;
             let mut end: Option<usize> = None;
             while i < chars.len() {
                 let ch = chars[i];
-                if let Some(q) = quote {
+                if let Some((q, tr)) = quote {
                     if escaped {
                         escaped = false;
-                    } else if ch == '\\' {
+                        i += 1;
+                        continue;
+                    }
+                    if ch == '\\' {
                         escaped = true;
-                    } else if ch == q {
+                        i += 1;
+                        continue;
+                    }
+                    if tr && ch == q && i + 2 < chars.len() && chars[i + 1] == q && chars[i + 2] == q {
                         quote = None;
+                        i += 3;
+                        continue;
+                    }
+                    if !tr && ch == q {
+                        quote = None;
+                        i += 1;
+                        continue;
                     }
                     i += 1;
                     continue;
                 }
                 match ch {
                     '\'' | '"' => {
-                        quote = Some(ch);
-                        i += 1;
+                        let tr = i + 2 < chars.len() && chars[i + 1] == ch && chars[i + 2] == ch;
+                        quote = Some((ch, tr));
+                        i += if tr { 3 } else { 1 };
                     }
-                    '(' | '[' | '{' => {
-                        depth += 1;
+                    '(' | '[' => {
+                        bracket += 1;
                         i += 1;
                     }
                     ')' | ']' => {
-                        depth -= 1;
+                        if bracket > 0 {
+                            bracket -= 1;
+                        }
+                        i += 1;
+                    }
+                    '{' => {
+                        brace += 1;
                         i += 1;
                     }
                     '}' => {
-                        if depth == 0 {
+                        if brace > 0 {
+                            brace -= 1;
+                            i += 1;
+                        } else if bracket == 0 {
                             end = Some(i);
                             break;
+                        } else {
+                            i += 1;
                         }
-                        depth -= 1;
-                        i += 1;
                     }
-                    ':' if depth == 0 && colon_at.is_none() => {
+                    ':' if bracket == 0 && brace == 0 && colon_at.is_none() => {
                         colon_at = Some(i);
                         i += 1;
                     }
-                    _ => {
-                        i += 1;
-                    }
+                    _ => i += 1,
                 }
             }
             let end = match end {
@@ -1617,22 +1677,42 @@ fn parse_fstring(content: &str) -> Result<Expr, String> {
             };
             let expr_end = colon_at.unwrap_or(end);
             let expr_src: String = chars[start..expr_end].iter().collect();
-            let spec = colon_at.map(|ci| {
-                let s: String = chars[ci + 1..end].iter().collect();
-                s
-            });
-            let expr_src = expr_src.trim();
-            if expr_src.is_empty() {
+            let spec = colon_at.map(|ci| chars[ci + 1..end].iter().collect::<String>());
+            let mut es = expr_src.trim().to_string();
+            let mut repr_wrap = false;
+            let mut str_wrap = false;
+            if es.ends_with("!r") || es.ends_with("!a") {
+                es.truncate(es.len() - 2);
+                repr_wrap = true;
+            } else if es.ends_with("!s") {
+                es.truncate(es.len() - 2);
+                str_wrap = true;
+            }
+            let es = es.trim();
+            if es.is_empty() {
                 return Err("f-string: empty expression in '{}'".to_string());
             }
-            let toks = lexer::tokenize_expr(expr_src)?;
+            let toks = lexer::tokenize_expr(es)?;
             let mut p = Parser::new(toks);
-            let expr = p.parse_expr()?;
+            let mut expr = p.parse_expr()?;
             if !p.at(&Token::Eof) {
                 return Err(format!(
                     "f-string: could not parse expression '{}'",
-                    expr_src
+                    es
                 ));
+            }
+            if repr_wrap {
+                expr = Expr::Call {
+                    name: "repr".to_string(),
+                    args: vec![expr],
+                    kwargs: Vec::new(),
+                };
+            } else if str_wrap {
+                expr = Expr::Call {
+                    name: "str".to_string(),
+                    args: vec![expr],
+                    kwargs: Vec::new(),
+                };
             }
             parts.push(FStrPart::Expr { expr, spec });
             i = end + 1;
