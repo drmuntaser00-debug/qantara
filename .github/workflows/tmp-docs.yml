@@ -1,6 +1,9 @@
 name: tmp-docs
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/tmp-docs.yml'
 permissions:
   contents: write
 jobs:
@@ -16,7 +19,6 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          # Cargo.toml / Cargo.lock -> 0.34.0
           p = Path('Cargo.toml')
           s = p.read_text(encoding='utf-8')
           s = s.replace('version = "0.33.0"', 'version = "0.34.0"', 1)
@@ -26,7 +28,6 @@ jobs:
           s = s.replace('name = "qantara"\nversion = "0.33.0"', 'name = "qantara"\nversion = "0.34.0"')
           p.write_text(s, encoding='utf-8')
 
-          # CHANGELOG.md: prepend v0.34.0 entry
           p = Path('CHANGELOG.md')
           s = p.read_text(encoding='utf-8')
           head = '# سجل التغييرات — قنطرة (Qantara)\n\n'
@@ -45,18 +46,15 @@ jobs:
           s = s.replace(head, head + entry, 1)
           p.write_text(s, encoding='utf-8')
 
-          # README.md
           p = Path('README.md')
           s = p.read_text(encoding='utf-8')
           assert 'نسخة v0.33.0.' in s
           s = s.replace('نسخة v0.33.0.', 'نسخة v0.34.0.', 1)
-
           row_anchor = '| `tests/` |'
           assert row_anchor in s
           row = '| **`src/plan/`** | **العقل المنطقي (v0.34.0)**: `knowledge` (كتالوج الوحدات)، `planner` (اختيار/ترتيب/`plan.json`/تحقق)، `templates` + `sources` (توليد المشروع)، `cli` (`qantara new`/`qantara plan`) |\n'
           if 'src/plan/' not in s:
               s = s.replace(row_anchor, row + row_anchor, 1)
-
           section_anchor = '## التوسّع والأداء'
           assert section_anchor in s
           section = '''## العقل المنطقي: qantara new
@@ -111,7 +109,6 @@ jobs:
 '''
           if '## العقل المنطقي: qantara new' not in s:
               s = s.replace(section_anchor, section + section_anchor, 1)
-
           news_anchor = '## ما الجديد في v0.33.0'
           assert news_anchor in s
           news = '''## ما الجديد في v0.34.0
