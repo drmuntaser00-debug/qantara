@@ -11,12 +11,13 @@ jobs:
       - name: Apply patch
         run: |
           STAGE=$(cat .q36/stage | tr -d '\n')
+          echo "$STAGE" > /tmp/stage_val
           echo "STAGE=$STAGE"
           python3 .q36/apply_$STAGE.py > /tmp/apply.log 2>&1 || (echo APPLYFAIL >> /tmp/apply.log)
           cat /tmp/apply.log
       - name: Build and test
         run: |
-          STAGE=$(cat .q36/stage 2>/dev/null | tr -d '\n' || echo x)
+          STAGE=$(cat /tmp/stage_val 2>/dev/null || echo x)
           set +e
           if grep -q APPLYFAIL /tmp/apply.log; then
             echo "APPLYFAIL" > /tmp/build.log
@@ -25,13 +26,8 @@ jobs:
             cargo build > /tmp/build.log 2>&1
             echo "BUILD_RC=$?" >> /tmp/build.log
             if [ "$(tail -n 1 /tmp/build.log)" = "BUILD_RC=0" ]; then
-              if [ "$STAGE" = "a" ]; then
-                echo "stage a: build ok" > /tmp/test.log
-                echo "TEST_RC=0" >> /tmp/test.log
-              else
-                cargo test --test project_links --test project > /tmp/test.log 2>&1
-                echo "TEST_RC=$?" >> /tmp/test.log
-              fi
+              cargo test --test project_links --test project > /tmp/test.log 2>&1
+              echo "TEST_RC=$?" >> /tmp/test.log
             else
               echo "SKIPPED" > /tmp/test.log
             fi
@@ -40,23 +36,25 @@ jobs:
             echo "=== APPLY ==="
             tail -c 2000 /tmp/apply.log
             echo "=== BUILD (tail) ==="
-            tail -c 5000 /tmp/build.log
+            tail -c 4000 /tmp/build.log
             echo "=== TEST (tail) ==="
             tail -c 9000 /tmp/test.log
           } > .devlog.txt
           git diff --stat > .devstat.txt || true
       - name: Publish
         run: |
-          STAGE=$(cat .q36/stage 2>/dev/null | tr -d '\n' || echo x)
+          STAGE=$(cat /tmp/stage_val 2>/dev/null || echo x)
           git config user.name dev36-bot
           git config user.email dev36-bot@users.noreply.github.com
           git checkout -B dev/v036
           if [ "$STAGE" = "a" ]; then
-            git add -A -- ':!.devlog.txt' ':!.devstat.txt' ':!.q36' ':!.github/workflows/dev36.yml' ':!.v36_patch.py.gz.b64'
+            git add -A -- ':!.devlog.txt' ':!.devstat.txt' ':!.q36' ':!.github/workflows/dev36.yml'
+          elif [ "$STAGE" = "e" ]; then
+            git add -A -- ':!.devlog.txt' ':!.devstat.txt'
           else
-            git add -A -- ':!.devlog.txt' ':!.devstat.txt' ':!.github/workflows/dev36.yml' ':!.v36_patch.py.gz.b64'
+            git add -A -- ':!.devlog.txt' ':!.devstat.txt' ':!.github/workflows/dev36.yml'
           fi
-          git commit -q --allow-empty -m "v0.36 wip: python project-mode linking"
+          git commit -q --allow-empty -m "v0.36 wip: project-mode linking"
           CODE_SHA=$(git rev-parse HEAD)
           git add -f .devlog.txt .devstat.txt
           git commit -q --allow-empty -m "dev log"
@@ -64,4 +62,7 @@ jobs:
           if grep -q "TEST_RC=0" .devlog.txt; then
             git push -q origin $CODE_SHA:refs/heads/main
             echo "PUSHED_MAIN_OK"
+            if [ "$STAGE" = "e" ]; then
+              git push -q origin --delete dev/v036 || true
+            fi
           fi
