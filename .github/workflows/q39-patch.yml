@@ -20,6 +20,8 @@ jobs:
           python3 .q39_patch.py .
           git show FETCH_HEAD:.q39_fix.py > .q39_fix.py
           python3 .q39_fix.py .
+          git show FETCH_HEAD:.q39_fix2.py > .q39_fix2.py
+          python3 .q39_fix2.py .
       - name: Build and test v039
         run: |
           cargo build --release
@@ -33,12 +35,12 @@ jobs:
           git config user.email "drmuntaser00@icloud.com"
           git add src Cargo.toml Cargo.lock
           git commit -m "v0.39.0: third-party shims (requests/rich/pygments/click/typing), verify CLI, project-mode fixes"
-          git add tests/v039.rs
+          git add tests/v039.rs tests/project.rs
           git commit -m "v0.39.0: tests for shims, verify CLI and lenient project mode"
           git add README.md CHANGELOG.md
           git commit -m "v0.39.0: docs and version bump"
           rm -f .github/workflows/q39-patch.yml
-          rm -f .q39_patch.py .q39_fix.py
+          rm -f .q39_patch.py .q39_fix.py .q39_fix2.py
           rm -rf .q39_new
           git add -A
           git commit -m "Remove temporary v0.39 patch workflow"
