@@ -163,7 +163,11 @@ impl Codegen {
                         None => "6".to_string(),
                     };
                     fmt_src.push('{');
-                    fmt_src.push_str(&spec);
+                    if spec.is_empty() {
+                        fmt_src.push(':');
+                    } else {
+                        fmt_src.push_str(&spec);
+                    }
                     fmt_src.push('.');
                     fmt_src.push_str(&p);
                     fmt_src.push('}');
@@ -475,13 +479,15 @@ impl Codegen {
                 Ok((format!("format!(\"{{:?}}\", {})", p[0]), Type::Str))
             }
             "strconv.FormatFloat" => {
-                let p = self.gen_args_typed(
-                    args,
-                    &[Type::Float, Type::Str, Type::Int, Type::Int],
-                    name,
-                    e,
-                )?;
+                if args.len() != 4 {
+                    return Err(self.err_at(
+                        e.line,
+                        e.col,
+                        "strconv.FormatFloat expects 4 arguments",
+                    ));
+                }
                 let fmt_ok = match &args[1].kind {
+                    ExprKind::Rune(c) => *c == 'f',
                     ExprKind::Str(s) => s == "f",
                     _ => false,
                 };
@@ -492,8 +498,13 @@ impl Codegen {
                         "FormatFloat only supports the 'f' format in this subset",
                     ));
                 }
+                let (fcode, ft) = self.gen_expr(&args[0])?;
+                let fcode = self.coerce(fcode, &ft, &Type::Float, args[0].line, args[0].col)?;
+                let (pcode, pt) = self.gen_expr(&args[2])?;
+                let pcode = self.coerce(pcode, &pt, &Type::Int, args[2].line, args[2].col)?;
+                let (_bcode, _bt) = self.gen_expr(&args[3])?;
                 Ok((
-                    format!("format!(\"{{:.*}}\", ({}) as usize, {})", p[2], p[0]),
+                    format!("format!(\"{{:.*}}\", ({}) as usize, {})", pcode, fcode),
                     Type::Str,
                 ))
             }
