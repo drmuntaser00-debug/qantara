@@ -1,4 +1,4 @@
-//! Tests for the JavaScript frontend (v0.24.0).
+//! Tests for the JavaScript frontend (v0.25.0).
 //!
 //! Every `fixtures_js/*.js` file is translated to Rust, compiled with rustc,
 //! run, and its stdout compared byte-for-byte with `node <file>`. When node
@@ -120,16 +120,39 @@ fn js_check_reports_line_and_column() {
 
 #[test]
 fn js_convert_rejects_unsupported_features() {
-    assert!(qantara::js::convert("class A {}\n").is_err());
+    assert!(qantara::js::convert("class A { get x() { return 1; } }\n").is_err());
     assert!(qantara::js::convert("let f = function() { return 1; };\n").is_err());
-    assert!(qantara::js::convert("const x = [1, 2].map((v) => v * 2);\n").is_err());
+    assert!(qantara::js::convert("let a = 1;\ntypeof a;\n").is_err());
+    assert!(qantara::js::convert("let a = 1;\nlet b = a & 2;\n").is_err());
     let err = qantara::js::convert("console.log(unknownFn(1));\n").unwrap_err();
     assert!(err.contains("unknown function 'unknownFn'"), "got: {}", err);
     assert!(err.contains("line 1:22:"), "got: {}", err);
-    let err2 = qantara::js::convert("let a = 1;\nthrow new Error('x');\n").unwrap_err();
-    assert!(err2.contains("line 2:1:"), "got: {}", err2);
-    assert!(err2.contains("unsupported"), "got: {}", err2);
     assert!(qantara::js::convert("let x = 1;\nlet y = x +;\n").is_err());
+}
+
+#[test]
+fn js_v025_supports_new_features() {
+    assert!(qantara::js::convert(
+        "class A { constructor(x) { this.x = x; } get() { return this.x; } }\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert("const f = x => x + 1;\nconsole.log([1, 2].map(f));\n").is_ok());
+    assert!(qantara::js::convert("function f(a, ...rest) { return rest.length; }\n").is_ok());
+    assert!(
+        qantara::js::convert("let a = 1;\nswitch (a) { case 1: break; default: break; }\n").is_ok()
+    );
+    assert!(qantara::js::convert(
+        "try { throw new Error('x'); } catch (e) { console.log(e.message); } finally { console.log('done'); }\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "const [a, b] = [1, 2];\nconst { x } = { x: 1 };\nconst c = [...[1], 2];\nconst d = { ...{ a: 1 }, b: 2 };\n"
+    )
+    .is_ok());
+    assert!(qantara::js::convert(
+        "console.log(JSON.stringify({ a: 1 }), JSON.parse('{\"a\":1}').a);\n"
+    )
+    .is_ok());
 }
 
 #[test]
@@ -219,8 +242,8 @@ fn js_diagnostics_json_has_line_and_column() {
 
 #[test]
 fn js_mcp_tools_accept_js_by_filename_or_lang() {
-    let convert = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"convert","arguments":{"source":"console.log(1 + 2);\n","filename":"prog.js"}}}"#;
-    let reply = qantara::mcp::handle_message(convert).unwrap();
+    let convert_src = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"convert","arguments":{"source":"console.log(1 + 2);\n","filename":"prog.js"}}}"#;
+    let reply = qantara::mcp::handle_message(convert_src).unwrap();
     assert!(reply.contains("\"isError\":false"), "got: {}", reply);
     assert!(reply.contains("fn main()"), "got: {}", reply);
     assert!(reply.contains("js_log"), "got: {}", reply);
