@@ -284,8 +284,8 @@ fn project_mode_strict_errors_and_lenient_stub() {
     assert!(brace_mod.contains("panic!(\"{}\","), "{}", brace_mod);
     let main2 = fs::read_to_string(lenient_out.join("src/main.rs")).unwrap();
     assert!(
-        main2.contains("py::bad::__qantara_entry();"),
-        "{}",
+        !main2.contains("py::bad::__qantara_entry();"),
+        "stub modules must not be called from main.rs: {}",
         main2
     );
 
