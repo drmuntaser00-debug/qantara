@@ -269,7 +269,8 @@ fn run_verify_cli(args: &[String]) -> i32 {
     if tool_error { return 1; }
     let compiled_ok = summary.contains("\"compiled\":true");
     let match_failed = summary.contains("\"output_match\":false");
-    if compiled_ok && !match_failed { 0 } else { 1 }
+    let explicit_fail = summary.contains("\"ok\":false");
+    if compiled_ok && !match_failed && !explicit_fail { 0 } else { 1 }
 }
 
 fn main() {

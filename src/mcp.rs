@@ -914,6 +914,19 @@ fn verify_tool(args: &Json) -> (String, bool) {
         Ok(c) => c,
         Err(e) => return (format!("conversion failed: {}", e), true),
     };
+    let stub_count = rust_code.matches("NotImplementedError: qantara could not translate").count();
+    let mut stub_names: Vec<Json> = Vec::new();
+    {
+        let marker = "NotImplementedError: qantara could not translate ";
+        let mut rest = rust_code.as_str();
+        while let Some(pos) = rest.find(marker) {
+            let tail = &rest[pos + marker.len()..];
+            let end = tail.find('"').unwrap_or(tail.len().min(80));
+            let name = tail[..end].trim().to_string();
+            if !name.is_empty() { stub_names.push(Json::Str(name)); }
+            rest = &tail[end.min(tail.len())..];
+        }
+    }
 
     let rustc_version = match Command::new("rustc").arg("--version").output() {
         Ok(o) if o.status.success() => {
@@ -1000,6 +1013,9 @@ fn verify_tool(args: &Json) -> (String, bool) {
         ));
         summary.push(("output_match".to_string(), Json::Null));
         summary.push(("diffs".to_string(), Json::Arr(vec![])));
+        summary.push(("stubs".to_string(), Json::Num(stub_count as f64)));
+        summary.push(("stub".to_string(), Json::Bool(stub_count > 0)));
+        summary.push(("ok".to_string(), Json::Bool(false)));
         let _ = std::fs::remove_dir_all(&dir);
         return (to_json_string(&Json::Obj(summary)), false);
     }
@@ -1046,6 +1062,7 @@ fn verify_tool(args: &Json) -> (String, bool) {
         }
     }
 
+    let py_failed = has_python && py_code_opt != Some(0);
     let rust_norm = normalize_output(&rust_stdout);
     let mut output_match: Option<bool> = None;
     let mut diffs: Vec<Json> = Vec::new();
@@ -1056,8 +1073,13 @@ fn verify_tool(args: &Json) -> (String, bool) {
         output_match = Some(rust_norm == exp_norm);
         diffs = diff_lines(&rust_norm, &exp_norm, "rust", "expected", 10);
         if let Some(py_out) = &py_stdout_opt {
-            py_vs_rust = Some(normalize_output(py_out) == rust_norm);
+            if !py_failed {
+                py_vs_rust = Some(normalize_output(py_out) == rust_norm);
+            }
         }
+    } else if py_failed {
+        output_match = Some(false);
+        diffs = Vec::new();
     } else if let Some(py_out) = &py_stdout_opt {
         let py_norm = normalize_output(py_out);
         output_match = Some(rust_norm == py_norm);
@@ -1118,6 +1140,24 @@ fn verify_tool(args: &Json) -> (String, bool) {
         summary.push(("python_matches_rust".to_string(), Json::Bool(b)));
     }
     summary.push(("diffs".to_string(), Json::Arr(diffs)));
+    summary.push(("stubs".to_string(), Json::Num(stub_count as f64)));
+    summary.push(("stub".to_string(), Json::Bool(stub_count > 0)));
+    if !stub_names.is_empty() {
+        summary.push(("stub_functions".to_string(), Json::Arr(stub_names)));
+    }
+    summary.push(("python_failed".to_string(), Json::Bool(py_failed)));
+    if py_failed {
+        let code_str = match py_code_opt {
+            Some(c) => format!("python3 exited with code {}", c),
+            None => "python3 failed to run".to_string(),
+        };
+        summary.push((
+            "python_error".to_string(),
+            Json::Str(format!("{}: {}", code_str, truncate_chars(py_stderr.trim(), 500))),
+        ));
+    }
+    let ok = compiled && stub_count == 0 && !py_failed && !matches!(output_match, Some(false));
+    summary.push(("ok".to_string(), Json::Bool(ok)));
 
     let _ = std::fs::remove_dir_all(&dir);
     (to_json_string(&Json::Obj(summary)), false)
