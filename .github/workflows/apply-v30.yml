@@ -16,9 +16,10 @@ jobs:
         run: |
           for f in .qpatch/fd*; do
             echo "APPLY $f"
-            if ! (cat "$f"; echo) | git apply --ignore-whitespace --recount --whitespace=nowarn -; then
+            printf '%s\n' "$(cat "$f")" > /tmp/part.patch
+            if ! git apply --ignore-whitespace --recount --whitespace=nowarn /tmp/part.patch; then
               echo "FAILED $f"
-              (cat "$f"; echo) | git apply --check -v --ignore-whitespace --recount - || true
+              git apply --check -v --ignore-whitespace --recount /tmp/part.patch || true
               exit 1
             fi
           done
