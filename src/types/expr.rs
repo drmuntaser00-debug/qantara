@@ -368,7 +368,9 @@ pub fn infer_ty(
                 let rt = infer_ty(r, env, funcs, classes, modules)?;
                 match &rt {
                     Ty::List(inner) => {
-                        if lt != **inner {
+                        let ok = lt == **inner
+                            || (**inner == Ty::QVal && is_prim_or_qval(&lt));
+                        if !ok {
                             return Err("'in' list element type mismatch".to_string());
                         }
                     }
@@ -459,13 +461,19 @@ pub fn infer_ty(
             if first == Ty::Unit {
                 return Err("list items have no value".to_string());
             }
+            let mut elem = first.clone();
             for it in &items[1..] {
                 let t = infer_ty(it, env, funcs, classes, modules)?;
-                if t != first {
+                if t == elem {
+                    continue;
+                }
+                if is_prim_or_qval(&elem) && is_prim_or_qval(&t) {
+                    elem = Ty::QVal;
+                } else {
                     return Err("list items have different types".to_string());
                 }
             }
-            Ok(Ty::List(Box::new(first)))
+            Ok(Ty::List(Box::new(elem)))
         }
         Expr::Set(items) => {
             if items.is_empty() {
@@ -625,6 +633,48 @@ pub fn infer_ty(
                         Ok(Ty::QVal)
                     } else {
                         Err("indexing a dynamic value needs an integer index".to_string())
+                    }
+                }
+                Ty::Class(cname) => {
+                    let info = classes
+                        .get(&cname)
+                        .ok_or_else(|| format!("unknown class '{}'", cname))?;
+                    if !info.consts.iter().any(|(n, _, _)| n == "_fields") {
+                        return Err("indexing a non-container value".to_string());
+                    }
+                    if i != Ty::Int {
+                        return Err("namedtuple index must be an integer".to_string());
+                    }
+                    let order = info.field_order.clone();
+                    if let Expr::Int(n) = &**idx {
+                        let idx2 = if *n < 0 { order.len() as i64 + *n } else { *n };
+                        if idx2 < 0 || idx2 as usize >= order.len() {
+                            return Err("namedtuple index out of range".to_string());
+                        }
+                        let fname = &order[idx2 as usize];
+                        let fty = info
+                            .fields
+                            .iter()
+                            .find(|(n, _)| n == fname)
+                            .map(|(_, t)| t.clone())
+                            .ok_or_else(|| "namedtuple field missing".to_string())?;
+                        Ok(fty)
+                    } else {
+                        let fts: Vec<Ty> = order
+                            .iter()
+                            .map(|f| {
+                                info.fields
+                                    .iter()
+                                    .find(|(n, _)| n == f)
+                                    .map(|(_, t)| t.clone())
+                                    .unwrap_or(Ty::Int)
+                            })
+                            .collect();
+                        if !fts.is_empty() && fts.iter().all(|t| *t == fts[0]) {
+                            Ok(fts[0].clone())
+                        } else {
+                            Err("namedtuple dynamic index needs all fields to share one type".to_string())
+                        }
                     }
                 }
                 _ => Err("indexing a non-container value".to_string()),
@@ -823,7 +873,8 @@ pub(crate) fn method_call_ty(
             "append" => {
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 1)?;
-                if arg(0)? != **inner {
+                let a = arg(0)?;
+                if a != **inner && !(**inner == Ty::QVal && is_prim_or_qval(&a)) {
                     return Err("append() value type does not match the list".to_string());
                 }
                 Ok(Ty::Unit)
@@ -845,7 +896,8 @@ pub(crate) fn method_call_ty(
             "remove" | "index" | "count" => {
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 1)?;
-                if arg(0)? != **inner {
+                let a = arg(0)?;
+                if a != **inner && !(**inner == Ty::QVal && is_prim_or_qval(&a)) {
                     return Err(format!("{}() value type does not match the list", name));
                 }
                 if name == "remove" {
@@ -877,7 +929,9 @@ pub(crate) fn method_call_ty(
             "insert" => {
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 2)?;
-                if arg(0)? != Ty::Int || arg(1)? != **inner {
+                let a = arg(1)?;
+                let ok = a == **inner || (**inner == Ty::QVal && is_prim_or_qval(&a));
+                if arg(0)? != Ty::Int || !ok {
                     return Err("insert() takes (index, value)".to_string());
                 }
                 Ok(Ty::Unit)
@@ -1391,6 +1445,11 @@ pub(crate) fn method_call_ty(
             let info = classes
                 .get(cname)
                 .ok_or_else(|| format!("unknown class '{}'", cname))?;
+            if name == "_asdict" && info.consts.iter().any(|(n, _, _)| n == "_fields") {
+                no_kwargs(name, kwargs)?;
+                need_args(name, args, 0)?;
+                return Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::QVal)));
+            }
             let m = info
                 .methods
                 .get(name)
@@ -1511,6 +1570,20 @@ pub(crate) fn method_call_ty(
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 0)?;
                 Ok(Ty::Str)
+            }
+            "replace" => {
+                if !args.is_empty() {
+                    return Err("date.replace() uses year=, month=, day= keywords".to_string());
+                }
+                for (k, v) in kwargs {
+                    if !matches!(k.as_str(), "year" | "month" | "day") {
+                        return Err(format!("date.replace() keyword '{}' is not supported", k));
+                    }
+                    if infer_ty(v, env, funcs, classes, modules)? != Ty::Int {
+                        return Err("date.replace() values must be integers".to_string());
+                    }
+                }
+                Ok(Ty::Date)
             }
             _ => Err(format!("method '{}' is not supported on date", name)),
         },

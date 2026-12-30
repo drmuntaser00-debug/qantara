@@ -226,7 +226,7 @@ fn multifile_fixtures_match_python() {
 
 #[test]
 fn rejects_out_of_scope_code() {
-    assert!(qantara::convert("x = [1, \"a\"]\n").is_err());
+    assert!(qantara::convert("x = [[1], 1]\n").is_err());
     assert!(qantara::convert("x = f(1)\n").is_err());
     assert!(qantara::convert("x = input()\n").is_err());
     assert!(qantara::convert("a = 1\nb = 2\nok = a < b < 3\n").is_err());

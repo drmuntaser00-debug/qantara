@@ -109,6 +109,10 @@ impl Gen {
                     )))
                 }
             }
+            ("argparse", "dedent") => {
+                let a = self.gen_expr(&args[0])?;
+                Ok(Some(format!("__qtextwrap_dedent(&({}))", a)))
+            }
             ("argparse", "wrap") | ("argparse", "fill") => {
                 let text = self.gen_expr(&args[0])?;
                 let w = self.gen_expr(&args[1])?;

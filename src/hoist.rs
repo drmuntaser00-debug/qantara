@@ -88,7 +88,7 @@ fn lift_body(body: &[Stmt], owner: &str, names: &mut Vec<String>) -> Result<(Vec
     let mut kept: Vec<Stmt> = Vec::new();
     let mut lifted: Vec<Stmt> = Vec::new();
     for s in body {
-        if let Stmt::FuncDef { name, params, body: fbody, is_static, is_property } = s {
+        if let Stmt::FuncDef { name, params, body: fbody, is_static, is_property, is_lru_cache } = s {
             if *is_static || *is_property {
                 return Err(format!("local function '{}' cannot use @staticmethod or @property", name));
             }
@@ -101,7 +101,7 @@ fn lift_body(body: &[Stmt], owner: &str, names: &mut Vec<String>) -> Result<(Vec
             names.push(name.clone());
             let (inner, mut deeper) = lift_body(fbody, name, names)?;
             lifted.append(&mut deeper);
-            lifted.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: inner, is_static: false, is_property: false });
+            lifted.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: inner, is_static: false, is_property: false, is_lru_cache: *is_lru_cache });
         } else {
             kept.push(s.clone());
         }
@@ -121,19 +121,19 @@ pub fn hoist_local_functions(stmts: &[Stmt]) -> Result<Vec<Stmt>, String> {
     let mut lifted: Vec<Stmt> = Vec::new();
     for s in stmts {
         match s {
-            Stmt::FuncDef { name, params, body, is_static, is_property } => {
+            Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => {
                 let (b2, mut l2) = lift_body(body, name, &mut names)?;
                 lifted.append(&mut l2);
-                out.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property });
+                out.push(Stmt::FuncDef { name: name.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property, is_lru_cache: *is_lru_cache });
             }
             Stmt::ClassDef { name, base, body, is_dataclass } => {
                 let mut nb: Vec<Stmt> = Vec::new();
                 for st in body {
                     match st {
-                        Stmt::FuncDef { name: mname, params, body: mbody, is_static, is_property } => {
+                        Stmt::FuncDef { name: mname, params, body: mbody, is_static, is_lru_cache, is_property } => {
                             let (b2, mut l2) = lift_body(mbody, &format!("{}.{}", name, mname), &mut names)?;
                             lifted.append(&mut l2);
-                            nb.push(Stmt::FuncDef { name: mname.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property });
+                            nb.push(Stmt::FuncDef { name: mname.clone(), params: params.clone(), body: b2, is_static: *is_static, is_property: *is_property, is_lru_cache: *is_lru_cache });
                         }
                         other => nb.push(other.clone()),
                     }

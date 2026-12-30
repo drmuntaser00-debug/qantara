@@ -4,6 +4,16 @@ use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Param, Pattern, Stmt, UnOp};
 
 use super::*;
 
+fn merge_prim_or_qval(a: &Ty, b: &Ty) -> Option<Ty> {
+    if a == b {
+        Some(a.clone())
+    } else if is_prim_or_qval(a) && is_prim_or_qval(b) {
+        Some(Ty::QVal)
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Program-wide collection: function signatures, class info, imports.
 // ---------------------------------------------------------------------------
@@ -166,14 +176,25 @@ impl<'a> Scan<'a> {
                             kw_left.push(t.clone());
                         }
                     }
-                    if let Some(prev) = self.func_calls.get(name) {
-                        for i in 0..slots.len().min(prev.len()) {
-                            if slots[i].is_none() {
-                                slots[i] = prev[i].clone();
+                    let merged: Vec<Option<Ty>> = (0..n)
+                        .map(|i| {
+                            let prev = self
+                                .func_calls
+                                .get(name)
+                                .and_then(|v| v.get(i))
+                                .cloned()
+                                .flatten();
+                            let cur = slots.get(i).cloned().flatten();
+                            match (prev, cur) {
+                                (None, x) => x,
+                                (Some(a), None) => Some(a),
+                                (Some(a), Some(b)) => {
+                                    Some(merge_prim_or_qval(&a, &b).unwrap_or(a))
+                                }
                             }
-                        }
-                    }
-                    self.func_calls.insert(name.clone(), slots);
+                        })
+                        .collect();
+                    self.func_calls.insert(name.clone(), merged);
                     if sig.varkw.is_some() {
                         self.func_kws.entry(name.clone()).or_default().extend(kw_left);
                     }
@@ -247,8 +268,13 @@ impl<'a> Scan<'a> {
                             entry.resize(n, None);
                         }
                         for i in 0..n {
-                            if slots[i].is_some() {
-                                entry[i] = slots[i].clone();
+                            if let Some(t) = slots[i].clone() {
+                                entry[i] = match entry[i].clone() {
+                                    None => Some(t),
+                                    Some(prev) => Some(
+                                        merge_prim_or_qval(&prev, &t).unwrap_or(prev),
+                                    ),
+                                };
                             }
                         }
                         if mi.def.varkw.is_some() {
@@ -808,9 +834,14 @@ pub(crate) fn scan_return_stmts(
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
             }
             Stmt::Return(Some(e)) => {
-                if found.is_none() {
-                    if let Ok(t) = infer_ty(e, env, funcs, classes, modules) {
-                        *found = Some(t);
+                if let Ok(t) = infer_ty(e, env, funcs, classes, modules) {
+                    match found.clone() {
+                        None => *found = Some(t),
+                        Some(prev) => {
+                            if prev != t && is_prim_or_qval(&prev) && is_prim_or_qval(&t) {
+                                *found = Some(Ty::QVal);
+                            }
+                        }
                     }
                 }
             }
@@ -883,7 +914,7 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
     let mut raw_classes: Vec<(String, Option<String>, Vec<Stmt>, bool)> = Vec::new();
     for s in stmts {
         match s {
-            Stmt::FuncDef { name, params, body, is_static, is_property } => {
+            Stmt::FuncDef { name, params, body, is_static, is_property, .. } => {
                 if *is_static {
                     return Err(format!(
                         "@staticmethod is only supported inside a class (found on '{}')",
@@ -932,7 +963,13 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
         };
         for st in body {
             match st {
-                Stmt::FuncDef { name, params, body, is_static, is_property } => {
+                Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => {
+                    if *is_lru_cache {
+                        return Err(format!(
+                            "class '{}': @lru_cache is only supported on top-level functions (found on '{}')",
+                            cname, name
+                        ));
+                    }
                     if name == "__init__" && *is_property {
                         return Err(format!("class '{}': __init__ cannot be a property", cname));
                     }

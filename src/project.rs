@@ -372,6 +372,7 @@ impl Xform {
                     body,
                     is_static,
                     is_property,
+                    is_lru_cache,
                 } => {
                     let mut child = self.clone();
                     for l in collect_locals(body, params) {
@@ -383,6 +384,7 @@ impl Xform {
                         body: child.stmts(body),
                         is_static: *is_static,
                         is_property: *is_property,
+                        is_lru_cache: *is_lru_cache,
                     });
                 }
                 Stmt::ClassDef { name, base, body, is_dataclass } => {
@@ -397,6 +399,7 @@ impl Xform {
                                 body: mbody,
                                 is_static,
                                 is_property,
+                                is_lru_cache,
                             } => {
                                 let mut mc = child.clone();
                                 for l in collect_locals(mbody, params) {
@@ -408,6 +411,7 @@ impl Xform {
                                     body: mc.stmts(mbody),
                                     is_static: *is_static,
                                     is_property: *is_property,
+                                    is_lru_cache: *is_lru_cache,
                                 });
                             }
                             Stmt::Assign { name: cn, value } => {

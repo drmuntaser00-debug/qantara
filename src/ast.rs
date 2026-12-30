@@ -135,6 +135,7 @@ pub enum Stmt {
         body: Vec<Stmt>,
         is_static: bool,
         is_property: bool,
+        is_lru_cache: bool,
     },
     ClassDef {
         name: String,

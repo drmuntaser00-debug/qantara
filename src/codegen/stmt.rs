@@ -372,13 +372,39 @@ impl Gen {
                 }
                 Ok(())
             }
-            Stmt::FuncDef { name, params, body, .. } => {
+            Stmt::FuncDef { name, params, body, is_lru_cache, .. } => {
                 let sig = self
                     .funcs
                     .get(name)
                     .cloned()
                     .ok_or_else(|| format!("missing signature for '{}'", name))?;
                 let is_gen = has_yield(body);
+                if *is_lru_cache {
+                    if is_gen {
+                        return Err(format!(
+                            "@lru_cache is not supported on generator function '{}'",
+                            name
+                        ));
+                    }
+                    if sig.vararg.is_some() || sig.varkw.is_some() {
+                        return Err(format!(
+                            "@lru_cache on '{}' does not support *args or **kwargs",
+                            name
+                        ));
+                    }
+                    for (i, t) in sig.params.iter().enumerate() {
+                        if !matches!(t, Ty::Int | Ty::Str | Ty::Bool) {
+                            let pname = params
+                                .get(i)
+                                .map(|p| p.name.as_str())
+                                .unwrap_or("?");
+                            return Err(format!(
+                                "@lru_cache on '{}' supports int, str or bool parameters (parameter '{}' has type {:?})",
+                                name, pname, t
+                            ));
+                        }
+                    }
+                }
                 if !is_gen && sig.ret != Ty::Unit && !always_returns(body) {
                     return Err(format!(
                         "function '{}' may finish without returning a value; add a return on every path",
@@ -401,7 +427,12 @@ impl Gen {
                         }
                     })
                     .collect();
-                self.line(&format!("fn {}({}) -> {} {{", name, ps.join(", "), sig.ret.rust()));
+                let emit_name = if *is_lru_cache {
+                    format!("{}__impl", name)
+                } else {
+                    name.clone()
+                };
+                self.line(&format!("fn {}({}) -> {} {{", emit_name, ps.join(", "), sig.ret.rust()));
                 let saved_env = std::mem::take(&mut self.env);
                 let saved_decl = std::mem::take(&mut self.declared);
                 let old_ret = self.cur_ret.clone();
@@ -452,6 +483,67 @@ impl Gen {
                 self.gen_elem = saved_gen_elem;
                 self.exc_stack = saved_exc;
                 self.line("}");
+                if *is_lru_cache {
+                    let ps_plain: Vec<String> = params
+                        .iter()
+                        .zip(sig.params.iter())
+                        .map(|(p, t)| format!("{}: {}", p.name, t.rust()))
+                        .collect();
+                    let key_ty = if sig.params.is_empty() {
+                        "()".to_string()
+                    } else if sig.params.len() == 1 {
+                        sig.params[0].rust()
+                    } else {
+                        let parts: Vec<String> =
+                            sig.params.iter().map(|t| t.rust()).collect();
+                        format!("({})", parts.join(", "))
+                    };
+                    let key_expr = if params.is_empty() {
+                        "()".to_string()
+                    } else if params.len() == 1 {
+                        format!("{}.clone()", params[0].name)
+                    } else {
+                        let parts: Vec<String> = params
+                            .iter()
+                            .map(|p| format!("{}.clone()", p.name))
+                            .collect();
+                        format!("({})", parts.join(", "))
+                    };
+                    let call_args: Vec<String> =
+                        params.iter().map(|p| p.name.clone()).collect();
+                    let cache_name = format!("__QCACHE_{}", name);
+                    self.line(&format!(
+                        "fn {}({}) -> {} {{",
+                        name,
+                        ps_plain.join(", "),
+                        sig.ret.rust()
+                    ));
+                    self.indent += 1;
+                    self.line(&format!(
+                        "thread_local! {{ static {}: std::cell::RefCell<std::collections::HashMap<{}, {}>> = std::cell::RefCell::new(std::collections::HashMap::new()); }}",
+                        cache_name,
+                        key_ty,
+                        sig.ret.rust()
+                    ));
+                    self.line(&format!("let __key: {} = {};", key_ty, key_expr));
+                    self.line(&format!(
+                        "if let Some(__hit) = {}.with(|__c| __c.borrow().get(&__key).cloned()) {{ return __hit; }}",
+                        cache_name
+                    ));
+                    self.line(&format!(
+                        "let __res: {} = {}({});",
+                        sig.ret.rust(),
+                        emit_name,
+                        call_args.join(", ")
+                    ));
+                    self.line(&format!(
+                        "{}.with(|__c| {{ __c.borrow_mut().insert(__key, __res.clone()); }});",
+                        cache_name
+                    ));
+                    self.line("__res");
+                    self.indent -= 1;
+                    self.line("}");
+                }
                 Ok(())
             }
             Stmt::Yield(e) => {
@@ -485,13 +577,20 @@ impl Gen {
             Stmt::Return(opt) => match opt {
                 Some(e) => {
                     let t = self.expr_ty(e)?;
-                    if t != self.cur_ret {
+                    let ok = t == self.cur_ret
+                        || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t));
+                    if !ok {
                         return Err(format!(
                             "return type {:?} does not match function return type {:?}",
                             t, self.cur_ret
                         ));
                     }
                     let v = self.gen_expr(e)?;
+                    let v = if self.cur_ret == Ty::QVal && t != Ty::QVal {
+                        self.qval_wrap_value("return value", &t, v)?
+                    } else {
+                        v
+                    };
                     self.line(&format!("return {};", v));
                     Ok(())
                 }

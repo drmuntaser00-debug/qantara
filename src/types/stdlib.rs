@@ -150,6 +150,7 @@ pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
         ("sys", "stderr") => Ok(Ty::Stderr),
         ("os", "environ") => Ok(Ty::Environ),
         ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
+        ("re", "IGNORECASE") | ("re", "I") => Ok(Ty::Int),
         ("string", "ascii_letters")
         | ("string", "ascii_lowercase")
         | ("string", "ascii_uppercase")
@@ -201,6 +202,39 @@ pub fn module_call_ty(
                     need_args(symbol, args, 1)?;
                     if !arg(0)?.numeric() {
                         return Err(format!("math.{}() needs a number", symbol));
+                    }
+                    Ok(Ty::Float)
+                }
+                "radians" | "degrees" => {
+                    need_args(symbol, args, 1)?;
+                    if !arg(0)?.numeric() {
+                        return Err(format!("math.{}() needs a number", symbol));
+                    }
+                    Ok(Ty::Float)
+                }
+                "dist" => {
+                    need_args("math.dist", args, 2)?;
+                    let t0 = arg(0)?;
+                    let t1 = arg(1)?;
+                    let elem_ok = |t: &Ty| -> Result<usize, String> {
+                        match t {
+                            Ty::List(i) | Ty::Deque(i) | Ty::Set(i) => {
+                                if i.numeric() { Ok(0) } else { Err("math.dist() needs sequences of numbers".to_string()) }
+                            }
+                            Ty::Tuple(ts) => {
+                                if ts.iter().all(|x| x.numeric()) {
+                                    Ok(ts.len())
+                                } else {
+                                    Err("math.dist() needs sequences of numbers".to_string())
+                                }
+                            }
+                            _ => Err("math.dist() needs sequences of numbers".to_string()),
+                        }
+                    };
+                    let n0 = elem_ok(&t0)?;
+                    let n1 = elem_ok(&t1)?;
+                    if n0 != 0 && n1 != 0 && n0 != n1 {
+                        return Err("math.dist() arguments must have the same length".to_string());
                     }
                     Ok(Ty::Float)
                 }
@@ -566,12 +600,24 @@ pub fn module_call_ty(
                     }
                     Ok(Ty::List(Box::new(Ty::Str)))
                 }
-                "search" | "match" => {
-                    need_args(symbol, args, 2)?;
+                "search" | "match" | "fullmatch" => {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err(format!("re.{}() takes 2 or 3 arguments", symbol));
+                    }
                     if arg(0)? != Ty::Str || arg(1)? != Ty::Str {
                         return Err(format!("re.{}() needs two strings", symbol));
                     }
+                    if args.len() == 3 && arg(2)? != Ty::Int {
+                        return Err(format!("re.{}() flags must be an integer", symbol));
+                    }
                     Ok(Ty::Match)
+                }
+                "escape" => {
+                    need_args("re.escape", args, 1)?;
+                    if arg(0)? != Ty::Str {
+                        return Err("re.escape() needs a string".to_string());
+                    }
+                    Ok(Ty::Str)
                 }
                 "finditer" => {
                     need_args("re.finditer", args, 2)?;
@@ -712,7 +758,9 @@ pub fn module_call_ty(
             }
         }
         "itertools" => {
-            no_kwargs(&format!("itertools.{}", symbol), kwargs)?;
+            if symbol != "product" {
+                no_kwargs(&format!("itertools.{}", symbol), kwargs)?;
+            }
             match symbol {
                 "chain" => {
                     if args.len() < 2 {
@@ -732,14 +780,59 @@ pub fn module_call_ty(
                     Ok(Ty::List(Box::new(elem)))
                 }
                 "product" => {
-                    need_args("itertools.product", args, 2)?;
+                    let mut repeat: i64 = 1;
+                    for (k, v) in kwargs {
+                        if k == "repeat" {
+                            match v {
+                                Expr::Int(n) => repeat = *n,
+                                _ => {
+                                    return Err(
+                                        "itertools.product() repeat must be a literal int"
+                                            .to_string(),
+                                    )
+                                }
+                            }
+                        } else {
+                            return Err(format!(
+                                "itertools.product() keyword '{}' is not supported",
+                                k
+                            ));
+                        }
+                    }
+                    if args.len() == 1 {
+                        let a = arg(0)?;
+                        let ea = elem_type_of_iter(&a)
+                            .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
+                        if repeat < 1 || repeat > 4 {
+                            return Err(
+                                "itertools.product() repeat must be between 1 and 4".to_string()
+                            );
+                        }
+                        Ok(Ty::List(Box::new(Ty::Tuple(vec![ea; repeat as usize]))))
+                    } else if args.len() == 2 {
+                        if repeat != 1 {
+                            return Err(
+                                "itertools.product() repeat= is only supported with one iterable"
+                                    .to_string(),
+                            );
+                        }
+                        let a = arg(0)?;
+                        let b = arg(1)?;
+                        let ea = elem_type_of_iter(&a)
+                            .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
+                        let eb = elem_type_of_iter(&b)
+                            .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
+                        Ok(Ty::List(Box::new(Ty::Tuple(vec![ea, eb]))))
+                    } else {
+                        Err("itertools.product() takes 1 or 2 iterables".to_string())
+                    }
+                }
+                "pairwise" => {
+                    need_args("itertools.pairwise", args, 1)?;
                     let a = arg(0)?;
-                    let b = arg(1)?;
                     let ea = elem_type_of_iter(&a)
-                        .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
-                    let eb = elem_type_of_iter(&b)
-                        .ok_or_else(|| "itertools.product() needs iterables".to_string())?;
-                    Ok(Ty::List(Box::new(Ty::Tuple(vec![ea, eb]))))
+                        .ok_or_else(|| "itertools.pairwise() needs an iterable".to_string())?;
+                    Ok(Ty::List(Box::new(Ty::Tuple(vec![ea.clone(), ea]))))
                 }
                 "combinations" => {
                     need_args("itertools.combinations", args, 2)?;

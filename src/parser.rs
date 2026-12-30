@@ -530,7 +530,16 @@ impl Parser {
                     }
                     let inner = self.parse_stmt_inner()?;
                     return match inner {
-                        Stmt::FuncDef { .. } => Ok(inner),
+                        Stmt::FuncDef { name, params, body, is_static, is_property, .. } => {
+                            Ok(Stmt::FuncDef {
+                                name,
+                                params,
+                                body,
+                                is_static,
+                                is_property,
+                                is_lru_cache: true,
+                            })
+                        }
                         _ => Err("@lru_cache must be followed by a def".to_string()),
                     };
                 }
@@ -562,8 +571,8 @@ impl Parser {
                     }
                 } else {
                     match inner {
-                        Stmt::FuncDef { name, params, body, is_static, is_property } => {
-                            if is_static || is_property {
+                        Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => {
+                            if is_static || is_property || is_lru_cache {
                                 return Err(format!("multiple decorators are not supported (@{})", dec));
                             }
                             if dec == "staticmethod" {
@@ -573,6 +582,7 @@ impl Parser {
                                     body,
                                     is_static: true,
                                     is_property: false,
+                                    is_lru_cache: false,
                                 })
                             } else {
                                 Ok(Stmt::FuncDef {
@@ -581,6 +591,7 @@ impl Parser {
                                     body,
                                     is_static: false,
                                     is_property: true,
+                                    is_lru_cache: false,
                                 })
                             }
                         }
@@ -600,7 +611,7 @@ impl Parser {
                 }
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
-                Ok(Stmt::FuncDef { name, params, body, is_static: false, is_property: false })
+                Ok(Stmt::FuncDef { name, params, body, is_static: false, is_property: false, is_lru_cache: false })
             }
             Token::Name(ref kw) if kw == "match" && self.looks_like_match_stmt() => {
                 self.next();

@@ -76,6 +76,10 @@ pub enum Ty {
     CsvDictWriterDelim,
 }
 
+pub(crate) fn is_prim_or_qval(t: &Ty) -> bool {
+    matches!(t, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::QVal)
+}
+
 impl Ty {
     pub fn rust(&self) -> String {
         match self {
@@ -449,7 +453,9 @@ pub fn bind_call(
             }
         };
         let t = infer_ty(&e, env, funcs, classes, modules)?;
-        if t != params[i] {
+        let compatible = t == params[i]
+            || (params[i] == Ty::QVal && is_prim_or_qval(&t));
+        if !compatible {
             return Err(format!(
                 "argument '{}' to {} has type {:?}, expected {:?}",
                 param_names[i], ctx, t, params[i]
@@ -461,7 +467,8 @@ pub fn bind_call(
         let vt = &params[vi];
         for a in &extras {
             let t = infer_ty(a, env, funcs, classes, modules)?;
-            if t != *vt {
+            let compatible = t == *vt || (*vt == Ty::QVal && is_prim_or_qval(&t));
+            if !compatible {
                 return Err(format!(
                     "extra argument to {} has type {:?}, expected {:?} (all *{} values must share one type)",
                     ctx, t, vt, param_names[vi]

@@ -314,6 +314,39 @@ fn __qtextwrap_wrap(text: &str, width: i64) -> Vec<String> {
 fn __qtextwrap_fill(text: &str, width: i64) -> String {
     __qtextwrap_wrap(text, width).join("\n")
 }
+fn __qtextwrap_dedent(text: &str) -> String {
+    let mut margin: Option<Vec<char>> = None;
+    for line in text.split('\n') {
+        let trimmed = line.trim_start_matches(|c| c == ' ' || c == '\t');
+        if trimmed.is_empty() { continue; }
+        let chars: Vec<char> = line.chars().collect();
+        let ind: Vec<char> = chars[..chars.len() - trimmed.chars().count()].to_vec();
+        margin = match margin {
+            None => Some(ind),
+            Some(m) => {
+                let mut k = 0usize;
+                while k < m.len() && k < ind.len() && m[k] == ind[k] { k += 1; }
+                Some(m[..k].to_vec())
+            }
+        };
+    }
+    let margin = margin.unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    for line in text.split('\n') {
+        let trimmed = line.trim_start_matches(|c| c == ' ' || c == '\t');
+        if trimmed.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() >= margin.len() && chars[..margin.len()] == margin[..] {
+            lines.push(chars[margin.len()..].iter().collect());
+        } else {
+            lines.push(line.to_string());
+        }
+    }
+    lines.join("\n")
+}
 fn __qmode<T: Eq + std::hash::Hash + Clone>(v: &[T]) -> T {
     if v.is_empty() {
         __qraise("StatisticsError", "no mode for empty data".to_string());

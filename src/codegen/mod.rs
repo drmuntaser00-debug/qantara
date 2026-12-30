@@ -176,7 +176,11 @@ pub fn generate_collect_full(
         Err(e) => return Err(vec![e]),
     };
     let remapped = crate::stdlib2::remap_imports(&hoisted);
-    let stmts: &[Stmt] = &remapped;
+    let expanded = match crate::stdlib2::expand_namedtuples(&remapped) {
+        Ok(v) => v,
+        Err(e) => return Err(vec![e]),
+    };
+    let stmts: &[Stmt] = &expanded;
     let info = match collect_program(stmts) {
         Ok(i) => i,
         Err(e) => return Err(vec![e]),
@@ -241,7 +245,20 @@ pub fn generate_collect_full(
                 continue;
             }
             let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-            let qv = qval::scan_qval_vars(body, &pnames, &HashMap::new(), &g.funcs, &g.classes, &g.modules);
+            let mut penv: HashMap<String, Ty> = HashMap::new();
+            if let Some(sig) = g.funcs.get(name) {
+                for (p, t) in params.iter().zip(sig.params.iter()) {
+                    let pt = if p.vararg {
+                        Ty::List(Box::new(t.clone()))
+                    } else if p.varkw {
+                        Ty::Dict(Box::new(Ty::Str), Box::new(t.clone()))
+                    } else {
+                        t.clone()
+                    };
+                    penv.insert(p.name.clone(), pt);
+                }
+            }
+            let qv = qval::scan_qval_vars(body, &pnames, &penv, &g.funcs, &g.classes, &g.modules);
             g.qval = qv;
             if g.lenient {
                 g.lenient_top_func(s);
@@ -645,15 +662,17 @@ impl Gen {
             match slot {
                 BoundArg::One(e) => {
                     let t = params[i].clone();
+                    let at = self.expr_ty(e)?;
                     let code = self.gen_expr(e)?;
-                    parts.push(self.copy_val(&t, code));
+                    parts.push(self.coerce_value(&t, &at, code, "argument")?);
                 }
                 BoundArg::Many(es) => {
                     let et = params[i].clone();
                     let mut items: Vec<String> = Vec::new();
                     for e in es {
+                        let at = self.expr_ty(e)?;
                         let code = self.gen_expr(e)?;
-                        items.push(self.copy_val(&et, code));
+                        items.push(self.coerce_value(&et, &at, code, "argument")?);
                     }
                     parts.push(format!("vec![{}]", items.join(", ")));
                 }
@@ -682,13 +701,14 @@ impl Gen {
     pub(crate) fn gen_args_typed(&mut self, args: &[Expr], tys: &[Ty]) -> Result<Vec<String>, String> {
         let mut out = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            let at = if i < tys.len() {
+            let target = if i < tys.len() {
                 tys[i].clone()
             } else {
                 self.expr_ty(a)?
             };
+            let actual = self.expr_ty(a)?;
             let code = self.gen_expr(a)?;
-            out.push(self.copy_val(&at, code));
+            out.push(self.coerce_value(&target, &actual, code, "argument")?);
         }
         Ok(out)
     }

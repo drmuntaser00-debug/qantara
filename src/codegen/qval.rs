@@ -200,6 +200,19 @@ impl Gen {
         }
     }
 
+    pub(crate) fn coerce_value(
+        &self,
+        target: &Ty,
+        actual: &Ty,
+        code: String,
+        what: &str,
+    ) -> Result<String, String> {
+        if *target == Ty::QVal {
+            return self.qval_wrap_value(what, actual, code);
+        }
+        Ok(self.copy_val(target, code))
+    }
+
     pub(crate) fn qval_bind(&mut self, name: &str, ty: &Ty, raw: String) -> Result<(), String> {
         let val = self.qval_wrap_value(name, ty, raw)?;
         if self.declared.contains(name) {

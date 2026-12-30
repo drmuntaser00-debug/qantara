@@ -255,13 +255,14 @@ fn enc_stmt(st: &Stmt) -> Json {
             ("iter", enc_expr(iter)),
             ("body", Json::Arr(body.iter().map(enc_stmt).collect())),
         ]),
-        Stmt::FuncDef { name, params, body, is_static, is_property } => obj(vec![
+        Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => obj(vec![
             ("k", s("func_def")),
             ("name", s(name)),
             ("params", Json::Arr(params.iter().map(enc_param).collect())),
             ("body", Json::Arr(body.iter().map(enc_stmt).collect())),
             ("is_static", Json::Bool(*is_static)),
             ("is_property", Json::Bool(*is_property)),
+            ("is_lru_cache", Json::Bool(*is_lru_cache)),
         ]),
         Stmt::ClassDef { name, base, body, is_dataclass } => obj(vec![
             ("k", s("class_def")),
@@ -507,6 +508,14 @@ fn gbool(v: &Json, k: &str) -> R<bool> {
         .ok_or_else(|| format!("field '{}' is not a bool", k))
 }
 
+fn gopt_bool(v: &Json, k: &str) -> R<Option<bool>> {
+    match v.get(k) {
+        None => Ok(None),
+        Some(Json::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("field '{}' is not a bool", k)),
+    }
+}
+
 fn garr<'a>(v: &'a Json, k: &str) -> R<&'a [Json]> {
     match get(v, k)? {
         Json::Arr(items) => Ok(items.as_slice()),
@@ -735,6 +744,7 @@ fn dec_stmt(v: &Json) -> R<Stmt> {
                 body: dec_stmts_from(garr(v, "body")?)?,
                 is_static: gbool(v, "is_static")?,
                 is_property: gbool(v, "is_property")?,
+                is_lru_cache: gopt_bool(v, "is_lru_cache")?.unwrap_or(false),
             }
         }
         "class_def" => Stmt::ClassDef {

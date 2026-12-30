@@ -333,6 +333,7 @@ impl<'a> Lowerer<'a> {
                     body: mbody,
                     is_static,
                     is_property,
+                    ..
                 } => {
                     let mut menv: HashMap<String, Ty> = HashMap::new();
                     if let Some(info) = self.classes.get(name) {
@@ -573,7 +574,14 @@ impl<'a> Lowerer<'a> {
                 body,
                 is_static,
                 is_property,
-            } => self.lower_func_def(s, name, params, body, *is_static, *is_property),
+                is_lru_cache,
+            } => {
+                if *is_lru_cache {
+                    IrStmt::Legacy(s.clone())
+                } else {
+                    self.lower_func_def(s, name, params, body, *is_static, *is_property)
+                }
+            }
             Stmt::ClassDef {
                 name,
                 base,
@@ -668,6 +676,7 @@ mod tests {
             body: vec![try_stmt.clone()],
             is_static: false,
             is_property: false,
+            is_lru_cache: false,
         };
         assert!(matches!(lw.lower_stmt(&fdef), IrStmt::Legacy(_)));
 
@@ -1235,6 +1244,7 @@ mod tests {
                     }))],
                     is_static: true,
                     is_property: false,
+                    is_lru_cache: false,
                 },
                 Stmt::FuncDef {
                     name: "__init__".to_string(),
@@ -1261,6 +1271,7 @@ mod tests {
                     }],
                     is_static: false,
                     is_property: false,
+                    is_lru_cache: false,
                 },
             ],
         };
@@ -1385,6 +1396,7 @@ mod tests {
             body: vec![Stmt::Yield(Expr::Int(1)), Stmt::Yield(Expr::Int(2))],
             is_static: false,
             is_property: false,
+            is_lru_cache: false,
         };
         match lw.lower_stmt(&stmt) {
             IrStmt::FuncDef(f) => {

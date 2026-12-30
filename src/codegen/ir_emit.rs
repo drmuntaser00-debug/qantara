@@ -425,13 +425,20 @@ impl Gen {
             IrStmt::Return(opt) => match opt {
                 Some(e) => {
                     let t = self.ir_ty(e)?;
-                    if t != self.cur_ret {
+                    let ok = t == self.cur_ret
+                        || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t));
+                    if !ok {
                         return Err(format!(
                             "return type {:?} does not match function return type {:?}",
                             t, self.cur_ret
                         ));
                     }
                     let v = self.gen_expr_ir(e)?;
+                    let v = if self.cur_ret == Ty::QVal && t != Ty::QVal {
+                        self.qval_wrap_value("return value", &t, v)?
+                    } else {
+                        v
+                    };
                     self.line(&format!("return {};", v));
                     Ok(())
                 }
@@ -1023,8 +1030,9 @@ impl Gen {
                 };
                 let mut parts = Vec::new();
                 for it in items {
+                    let at = self.ir_ty(it)?;
                     let code = self.gen_expr_ir(it)?;
-                    parts.push(self.copy_val(&inner, code));
+                    parts.push(self.coerce_value(&inner, &at, code, "list item")?);
                 }
                 Ok(format!("vec![{}]", parts.join(", ")))
             }
