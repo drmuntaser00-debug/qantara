@@ -7,29 +7,29 @@ use super::lexer::{tokenize, Tok, Token, TplPiece};
 
 pub fn parse(source: &str) -> Result<Vec<JsStmt>, String> {
     let tokens = tokenize(source)?;
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        desugar_n: 0,
+    };
     p.parse_program()
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    desugar_n: usize,
+}
+
+enum Pat {
+    Arr(Vec<Option<String>>),
+    Obj(Vec<(String, String)>),
 }
 
 fn is_unsupported_kw(s: &str) -> bool {
     matches!(
         s,
-        "class"
-            | "new"
-            | "throw"
-            | "try"
-            | "catch"
-            | "finally"
-            | "switch"
-            | "case"
-            | "default"
-            | "do"
-            | "typeof"
+        "do" | "typeof"
             | "instanceof"
             | "delete"
             | "void"
@@ -39,15 +39,16 @@ fn is_unsupported_kw(s: &str) -> bool {
             | "await"
             | "yield"
             | "super"
-            | "this"
-            | "extends"
             | "with"
             | "debugger"
     )
 }
 
 fn is_lvalue(e: &JsExpr) -> bool {
-    matches!(e, JsExpr::Ident(_) | JsExpr::Member { .. } | JsExpr::Index { .. })
+    matches!(
+        e,
+        JsExpr::Ident(_) | JsExpr::Member { .. } | JsExpr::Index { .. }
+    )
 }
 
 fn stmt_to_body(s: JsStmt) -> Vec<JsStmt> {
@@ -84,6 +85,8 @@ fn describe(k: &Tok) -> String {
         Tok::RBracket => "']'".to_string(),
         Tok::Arrow => "'=>'".to_string(),
         Tok::Eq => "'='".to_string(),
+        Tok::Ellipsis => "'...'".to_string(),
+        Tok::Question => "'?'".to_string(),
         other => format!("{:?}", other),
     }
 }
@@ -139,7 +142,11 @@ impl Parser {
         if self.at(k) {
             Ok(self.bump())
         } else {
-            self.fail(&format!("expected {} but found {}", what, describe(&self.kind())))
+            self.fail(&format!(
+                "expected {} but found {}",
+                what,
+                describe(&self.kind())
+            ))
         }
     }
 
@@ -158,7 +165,9 @@ impl Parser {
                 self.bump();
                 Ok(s)
             }
-            other => self.fail(&format!("expected identifier but found {}", describe(&other))),
+            other => {
+                self.fail(&format!("expected identifier but found {}", describe(&other)))
+            }
         }
     }
 
@@ -220,6 +229,13 @@ impl Parser {
                 Ok(JsStmt::Continue)
             }
             Tok::Ident(ref s) => {
+                match s.as_str() {
+                    "class" => return self.parse_class(),
+                    "switch" => return self.parse_switch(),
+                    "throw" => return self.parse_throw(),
+                    "try" => return self.parse_try(),
+                    _ => {}
+                }
                 if is_unsupported_kw(s) {
                     let msg = format!("unsupported JavaScript feature '{}'", s);
                     return self.fail(&msg);
@@ -236,23 +252,116 @@ impl Parser {
         }
     }
 
+    fn parse_pattern(&mut self) -> Result<Pat, String> {
+        if self.eat(&Tok::LBracket) {
+            let mut items: Vec<Option<String>> = Vec::new();
+            while !self.at(&Tok::RBracket) {
+                if self.at(&Tok::Comma) {
+                    self.bump();
+                    items.push(None);
+                    continue;
+                }
+                let name = self.expect_ident()?;
+                items.push(Some(name));
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::RBracket, "']'")?;
+            return Ok(Pat::Arr(items));
+        }
+        self.expect(&Tok::LBrace, "'{'")?;
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        while !self.at(&Tok::RBrace) {
+            let key = match self.kind() {
+                Tok::Ident(s) => {
+                    self.bump();
+                    s
+                }
+                Tok::Str(s) => {
+                    self.bump();
+                    s
+                }
+                _ => return self.fail("expected property name in destructuring"),
+            };
+            let local = if self.eat(&Tok::Colon) {
+                self.expect_ident()?
+            } else {
+                key.clone()
+            };
+            pairs.push((key, local));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RBrace, "'}'")?;
+        Ok(Pat::Obj(pairs))
+    }
+
     fn parse_var_decl_stmt(&mut self) -> Result<JsStmt, String> {
         self.bump();
         let mut decls = Vec::new();
         loop {
             let (line, col) = (self.line(), self.col());
-            let name = self.expect_ident()?;
-            let init = if self.eat(&Tok::Eq) {
-                Some(self.parse_assignment()?)
+            if self.at(&Tok::LBracket) || self.at(&Tok::LBrace) {
+                let pat = self.parse_pattern()?;
+                let init = if self.eat(&Tok::Eq) {
+                    Some(self.parse_assignment()?)
+                } else {
+                    None
+                };
+                let tmp = format!("__des{}", self.desugar_n);
+                self.desugar_n += 1;
+                decls.push(JsStmt::VarDecl {
+                    name: tmp.clone(),
+                    init,
+                    line,
+                    col,
+                });
+                match pat {
+                    Pat::Arr(names) => {
+                        for (i, n) in names.into_iter().enumerate() {
+                            if let Some(nm) = n {
+                                decls.push(JsStmt::VarDecl {
+                                    name: nm,
+                                    init: Some(JsExpr::Index {
+                                        obj: Box::new(JsExpr::Ident(tmp.clone())),
+                                        index: Box::new(JsExpr::Num(i as f64)),
+                                    }),
+                                    line,
+                                    col,
+                                });
+                            }
+                        }
+                    }
+                    Pat::Obj(pairs) => {
+                        for (key, local) in pairs {
+                            decls.push(JsStmt::VarDecl {
+                                name: local,
+                                init: Some(JsExpr::Member {
+                                    obj: Box::new(JsExpr::Ident(tmp.clone())),
+                                    prop: key,
+                                }),
+                                line,
+                                col,
+                            });
+                        }
+                    }
+                }
             } else {
-                None
-            };
-            decls.push(JsStmt::VarDecl {
-                name,
-                init,
-                line,
-                col,
-            });
+                let name = self.expect_ident()?;
+                let init = if self.eat(&Tok::Eq) {
+                    Some(self.parse_assignment()?)
+                } else {
+                    None
+                };
+                decls.push(JsStmt::VarDecl {
+                    name,
+                    init,
+                    line,
+                    col,
+                });
+            }
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -270,20 +379,26 @@ impl Parser {
         self.bump();
         let name = self.expect_ident()?;
         self.expect(&Tok::LParen, "'('")?;
-        let params = self.parse_params()?;
+        let (params, rest) = self.parse_params()?;
         let body = self.parse_block()?;
         Ok(JsStmt::FuncDecl {
             name,
             params,
+            rest,
             body,
             line,
             col,
         })
     }
 
-    fn parse_params(&mut self) -> Result<Vec<String>, String> {
+    fn parse_params(&mut self) -> Result<(Vec<String>, Option<String>), String> {
         let mut params = Vec::new();
+        let mut rest: Option<String> = None;
         while !self.at(&Tok::RParen) {
+            if self.eat(&Tok::Ellipsis) {
+                rest = Some(self.expect_ident()?);
+                break;
+            }
             let p = self.expect_ident()?;
             params.push(p);
             if !self.eat(&Tok::Comma) {
@@ -291,7 +406,173 @@ impl Parser {
             }
         }
         self.expect(&Tok::RParen, "')'")?;
-        Ok(params)
+        Ok((params, rest))
+    }
+
+    fn parse_class(&mut self) -> Result<JsStmt, String> {
+        let (line, col) = (self.line(), self.col());
+        self.bump();
+        let name = self.expect_ident()?;
+        let mut parent: Option<String> = None;
+        if let Tok::Ident(ref s) = self.kind() {
+            if s == "extends" {
+                self.bump();
+                parent = Some(self.expect_ident()?);
+            }
+        }
+        self.expect(&Tok::LBrace, "'{' after class name")?;
+        let mut fields: Vec<(String, JsExpr)> = Vec::new();
+        let mut methods: Vec<JsMethod> = Vec::new();
+        while !self.at(&Tok::RBrace) {
+            if self.at(&Tok::Eof) {
+                return self.fail("unexpected end of file in class body");
+            }
+            let mut is_static = false;
+            if let Tok::Ident(ref s) = self.kind() {
+                if s == "static" && !matches!(self.peek_kind(1), Tok::LParen) {
+                    self.bump();
+                    is_static = true;
+                }
+            }
+            let mname = match self.kind() {
+                Tok::Ident(s) => {
+                    self.bump();
+                    s
+                }
+                Tok::Str(s) => {
+                    self.bump();
+                    s
+                }
+                _ => return self.fail("expected class member name"),
+            };
+            if (mname == "get" || mname == "set") && matches!(self.kind(), Tok::Ident(_)) {
+                return self.fail("getters and setters are not supported");
+            }
+            if self.at(&Tok::LParen) {
+                self.bump();
+                let (params, rest) = self.parse_params()?;
+                let body = self.parse_block()?;
+                methods.push(JsMethod {
+                    name: mname,
+                    params,
+                    rest,
+                    body,
+                    is_static,
+                });
+            } else if self.eat(&Tok::Eq) {
+                let e = self.parse_assignment()?;
+                self.eat(&Tok::Semi);
+                fields.push((mname, e));
+            } else if self.eat(&Tok::Semi) {
+                fields.push((mname, JsExpr::Undef));
+            } else {
+                return self.fail("expected '(' or '=' after class member name");
+            }
+        }
+        self.expect(&Tok::RBrace, "'}'")?;
+        Ok(JsStmt::ClassDecl {
+            name,
+            parent,
+            fields,
+            methods,
+            line,
+            col,
+        })
+    }
+
+    fn parse_switch(&mut self) -> Result<JsStmt, String> {
+        self.bump();
+        self.expect(&Tok::LParen, "'(' after switch")?;
+        let disc = self.parse_expr()?;
+        self.expect(&Tok::RParen, "')' after switch expression")?;
+        self.expect(&Tok::LBrace, "'{' after switch")?;
+        let mut cases: Vec<JsCase> = Vec::new();
+        while !self.at(&Tok::RBrace) {
+            if self.at(&Tok::Eof) {
+                return self.fail("unexpected end of file in switch");
+            }
+            let mut test: Option<JsExpr> = None;
+            let mut is_case = false;
+            let mut is_default = false;
+            if let Tok::Ident(ref s) = self.kind() {
+                if s == "case" {
+                    is_case = true;
+                } else if s == "default" {
+                    is_default = true;
+                }
+            }
+            if is_case {
+                self.bump();
+                test = Some(self.parse_expr()?);
+                self.expect(&Tok::Colon, "':' after case value")?;
+            } else if is_default {
+                self.bump();
+                self.expect(&Tok::Colon, "':' after default")?;
+            } else {
+                return self.fail("expected 'case' or 'default' in switch");
+            }
+            let mut body: Vec<JsStmt> = Vec::new();
+            while !self.at(&Tok::RBrace) {
+                let mut boundary = false;
+                if let Tok::Ident(ref s) = self.kind() {
+                    if s == "case" || s == "default" {
+                        boundary = true;
+                    }
+                }
+                if boundary {
+                    break;
+                }
+                if self.at(&Tok::Eof) {
+                    return self.fail("unexpected end of file in switch");
+                }
+                body.push(self.parse_stmt()?);
+            }
+            cases.push(JsCase { test, body });
+        }
+        self.expect(&Tok::RBrace, "'}'")?;
+        Ok(JsStmt::Switch { disc, cases })
+    }
+
+    fn parse_throw(&mut self) -> Result<JsStmt, String> {
+        self.bump();
+        let e = self.parse_expr()?;
+        self.eat(&Tok::Semi);
+        Ok(JsStmt::Throw(e))
+    }
+
+    fn parse_try(&mut self) -> Result<JsStmt, String> {
+        self.bump();
+        let body = self.parse_block()?;
+        let mut catch_name: Option<String> = None;
+        let mut catch_body: Vec<JsStmt> = Vec::new();
+        let mut finally_body: Vec<JsStmt> = Vec::new();
+        let mut has_catch = false;
+        if let Tok::Ident(ref s) = self.kind() {
+            if s == "catch" {
+                has_catch = true;
+                self.bump();
+                if self.eat(&Tok::LParen) {
+                    catch_name = Some(self.expect_ident()?);
+                    self.expect(&Tok::RParen, "')' after catch parameter")?;
+                }
+                catch_body = self.parse_block()?;
+            }
+        }
+        if let Tok::Ident(ref s) = self.kind() {
+            if s == "finally" {
+                self.bump();
+                finally_body = self.parse_block()?;
+            }
+        }
+        if !has_catch && finally_body.is_empty() {
+            return self.fail("try needs a catch or finally block");
+        }
+        Ok(JsStmt::Try {
+            body,
+            catch_name,
+            catch_body,
+            finally_body,
+        })
     }
 
     fn parse_if(&mut self) -> Result<JsStmt, String> {
@@ -386,7 +667,7 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Result<JsExpr, String> {
-        let left = self.parse_or()?;
+        let left = self.parse_conditional()?;
         let op = match self.kind() {
             Tok::Eq => Some(AssignOp::Assign),
             Tok::PlusEq => Some(AssignOp::Add),
@@ -409,6 +690,21 @@ impl Parser {
             });
         }
         Ok(left)
+    }
+
+    fn parse_conditional(&mut self) -> Result<JsExpr, String> {
+        let cond = self.parse_or()?;
+        if self.eat(&Tok::Question) {
+            let then_e = self.parse_assignment()?;
+            self.expect(&Tok::Colon, "':' in conditional expression")?;
+            let else_e = self.parse_assignment()?;
+            return Ok(JsExpr::Cond {
+                cond: Box::new(cond),
+                then_e: Box::new(then_e),
+                else_e: Box::new(else_e),
+            });
+        }
+        Ok(cond)
     }
 
     fn parse_or(&mut self) -> Result<JsExpr, String> {
@@ -586,6 +882,14 @@ impl Parser {
         self.parse_postfix()
     }
 
+    fn parse_arg(&mut self) -> Result<JsExpr, String> {
+        if self.eat(&Tok::Ellipsis) {
+            let e = self.parse_assignment()?;
+            return Ok(JsExpr::Spread(Box::new(e)));
+        }
+        self.parse_assignment()
+    }
+
     fn parse_postfix(&mut self) -> Result<JsExpr, String> {
         let mut e = self.parse_primary()?;
         loop {
@@ -609,7 +913,7 @@ impl Parser {
                 self.bump();
                 let mut args = Vec::new();
                 while !self.at(&Tok::RParen) {
-                    args.push(self.parse_assignment()?);
+                    args.push(self.parse_arg()?);
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
@@ -710,6 +1014,28 @@ impl Parser {
     }
 
     fn parse_primary(&mut self) -> Result<JsExpr, String> {
+        if let Tok::Ident(ref nm) = self.kind() {
+            if nm == "new" {
+                let (line, col) = (self.line(), self.col());
+                self.bump();
+                let cname = self.expect_ident()?;
+                self.expect(&Tok::LParen, "'(' after new class name")?;
+                let mut args = Vec::new();
+                while !self.at(&Tok::RParen) {
+                    args.push(self.parse_arg()?);
+                    if !self.eat(&Tok::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&Tok::RParen, "')' after arguments")?;
+                return Ok(JsExpr::New {
+                    callee: Box::new(JsExpr::Ident(cname)),
+                    args,
+                    line,
+                    col,
+                });
+            }
+        }
         if let Tok::Ident(name) = self.kind() {
             if self.peek_kind(1) == Tok::Arrow {
                 self.bump();
@@ -717,16 +1043,17 @@ impl Parser {
                 let body = self.parse_arrow_body()?;
                 return Ok(JsExpr::Arrow {
                     params: vec![name],
+                    rest: None,
                     body,
                 });
             }
         }
         if self.at(&Tok::LParen) && self.looks_like_arrow() {
             self.bump();
-            let params = self.parse_params()?;
+            let (params, rest) = self.parse_params()?;
             self.expect(&Tok::Arrow, "'=>'")?;
             let body = self.parse_arrow_body()?;
-            return Ok(JsExpr::Arrow { params, body });
+            return Ok(JsExpr::Arrow { params, rest, body });
         }
         let tok = self.bump();
         match tok.kind {
@@ -748,6 +1075,9 @@ impl Parser {
                     let msg = format!("unsupported JavaScript feature '{}'", s);
                     return self.fail_at(tok.line, tok.col, &msg);
                 }
+                if s == "new" {
+                    return self.fail_at(tok.line, tok.col, "'new' needs a class name and ()");
+                }
                 Ok(JsExpr::Ident(s))
             }
             Tok::LParen => {
@@ -758,7 +1088,12 @@ impl Parser {
             Tok::LBracket => {
                 let mut items = Vec::new();
                 while !self.at(&Tok::RBracket) {
-                    items.push(self.parse_assignment()?);
+                    if self.at(&Tok::Comma) {
+                        self.bump();
+                        items.push(JsExpr::Undef);
+                        continue;
+                    }
+                    items.push(self.parse_arg()?);
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
@@ -767,8 +1102,16 @@ impl Parser {
                 Ok(JsExpr::Array(items))
             }
             Tok::LBrace => {
-                let mut entries: Vec<(String, JsExpr)> = Vec::new();
+                let mut entries: Vec<ObjItem> = Vec::new();
                 while !self.at(&Tok::RBrace) {
+                    if self.eat(&Tok::Ellipsis) {
+                        let e = self.parse_assignment()?;
+                        entries.push(ObjItem::Spread(e));
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                        continue;
+                    }
                     let key = match self.kind() {
                         Tok::Ident(s) => {
                             self.bump();
@@ -784,9 +1127,12 @@ impl Parser {
                         }
                         _ => return self.fail("expected property name in object literal"),
                     };
-                    self.expect(&Tok::Colon, "':' after object key")?;
-                    let val = self.parse_assignment()?;
-                    entries.push((key, val));
+                    let val = if self.eat(&Tok::Colon) {
+                        self.parse_assignment()?
+                    } else {
+                        JsExpr::Ident(key.clone())
+                    };
+                    entries.push(ObjItem::Prop(key, val));
                     if !self.eat(&Tok::Comma) {
                         break;
                     }
@@ -807,7 +1153,11 @@ impl Parser {
             match p {
                 TplPiece::Text(t) => parts.push(TplPart::Text(t)),
                 TplPiece::Tokens(toks) => {
-                    let mut sub = Parser { tokens: toks, pos: 0 };
+                    let mut sub = Parser {
+                        tokens: toks,
+                        pos: 0,
+                        desugar_n: 0,
+                    };
                     if sub.at(&Tok::Eof) {
                         return self.fail("empty expression inside template literal");
                     }
