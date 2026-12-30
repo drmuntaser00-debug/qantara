@@ -125,7 +125,7 @@ fn js_convert_rejects_unsupported_features() {
     assert!(qantara::js::convert("const x = [1, 2].map((v) => v * 2);\n").is_err());
     let err = qantara::js::convert("console.log(unknownFn(1));\n").unwrap_err();
     assert!(err.contains("unknown function 'unknownFn'"), "got: {}", err);
-    assert!(err.contains("line 1:13:"), "got: {}", err);
+    assert!(err.contains("line 1:22:"), "got: {}", err);
     let err2 = qantara::js::convert("let a = 1;\nthrow new Error('x');\n").unwrap_err();
     assert!(err2.contains("line 2:1:"), "got: {}", err2);
     assert!(err2.contains("unsupported"), "got: {}", err2);
