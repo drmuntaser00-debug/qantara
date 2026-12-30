@@ -12,6 +12,9 @@ impl Gen {
     pub(crate) fn gen_stmt_legacy(&mut self, s: &Stmt) -> Result<(), String> {
         match s {
             Stmt::Assign { name, value } => {
+                if matches!(value, Expr::None) {
+                    return Ok(());
+                }
                 if self.try_gen_partial(name, value)? {
                     return Ok(());
                 }
@@ -493,6 +496,7 @@ impl Gen {
                     self.declared.insert(p.name.clone());
                 }
                 self.indent += 1;
+                self.hoist_ast_locals(body);
                 if is_gen {
                     let elem = match &sig.ret {
                         Ty::List(inner) => (**inner).clone(),
@@ -592,6 +596,24 @@ impl Gen {
                     .gen_elem
                     .clone()
                     .ok_or_else(|| "yield is only supported inside a generator function".to_string())?;
+                if let Expr::Call { name, args, kwargs } = e {
+                    if name == "__qantara_yield_from" && args.len() == 1 && kwargs.is_empty() {
+                        let t = self.expr_ty(&args[0])?;
+                        let inner = elem_type_of_iter(&t)
+                            .ok_or_else(|| "yield from needs an iterable".to_string())?;
+                        if inner != elem {
+                            return Err(format!(
+                                "yield from element type {:?} does not match generator element {:?}",
+                                inner, elem
+                            ));
+                        }
+                        let raw = self.gen_expr(&args[0])?;
+                        let tmp = self.fresh("__yf");
+                        self.line(&format!("let {} = ({}).clone();", tmp, raw));
+                        self.line(&format!("for __yv in {} {{ {}.push(__yv); }}", tmp, buf));
+                        return Ok(());
+                    }
+                }
                 let t = self.expr_ty(e)?;
                 if t != elem {
                     return Err(format!(

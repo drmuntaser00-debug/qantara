@@ -109,6 +109,320 @@ pub(crate) struct Gen {
     pub(crate) skipped_classes: HashSet<String>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct HoistVar {
+    pub first_non_none_depth: Option<i32>,
+    pub ty: Option<Ty>,
+    pub saw_none: bool,
+}
+
+fn hoist_record(
+    map: &mut std::collections::BTreeMap<String, HoistVar>,
+    name: &str,
+    depth: i32,
+    ty: Option<Ty>,
+) {
+    let e = map.entry(name.to_string()).or_default();
+    if e.first_non_none_depth.is_none() {
+        e.first_non_none_depth = Some(depth);
+        e.ty = ty;
+    } else if let Some(t) = ty {
+        match e.ty.clone() {
+            None => e.ty = Some(t),
+            Some(prev) if prev != t => {
+                if crate::types::is_prim_or_qval(&prev) && crate::types::is_prim_or_qval(&t) {
+                    e.ty = Some(Ty::QVal);
+                } else if prev == Ty::QVal || t == Ty::QVal {
+                    e.ty = Some(Ty::QVal);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_hoist_ast(
+    stmts: &[Stmt],
+    depth: i32,
+    env: &mut HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+    map: &mut std::collections::BTreeMap<String, HoistVar>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { name, value } => {
+                if matches!(value, Expr::None) {
+                    map.entry(name.clone()).or_default().saw_none = true;
+                    continue;
+                }
+                let t = infer_ty(value, env, funcs, classes, modules).ok();
+                hoist_record(map, name, depth, t.clone());
+                if let Some(t) = t {
+                    env.insert(name.clone(), t);
+                }
+            }
+            Stmt::AnnAssign { name, default, annot } => {
+                if let Some(d) = default {
+                    if matches!(d, Expr::None) {
+                        map.entry(name.clone()).or_default().saw_none = true;
+                        continue;
+                    }
+                    let t = infer_ty(d, env, funcs, classes, modules).ok();
+                    hoist_record(map, name, depth, t.clone());
+                    if let Some(t) = t {
+                        env.insert(name.clone(), t);
+                    }
+                } else if let Ok(t) = crate::types::annotation_ty(annot) {
+                    env.insert(name.clone(), t);
+                }
+            }
+            Stmt::TupleAssign { targets, value } => {
+                if matches!(value, Expr::None) {
+                    continue;
+                }
+                if let Ok(Ty::Tuple(ts)) = infer_ty(value, env, funcs, classes, modules) {
+                    if ts.len() == targets.len() {
+                        for (n, t) in targets.iter().zip(ts.iter()) {
+                            if n != "_" {
+                                hoist_record(map, n, depth, Some(t.clone()));
+                                env.insert(n.clone(), t.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Stmt::AugAssign { target, .. } => {
+                if let Expr::Name(name) = target {
+                    let t = env.get(name).cloned();
+                    hoist_record(map, name, depth, t.clone());
+                }
+            }
+            Stmt::If { body, orelse, .. } => {
+                let mut e1 = env.clone();
+                scan_hoist_ast(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                let mut e2 = env.clone();
+                scan_hoist_ast(orelse, depth + 1, &mut e2, funcs, classes, modules, map);
+                for (k, v) in e1.into_iter().chain(e2.into_iter()) {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            Stmt::While { body, .. } => {
+                let mut e1 = env.clone();
+                scan_hoist_ast(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for (k, v) in e1 {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            Stmt::ForRange { var, body, .. } => {
+                let mut e1 = env.clone();
+                e1.insert(var.clone(), Ty::Int);
+                scan_hoist_ast(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for (k, v) in e1 {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            Stmt::ForIn { vars, iter, body } => {
+                let mut e1 = env.clone();
+                if let Ok(it) = infer_ty(iter, env, funcs, classes, modules) {
+                    if let Some(el) = elem_type_of_iter(&it) {
+                        if vars.len() == 1 {
+                            e1.insert(vars[0].clone(), el);
+                        } else if let Ty::Tuple(ts) = el {
+                            if ts.len() == vars.len() {
+                                for (n, t) in vars.iter().zip(ts.iter()) {
+                                    e1.insert(n.clone(), t.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                scan_hoist_ast(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for (k, v) in e1 {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            Stmt::Try { body, handlers, orelse, finally } => {
+                let mut e1 = env.clone();
+                scan_hoist_ast(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for h in handlers {
+                    let mut e2 = env.clone();
+                    if let Some(n) = &h.name {
+                        e2.insert(n.clone(), Ty::Str);
+                    }
+                    scan_hoist_ast(&h.body, depth + 1, &mut e2, funcs, classes, modules, map);
+                    for (k, v) in e2 {
+                        env.entry(k).or_insert(v);
+                    }
+                }
+                let mut e4 = env.clone();
+                scan_hoist_ast(orelse, depth + 1, &mut e4, funcs, classes, modules, map);
+                let mut e3 = env.clone();
+                scan_hoist_ast(finally, depth + 1, &mut e3, funcs, classes, modules, map);
+                for (k, v) in e1.into_iter().chain(e4.into_iter()).chain(e3.into_iter()) {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            Stmt::Match { cases, .. } => {
+                for c in cases {
+                    let mut e2 = env.clone();
+                    scan_hoist_ast(&c.body, depth + 1, &mut e2, funcs, classes, modules, map);
+                    for (k, v) in e2 {
+                        env.entry(k).or_insert(v);
+                    }
+                }
+            }
+            Stmt::With { as_name, body, .. } => {
+                let mut e1 = env.clone();
+                e1.insert(as_name.clone(), Ty::File);
+                scan_hoist_ast(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for (k, v) in e1 {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            Stmt::FuncDef { .. } | Stmt::ClassDef { .. } => {}
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_hoist_ir(
+    stmts: &[crate::ir::IrStmt],
+    depth: i32,
+    env: &mut HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+    map: &mut std::collections::BTreeMap<String, HoistVar>,
+) {
+    use crate::ir::{IrExprKind, IrStmt};
+    for s in stmts {
+        match s {
+            IrStmt::Assign { name, value } => {
+                if let IrExprKind::Legacy(ast) = &value.kind {
+                    if matches!(&**ast, Expr::None) {
+                        map.entry(name.clone()).or_default().saw_none = true;
+                        continue;
+                    }
+                }
+                let ty = if value.ty != Ty::Unit {
+                    Some(value.ty.clone())
+                } else {
+                    value
+                        .to_ast()
+                        .and_then(|a| infer_ty(&a, env, funcs, classes, modules).ok())
+                };
+                hoist_record(map, name, depth, ty.clone());
+                if let Some(t) = ty {
+                    env.insert(name.clone(), t);
+                }
+            }
+            IrStmt::AugAssign { target, .. } => {
+                if let IrExprKind::Name(name) = &target.kind {
+                    let t = env.get(name).cloned();
+                    hoist_record(map, name, depth, t);
+                }
+            }
+            IrStmt::If { body, orelse, .. } => {
+                let mut e1 = env.clone();
+                scan_hoist_ir(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                let mut e2 = env.clone();
+                scan_hoist_ir(orelse, depth + 1, &mut e2, funcs, classes, modules, map);
+                for (k, v) in e1.into_iter().chain(e2.into_iter()) {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            IrStmt::While { body, .. } => {
+                let mut e1 = env.clone();
+                scan_hoist_ir(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for (k, v) in e1 {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            IrStmt::ForRange { var, body, .. } => {
+                let mut e1 = env.clone();
+                e1.insert(var.clone(), Ty::Int);
+                scan_hoist_ir(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for (k, v) in e1 {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            IrStmt::ForIn { vars, iter, body } => {
+                let mut e1 = env.clone();
+                if let Some(el) = elem_type_of_iter(&iter.ty) {
+                    if vars.len() == 1 {
+                        e1.insert(vars[0].clone(), el);
+                    } else if let Ty::Tuple(ts) = el {
+                        if ts.len() == vars.len() {
+                            for (n, t) in vars.iter().zip(ts.iter()) {
+                                e1.insert(n.clone(), t.clone());
+                            }
+                        }
+                    }
+                }
+                scan_hoist_ir(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for (k, v) in e1 {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            IrStmt::Try { body, handlers, orelse, finally } => {
+                let mut e1 = env.clone();
+                scan_hoist_ir(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for h in handlers {
+                    let mut e2 = env.clone();
+                    if let Some(n) = &h.name {
+                        e2.insert(n.clone(), Ty::Str);
+                    }
+                    scan_hoist_ir(&h.body, depth + 1, &mut e2, funcs, classes, modules, map);
+                    for (k, v) in e2 {
+                        env.entry(k).or_insert(v);
+                    }
+                }
+                let mut e4 = env.clone();
+                scan_hoist_ir(orelse, depth + 1, &mut e4, funcs, classes, modules, map);
+                let mut e3 = env.clone();
+                scan_hoist_ir(finally, depth + 1, &mut e3, funcs, classes, modules, map);
+                for (k, v) in e1.into_iter().chain(e4.into_iter()).chain(e3.into_iter()) {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            IrStmt::Match { cases, .. } => {
+                for c in cases {
+                    let mut e2 = env.clone();
+                    scan_hoist_ir(&c.body, depth + 1, &mut e2, funcs, classes, modules, map);
+                    for (k, v) in e2 {
+                        env.entry(k).or_insert(v);
+                    }
+                }
+            }
+            IrStmt::With { as_name, body, .. } => {
+                let mut e1 = env.clone();
+                e1.insert(as_name.clone(), Ty::File);
+                scan_hoist_ir(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                for (k, v) in e1 {
+                    env.entry(k).or_insert(v);
+                }
+            }
+            IrStmt::Legacy(st) => {
+                scan_hoist_ast(
+                    std::slice::from_ref(st),
+                    depth,
+                    env,
+                    funcs,
+                    classes,
+                    modules,
+                    map,
+                );
+            }
+            IrStmt::FuncDef(_) | IrStmt::ClassDef(_) => {}
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn stmt_has_try(s: &Stmt) -> bool {
     match s {
         Stmt::Try { .. } => true,
@@ -452,6 +766,7 @@ pub fn generate_collect_full(
     if g.uses_try {
         g.line("std::panic::set_hook(std::boxed::Box::new(|_| {}));");
     }
+    g.hoist_ast_locals(&main_body);
     for s in stmts {
         if !lenient && g.errors.len() >= g.max_errors {
             break;
@@ -693,6 +1008,55 @@ impl Gen {
         } else {
             Ok(format!("__qtruthy(&({}))", code))
         }
+    }
+
+    fn apply_hoist(&mut self, map: std::collections::BTreeMap<String, HoistVar>) {
+        for (name, info) in map {
+            if self.declared.contains(&name) {
+                continue;
+            }
+            let should = info.first_non_none_depth.map(|d| d > 0).unwrap_or(false) || info.saw_none;
+            if !should {
+                continue;
+            }
+            let mut ty = info.ty.unwrap_or(Ty::QVal);
+            let mut default = if ty == Ty::QVal {
+                Some("qbool(false)".to_string())
+            } else {
+                ty.default_rust()
+            };
+            if default.is_none() {
+                ty = Ty::QVal;
+                default = Some("qbool(false)".to_string());
+            }
+            let d = default.unwrap();
+            if ty == Ty::QVal {
+                self.qval.insert(name.clone());
+            }
+            self.env.insert(name.clone(), ty.clone());
+            self.declared.insert(name.clone());
+            self.line(&format!("let mut {}: {} = {};", name, ty.rust(), d));
+        }
+    }
+
+    pub(crate) fn hoist_ast_locals(&mut self, body: &[Stmt]) {
+        let mut map = std::collections::BTreeMap::new();
+        let mut env = self.env.clone();
+        let funcs = self.funcs.clone();
+        let classes = self.classes.clone();
+        let modules = self.modules.clone();
+        scan_hoist_ast(body, 0, &mut env, &funcs, &classes, &modules, &mut map);
+        self.apply_hoist(map);
+    }
+
+    pub(crate) fn hoist_ir_locals(&mut self, body: &[crate::ir::IrStmt]) {
+        let mut map = std::collections::BTreeMap::new();
+        let mut env = self.env.clone();
+        let funcs = self.funcs.clone();
+        let classes = self.classes.clone();
+        let modules = self.modules.clone();
+        scan_hoist_ir(body, 0, &mut env, &funcs, &classes, &modules, &mut map);
+        self.apply_hoist(map);
     }
 
     pub(crate) fn gen_exit_code(&self, t: &Ty, c: String) -> Result<String, String> {

@@ -601,12 +601,14 @@ impl Gen {
         );
         self.qval = qv;
         if let Some(body) = body_ir {
+            self.hoist_ir_locals(body);
             for st in body {
                 if !self.try_lowered_stmt(st) {
                     break;
                 }
             }
         } else {
+            self.hoist_ast_locals(&mi.def.body);
             for st in &mi.def.body {
                 if !self.try_stmt(st) {
                     break;

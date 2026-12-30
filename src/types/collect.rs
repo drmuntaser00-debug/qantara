@@ -17,6 +17,25 @@ fn merge_prim_or_qval(a: &Ty, b: &Ty) -> Option<Ty> {
 // ---------------------------------------------------------------------------
 // Program-wide collection: function signatures, class info, imports.
 // ---------------------------------------------------------------------------
+fn merge_env_types(dst: &mut HashMap<String, Ty>, other: &HashMap<String, Ty>) {
+    for (k, v) in other.iter() {
+        match dst.get(k).cloned() {
+            None => {
+                dst.insert(k.clone(), v.clone());
+            }
+            Some(prev) => {
+                if prev != *v {
+                    if is_prim_or_qval(&prev) && is_prim_or_qval(v) {
+                        dst.insert(k.clone(), Ty::QVal);
+                    } else if prev == Ty::QVal || *v == Ty::QVal {
+                        dst.insert(k.clone(), Ty::QVal);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn scan_self_assigns(
     stmts: &[Stmt],
     top: bool,
@@ -431,6 +450,9 @@ impl<'a> Scan<'a> {
         for s in stmts {
             match s {
                 Stmt::Assign { name, value } => {
+                    if matches!(value, Expr::None) {
+                        continue;
+                    }
                     self.walk_expr(value, env);
                     if let Some(t) = self.ty(value, env) {
                         env.insert(name.clone(), t);
@@ -472,11 +494,14 @@ impl<'a> Scan<'a> {
                     self.walk_stmts(body, &mut e1, class);
                     let mut e2 = env.clone();
                     self.walk_stmts(orelse, &mut e2, class);
+                    merge_env_types(env, &e1);
+                    merge_env_types(env, &e2);
                 }
                 Stmt::While { cond, body } => {
                     self.walk_expr(cond, env);
                     let mut e1 = env.clone();
                     self.walk_stmts(body, &mut e1, class);
+                    merge_env_types(env, &e1);
                 }
                 Stmt::ForRange { var, start, end, step, body } => {
                     self.walk_expr(start, env);
@@ -487,6 +512,7 @@ impl<'a> Scan<'a> {
                     let mut e1 = env.clone();
                     e1.insert(var.clone(), Ty::Int);
                     self.walk_stmts(body, &mut e1, class);
+                    merge_env_types(env, &e1);
                 }
                 Stmt::ForIn { vars, iter, body } => {
                     self.walk_expr(iter, env);
@@ -505,6 +531,7 @@ impl<'a> Scan<'a> {
                         }
                     }
                     self.walk_stmts(body, &mut e1, class);
+                    merge_env_types(env, &e1);
                 }
                 Stmt::FuncDef { name, params, body, .. } => {
                     let mut fenv: HashMap<String, Ty> = HashMap::new();
@@ -569,6 +596,7 @@ impl<'a> Scan<'a> {
                             self.walk_expr(g, &e2);
                         }
                         self.walk_stmts(&c.body, &mut e2, class);
+                        merge_env_types(env, &e2);
                     }
                 }
                 Stmt::Return(Some(e)) => self.walk_expr(e, env),
@@ -593,17 +621,21 @@ impl<'a> Scan<'a> {
                 Stmt::Try { body, handlers, orelse, finally } => {
                     let mut e1 = env.clone();
                     self.walk_stmts(body, &mut e1, class);
+                    merge_env_types(env, &e1);
                     for h in handlers {
                         let mut e2 = env.clone();
                         if let Some(n) = &h.name {
                             e2.insert(n.clone(), Ty::Str);
                         }
                         self.walk_stmts(&h.body, &mut e2, class);
+                        merge_env_types(env, &e2);
                     }
                     let mut e4 = env.clone();
                     self.walk_stmts(orelse, &mut e4, class);
+                    merge_env_types(env, &e4);
                     let mut e3 = env.clone();
                     self.walk_stmts(finally, &mut e3, class);
+                    merge_env_types(env, &e3);
                 }
                 Stmt::Raise { msg, .. } => {
                     if let Some(m) = msg {
@@ -627,6 +659,7 @@ impl<'a> Scan<'a> {
                     let mut e1 = env.clone();
                     e1.insert(as_name.clone(), Ty::File);
                     self.walk_stmts(body, &mut e1, class);
+                    merge_env_types(env, &e1);
                 }
                 Stmt::Assert(e) => self.walk_expr(e, env),
             }
@@ -781,6 +814,15 @@ pub(crate) fn first_yield_ty(
     for s in stmts {
         match s {
             Stmt::Yield(x) => {
+                if let Expr::Call { name, args, kwargs } = x {
+                    if name == "__qantara_yield_from" && args.len() == 1 && kwargs.is_empty() {
+                        if let Ok(t) = infer_ty(&args[0], &e, funcs, classes, modules) {
+                            if let Some(el) = elem_type_of_iter(&t) {
+                                return Some(el);
+                            }
+                        }
+                    }
+                }
                 if let Ok(t) = infer_ty(x, &e, funcs, classes, modules) {
                     return Some(t);
                 }
@@ -911,6 +953,9 @@ pub(crate) fn scan_return_stmts(
     for s in stmts {
         match s {
             Stmt::Assign { name, value } => {
+                if matches!(value, Expr::None) {
+                    continue;
+                }
                 if let Ok(t) = infer_ty(value, env, funcs, classes, modules) {
                     env.insert(name.clone(), t);
                 }
@@ -929,15 +974,19 @@ pub(crate) fn scan_return_stmts(
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
                 let mut e2 = env.clone();
                 scan_return_stmts(orelse, &mut e2, funcs, classes, modules, found);
+                merge_env_types(env, &e1);
+                merge_env_types(env, &e2);
             }
             Stmt::While { body, .. } => {
                 let mut e1 = env.clone();
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+                merge_env_types(env, &e1);
             }
             Stmt::ForRange { var, body, .. } => {
                 let mut e1 = env.clone();
                 e1.insert(var.clone(), Ty::Int);
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+                merge_env_types(env, &e1);
             }
             Stmt::ForIn { vars, iter, body } => {
                 let iter_ty = infer_ty(iter, env, funcs, classes, modules).ok();
@@ -955,6 +1004,7 @@ pub(crate) fn scan_return_stmts(
                     }
                 }
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+                merge_env_types(env, &e1);
             }
             Stmt::Return(Some(e)) => {
                 if let Ok(t) = infer_ty(e, env, funcs, classes, modules) {
@@ -971,17 +1021,21 @@ pub(crate) fn scan_return_stmts(
             Stmt::Try { body, handlers, orelse, finally } => {
                 let mut e1 = env.clone();
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+                merge_env_types(env, &e1);
                 for h in handlers {
                     let mut e2 = env.clone();
                     if let Some(n) = &h.name {
                         e2.insert(n.clone(), Ty::Str);
                     }
                     scan_return_stmts(&h.body, &mut e2, funcs, classes, modules, found);
+                    merge_env_types(env, &e2);
                 }
                 let mut e4 = env.clone();
                 scan_return_stmts(orelse, &mut e4, funcs, classes, modules, found);
+                merge_env_types(env, &e4);
                 let mut e3 = env.clone();
                 scan_return_stmts(finally, &mut e3, funcs, classes, modules, found);
+                merge_env_types(env, &e3);
             }
             Stmt::Match { subject, cases } => {
                 let st = infer_ty(subject, env, funcs, classes, modules).ok();
@@ -995,6 +1049,7 @@ pub(crate) fn scan_return_stmts(
                         }
                     }
                     scan_return_stmts(&c.body, &mut e2, funcs, classes, modules, found);
+                    merge_env_types(env, &e2);
                 }
             }
             Stmt::AnnAssign { name, annot, default } => {
@@ -1011,6 +1066,7 @@ pub(crate) fn scan_return_stmts(
                 let mut e1 = env.clone();
                 e1.insert(as_name.clone(), Ty::File);
                 scan_return_stmts(body, &mut e1, funcs, classes, modules, found);
+                merge_env_types(env, &e1);
             }
             _ => {}
         }
@@ -1149,7 +1205,10 @@ pub fn collect_program(stmts: &[Stmt]) -> Result<ProgramInfo, String> {
                                 || name == "__setitem__"
                                 || name == "__len__"
                                 || name == "__contains__"
-                                || name == "__hash__";
+                                || name == "__hash__"
+                                || name == "__iter__"
+                                || name == "__next__"
+                                || name == "__bool__";
                             if !allowed {
                                 return Err(format!(
                                     "class '{}': special method '{}' is not supported (supported: __init__, __str__, __repr__, __eq__)",

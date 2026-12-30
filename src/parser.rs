@@ -1145,7 +1145,14 @@ impl Parser {
             Token::KwYield => {
                 self.next();
                 if self.at(&Token::KwFrom) {
-                    return Err("yield from is not supported".to_string());
+                    self.next();
+                    let e = self.parse_expr()?;
+                    self.expect(&Token::Newline)?;
+                    return Ok(Stmt::Yield(Expr::Call {
+                        name: "__qantara_yield_from".to_string(),
+                        args: vec![e],
+                        kwargs: Vec::new(),
+                    }));
                 }
                 if self.at(&Token::Newline) {
                     self.next();
@@ -1243,9 +1250,25 @@ impl Parser {
                     Err("global is not supported: pass values as arguments or return them".to_string())
                 }
             }
-            Token::KwNonlocal => Err(
-                "nonlocal is not supported: pass values as arguments or return them".to_string(),
-            ),
+            Token::KwNonlocal => {
+                self.next();
+                let mut names = vec![self.expect_name()?];
+                while self.at(&Token::Comma) {
+                    self.next();
+                    names.push(self.expect_name()?);
+                }
+                self.expect(&Token::Newline)?;
+                if self.lenient {
+                    eprintln!(
+                        "line {}: warning[E010]: 'nonlocal {}' accepted without closure semantics",
+                        self.cur_line(),
+                        names.join(", ")
+                    );
+                    Ok(Stmt::Pass)
+                } else {
+                    Err("nonlocal is not supported: pass values as arguments or return them".to_string())
+                }
+            }
             Token::KwExcept => Err("except outside try is not valid".to_string()),
             Token::Str(_) if self.peek_at(1) == &Token::Newline => {
                 self.next();
@@ -1925,6 +1948,20 @@ impl Parser {
                             stop,
                             step,
                         };
+                    } else if self.at(&Token::Comma) {
+                        let mut items = vec![first];
+                        while self.at(&Token::Comma) {
+                            self.next();
+                            if self.at(&Token::RBracket) {
+                                break;
+                            }
+                            items.push(self.parse_expr()?);
+                        }
+                        self.expect(&Token::RBracket)?;
+                        e = Expr::Index {
+                            obj: Box::new(e),
+                            idx: Box::new(Expr::Tuple(items)),
+                        };
                     } else {
                         self.expect(&Token::RBracket)?;
                         e = Expr::Index {
@@ -2518,9 +2555,34 @@ fn parse_fstring(content: &str) -> Result<Expr, String> {
                 es.truncate(es.len() - 2);
                 str_wrap = true;
             }
+            let mut debug_prefix: Option<String> = None;
+            {
+                let te = es.trim_end();
+                let is_debug = te.ends_with('=')
+                    && !te.ends_with("==")
+                    && !te.ends_with("!=")
+                    && !te.ends_with("<=")
+                    && !te.ends_with(">=")
+                    && !te.ends_with(":=")
+                    && !te.ends_with("+=")
+                    && !te.ends_with("-=")
+                    && !te.ends_with("*=")
+                    && !te.ends_with("/=")
+                    && !te[..te.len() - 1].trim().is_empty();
+                if is_debug {
+                    debug_prefix = Some(es.clone());
+                    es = te[..te.len() - 1].trim().to_string();
+                    if spec.is_none() {
+                        repr_wrap = true;
+                    }
+                }
+            }
             let es = es.trim();
             if es.is_empty() {
                 return Err("f-string: empty expression in '{}'".to_string());
+            }
+            if let Some(prefix) = debug_prefix {
+                parts.push(FStrPart::Lit(prefix));
             }
             let toks = lexer::tokenize_expr(es)?;
             let mut p = Parser::new(toks);

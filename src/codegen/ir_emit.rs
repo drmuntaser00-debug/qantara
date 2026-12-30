@@ -159,6 +159,7 @@ impl Gen {
                     self.declared.insert(p.name.clone());
                 }
                 self.indent += 1;
+                self.hoist_ir_locals(&f.body);
                 if is_gen {
                     let elem = match &sig.ret {
                         Ty::List(inner) => (**inner).clone(),
@@ -207,6 +208,24 @@ impl Gen {
                     .gen_elem
                     .clone()
                     .ok_or_else(|| "yield is only supported inside a generator function".to_string())?;
+                if let IrExprKind::Call { name, args, kwargs, .. } = &e.kind {
+                    if name == "__qantara_yield_from" && args.len() == 1 && kwargs.is_empty() {
+                        let t = self.ir_ty(&args[0])?;
+                        let inner = elem_type_of_iter(&t)
+                            .ok_or_else(|| "yield from needs an iterable".to_string())?;
+                        if inner != elem {
+                            return Err(format!(
+                                "yield from element type {:?} does not match generator element {:?}",
+                                inner, elem
+                            ));
+                        }
+                        let raw = self.gen_expr_ir(&args[0])?;
+                        let tmp = self.fresh("__yf");
+                        self.line(&format!("let {} = ({}).clone();", tmp, raw));
+                        self.line(&format!("for __yv in {} {{ {}.push(__yv); }}", tmp, buf));
+                        return Ok(());
+                    }
+                }
                 let t = self.ir_ty(e)?;
                 if t != elem {
                     return Err(format!(
@@ -220,6 +239,11 @@ impl Gen {
                 Ok(())
             }
             IrStmt::Assign { name, value } => {
+                if let IrExprKind::Legacy(ast) = &value.kind {
+                    if matches!(&**ast, crate::ast::Expr::None) {
+                        return Ok(());
+                    }
+                }
                 let partial_ast = match &value.kind {
                     IrExprKind::Legacy(ast) => Some((**ast).clone()),
                     IrExprKind::Call { .. } => value.to_ast(),
