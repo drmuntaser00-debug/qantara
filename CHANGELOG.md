@@ -1,5 +1,19 @@
 # سجل التغييرات — قنطرة (Qantara)
 
+## v0.28.0 (2026-12-30) — الواجهة الثالثة: Go (نطاق معلن) → Rust
+
+- **واجهة Go أمامية جديدة بالكامل** في `src/go/` (std فقط، مكتوبة من الصفر): `ast.rs`، `lexer.rs` (بإدخال الفاصلة المنقوطة التلقائية)، `parser.rs`/`parser2.rs`، `codegen.rs`..`codegen4.rs` (توليد Rust بأنواع حقيقية)، `mod.rs`.
+- **النطاق المدعوم**: `package main`، استيراد `fmt`/`strings`/`strconv`/`math` (غيره مرفوض برسالة)، `func` و`func main`، معاملات متعددة و`a, b int`، قيمة رجوع واحدة (تعدد القيم مرفوض بوضوح)، `var`/`:=`/`const` (بما فيها كتل `const (...)`)، أنواع `int/int64/float64/string/bool/rune`، نصوص عادية وخام backtick وحروف `'a'` وأرقام عشرية/hex/float، `if`/`else if`/`else` مع init، `for` بثلاثة أجزاء/شرط/لانهائي/`range` على الشرائح والمصفوفات والخرائط، `switch` بقيمة أو بدونها مع `case` متعدد و`default` وinit، `break`/`continue`، `return`.
+- **الأنواع المولّدة**: `int -> i64`، `float64 -> f64`، `string -> String`، `bool -> bool`، `rune -> char`، `[]T -> Vec<T>`، `[N]T -> [T; N]`، `map[K]V -> HashMap<K,V>`، `struct` → struct مملوك، `*T` → `&mut T`.
+- **الشرائح والخرائط**: literals، `append` (بما فيه `...`)، `len`، `make`، فهرسة وسلاسل `[a:b]`، `delete`، `m[k] = v` و`m[k] += v`، `v, ok := m[k]`.
+- **النصوص**: `+`، `len`، الفهرسة (بايت)، slicing، و`strings.ToUpper/ToLower/Contains/HasPrefix/HasSuffix/Split/Join/TrimSpace/Index/ReplaceAll/Repeat/Count/Fields`.
+- **strconv وmath**: `Itoa`، `Quote`، `FormatFloat` (صيغة 'f')، و`Atoi`/`ParseFloat` بصيغة قيمتين (`n, _ := ...`)، و`Sqrt/Abs/Floor/Ceil/Max/Min/Pow` و`math.Pi`/`E`.
+- **الأصناف والطرق**: `type X struct { ... }`، دوال بـvalue أو pointer receiver (تتحوّل لـ`&mut self` مع ربط اسم الـreceiver بـ`self`)، تعديل الحقول عبر pointer receiver، ومؤشرات `&x`/`*p` بشكل مصغّر.
+- **الطباعة**: `fmt.Println`/`Print`/`Printf`/`Sprintf` بمساعدات `GoStr` تطبع الشرائح `[1 2 3]` والمصفوفات، و`Printf` يدعم `%d %s %f %.2f %v %t %q %c %%` مع العرض (`%5d`, `%-5d`, `%05d`, `%10s`).
+- **CLI**: اكتشاف `.go` تلقائيًا، `--lang go` (ومع stdin)، `--check`، تشخيصات `line:col` وJSON diagnostics.
+- **MCP**: `convert`/`check`/`verify` تقبل `go` بالامتداد أو `lang`؛ و`verify` يقارن مع `go run` لو الـtoolchain متاح ويتخطى بملاحظة `go_compare` لو مش موجود.
+- **اختبارات**: 11 fixtures في `fixtures_go/` تقارن stdout بالبايت مع `go run` (تتخطى برسالة لو `go` مش متاح)، و`tests/go.rs` (fixtures، CLI، JSON diagnostics، MCP)، وREADME (قسم «الواجهة الثالثة: Go») وCargo.toml/Cargo.lock إلى 0.28.0.
+
 ## v0.27.0 (2026-12-30) — إغلاق فجوات JavaScript/TypeScript
 
 - **getters/setters**: في الأصناف (instance) وفي object literals — `get x() {}` و`set x(v) {}` مع تخزين منفصل للـgetter والـsetter على نفس الاسم، واستدعاء تلقائي عند القراءة/الإسناد (`obj.x`، `obj.x = v`).
@@ -44,7 +58,7 @@
 
 ## v0.22.0 — 2026-12-30 — بدل الرفض: الوضع المتسامح وescape hatch
 
-- `--lenient` (و`QANTARA_LENIENT=1`) مع تحذير `E010`، وبلوك Rust يدوي (`# qantara: raw-rust begin/end` و`rust-fn`)، واختبارات.
+- `--lenient` (و`QANTARA_LENIENT=1`) مع تحذير `E010`، وبلوك Rust يدوي (`# qantara: raw-rust begin/end` و`rust-fn`) واختبارات.
 
 ## v0.21.0 — 2026-12-30
 - الدوال المحلية على IR (`src/hoist.rs`) بدون closures، و`@wraps`، وstdlib جزء 2 (itertools/heapq/bisect/textwrap/pathlib/csv/StringIO/collections/statistics/operator) وfixture `82_local_functions`.
