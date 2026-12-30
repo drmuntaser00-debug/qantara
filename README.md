@@ -1,21 +1,22 @@
 # قنطرة (Qantara)
 
-قنطرة = «جسر». أداة مكتوبة بـ Rust تحوّل كود Python (وكمان JavaScript وTypeScript بنطاق معلن) إلى كود Rust، لنطاق معلن من كل لغة، ومتحققة باختبارات تقارن ناتج التشغيل مع Python وNode.
+قنطرة = «جسر». أداة مكتوبة بـ Rust تحوّل كود Python (وكمان JavaScript وTypeScript وGo بنطاق معلن) إلى كود Rust، لنطاق معلن من كل لغة، ومتحققة باختبارات تقارن ناتج التشغيل مع Python وNode وGo.
 
 ## الحالة
 
-نسخة v0.27.0. فيه **واجهتان أماميتان** (JavaScript + TypeScript وPython):
+نسخة v0.28.0. فيه **ثلاث واجهات أمامية**:
 
 1. **Python → Rust** (من v0.1): يحلل Python إلى AST، يستنتج الأنواع ويبني بيئة الرموز، ثم يولّد كود Rust مستقل مع دوال مساعدة مدمجة تُختار فقط اللي يستخدمها البرنامج فعليًا.
-2. **JavaScript (نطاق معلن) → Rust** (من v0.24.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. ومن v0.26.0 نفس الواجهة بتقبل **TypeScript** كمان (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
+2. **JavaScript وTypeScript (نطاق معلن) → Rust** (من v0.24.0، ونطاق TS من v0.26.0، وموسّعة في v0.25.0 وv0.27.0، في `src/js/`): lexer وparser وAST وcodegen مكتوبين من الصفر، والكود المولّد يستخدم runtime ديناميكي `JsVal` صغير (std فقط) فناتج `console.log` يطابق Node بالظبط. نفس الواجهة بتقبل **TypeScript** (`.ts`/`.mts`، والأنواع بتُقرأ وتُتجاهل).
+3. **Go (نطاق معلن) → Rust** (من v0.28.0، في `src/go/`): lexer وparser وAST وcodegen مكتوبين من الصفر، وبما إن Go ذات أنواع ثابتة فالكود المولّد يستخدم **أنواع Rust حقيقية** (`int -> i64`، `string -> String`، `[]T -> Vec<T>`، `map[K]V -> HashMap`، `struct` → struct)، ومساعدات طباعة `GoStr` تطبع الشرائح والمصفوفات بنفس شكل Go (`[1 2 3]`).
 
-الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن تصريفه بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`. الاختيار بين الواجهتين تلقائي من الامتداد: `.js`/`.mjs` → JavaScript، `.ts`/`.mts` → TypeScript، وأي حاجة تانية (`.py`) → Python، ويمكن تجبر اللغة بـ `--lang js|ts|py`.
+الكود المولّد يعتمد على Rust القياسي فقط (`std`)، فيمكن تصريفه بـ `rustc` مباشرة أو تشغيله كمشروع Cargo عبر `--emit-dir`. الاختيار بين الواجهات تلقائي من الامتداد: `.js`/`.mjs` → JavaScript، `.ts`/`.mts` → TypeScript، `.go` → Go، وأي حاجة تانية (`.py`) → Python، ويمكن تجبر اللغة بـ `--lang js|ts|go|py`.
 
 ## بنية المشروع
 
 | المسار | المحتوى |
 |---|---|
-| `src/lib.rs` | نقاط الدخول العامة (`convert`, `check`, `convert_file`, `convert_js`, `check_js`, `convert_ts`, `check_ts`) |
+| `src/lib.rs` | نقاط الدخول العامة (`convert`, `check`, `convert_file`, `convert_js`, `check_js`, `convert_ts`, `check_ts`, `convert_go`, `check_go`) |
 | `src/lexer.rs`, `src/parser.rs`, `src/ast.rs` | تحليل Python (lexer/parser/AST) |
 | `src/types/` | الأنواع الأساسية (`Ty`, `FuncSig`, ...), جمع البرنامج، استنتاج الأنواع، المكتبات القياسية، الأصناف |
 | `src/codegen/` | توليد Rust: `mod` (`Gen`), `runtime`, `expr`, `stmt`, `func`, `builtins`, `lib_std`, `qval`, `ir_emit` |
@@ -23,133 +24,102 @@
 | `src/project.rs`, `src/project_v2.rs`, `src/symtab.rs`, `src/multierror.rs`, `src/cache.rs` | المشاريع متعددة الملفات، جدول الرموز، جمع الأخطاء، الكاش |
 | `src/hoist.rs`, `src/raw.rs`, `src/stdlib2.rs` | الدوال المحلية على IR، بلوك Rust اليدوي، مكتبات إضافية |
 | **`src/js/`** | **واجهة JavaScript/TypeScript**: `ast.rs`, `lexer.rs`, `parser.rs`, `codegen.rs`, `js_emit.rs` (مسح الأنواع لـJavaScript), `runtime.txt`, `mod.rs` |
+| **`src/go/`** | **واجهة Go**: `ast.rs`, `lexer.rs` (فاصلة منقوطة تلقائية), `parser.rs`/`parser2.rs`, `codegen.rs`..`codegen4.rs` (Rust بأنواع حقيقية), `mod.rs` |
 | `src/diag.rs`, `src/json.rs` | التشخيصات المنظمة (سطر:عمود, كود, اقتراح) وJSON |
 | `src/mcp.rs`, `src/http.rs`, `src/bin/qantara_mcp.rs` | خادم MCP (stdio و HTTP) مع أدوات convert/check/verify/version |
-| `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript |
+| `tests/` | اختبارات Python (fixtures + golden + CLI + MCP) و`tests/js.rs` لـJavaScript و`tests/ts.rs` لـTypeScript و`tests/go.rs` لـGo |
+| `fixtures_go/` | fixtures للـGo (11) |
 | `fixtures/` و`fixtures_js/` و`fixtures_ts/` | fixtures للـPython (87) وللـJavaScript (22) وللـTypeScript (10) |
 
-## الواجهة الثانية: JavaScript
+## الواجهة الثالثة: Go
 
-من v0.24.0 قنطرة عندها واجهة أمامية تانية: **JavaScript (نطاق معلن) → Rust**، منفصلة تمامًا عن مسار Python (`src/js/`). الاختيار تلقائي من الامتداد: `.js` أو `.mjs` بتمشي على واجهة JavaScript. ويمكن تجبر اللغة بـ `--lang js` أو `--lang py` (شغال مع stdin `-` كمان).
+من v0.28.0 قنطرة عندها واجهة أمامية ثالثة: **Go (نطاق معلن) → Rust**، مكتوبة من الصفر في `src/go/` (std فقط). الاختيار تلقائي من الامتداد `.go`، ويمكن تجبر اللغة بـ `--lang go` (شغال مع stdin `-` كمان).
 
 ### التشغيل
 
-    qantara app.js -o app.rs
-    rustc --edition=2021 app.rs -o app && ./app
-    qantara --check app.js
-    qantara --lang js - < app.js
-
-الكود المولّد ملف Rust واحد مستقل (std فقط) بيشيل معاه runtime صغير اسمه `JsVal`:
-
-    #[derive(Clone, Debug)]
-    enum JsVal {
-        Undef,
-        Null,
-        Bool(bool),
-        Num(f64),
-        Str(String),
-        Arr(Vec<JsVal>),
-        Obj(Rc<RefCell<Vec<(String, JsVal)>>>),
-        Fn(Rc<JsClosure>),
-    }
-
-الدوال والأسهم بقت قيم `JsVal::Fn` (جدول دوال مولّد `__js_dispatch` + `JsClosure { id, env }` بالمتغيرات الحرة الملتقطة)، والكائنات `Rc<RefCell<..>>` فـ`this` والإسناد على نفس الكائن شغالين.
+    qantara main.go -o main.rs
+    rustc --edition=2021 main.rs -o app && ./app
+    qantara --check main.go
+    qantara --lang go - < main.go
 
 ### المدعوم في النطاق
 
 | المجال | المدعوم |
 |---|---|
-| المتغيرات | `let` / `const` / `var` (كلهم متغيرات Rust قابلة للإسناد)، إعادة الإسناد، `= += -= *= /= %=`، `++` و`--` (قبل وبعد)، فك التسلسل الهدّام `const [a, b] = arr` و`const { x, y: z } = obj` |
-| القيم | أرقام (`f64` زي JavaScript بالظبط)، نصوص بعلامة `'` أو `"` أو backtick، `true/false`، `null`، `undefined`، `NaN`، `Infinity`، مصفوفات `[...]`، كائنات `{ key: value }` (maps بمفاتيح نصية) |
-| العمليات | `+ - * / % **`، المقارنات `== != === !== < <= > >=`، المنطقية `&& \|\| !` (بقصر الدائرة)، السالب الأحادي `-x`، ternary `a ? b : c` |
-| التحكم | `if / else if / else`، `while`، `for (init; cond; step)`، `for (const x of arr)`، `break` و`continue`، `switch/case/default` مع fallthrough صح |
-| الدوال وclosures | `function name(a, b) { ... }` مع `return` والاستدعاء الذاتي وباقي المعاملات `...rest`؛ دوال السهم `const f = (a, b) => ...` أو `x => ...`؛ الـclosure بيلتقط المتغيرات الخارجية وقت الإنشاء (`const f = x => x + offset`، `makeAdder(7)(3)`)؛ استدعاء قيمة دالة محفوظة في متغير |
-| دوال أعلى-رتبة | `arr.map/filter/reduce/forEach/find/findIndex/some/every/sort(compareFn)` بـarrow أو دالة مسمّاة |
-| الأصناف | `class` مع `constructor` وmethods وحقول `field = expr` و`new` و`this` و`static`، و`extends` (وراثة بسيطة بدمج الحقول والطرق والـconstructor) |
-| الأخطاء | `throw "msg"` و`throw new Error("msg")` (كمان `TypeError`/`RangeError`)، و`try/catch/finally` بـ`return` جوه `try`/`catch` شغال |
-| تفكيك/spread | `[...arr, x]`، `{...obj, k: v}`، `f(...args)`، `...rest` في الدوال والأسهم |
-| JSON | `JSON.stringify` (كائنات/مصفوفات/نصوص/أرقام/bool/null) و`JSON.parse` (recursive descent) |
-| الطباعة | `console.log(...)` بعدة وسائط — نفس شكل Node: `true/false`، `undefined`، `[ 1, 2 ]`، `{ a: 1 }`، `[ 'a', 'b' ]` |
-| النصوص | `length`، الفهرسة `s[i]`، `toUpperCase`، `toLowerCase`، `trim`، `trimStart`، `trimEnd`، `slice`، `substring`، `indexOf`، `includes`، `startsWith`، `endsWith`، `split`، `repeat`، `charAt`، `charCodeAt`، `concat`، `replace` |
-| المصفوفات | `length`، الفهرسة والإسناد `a[i] = v`، `push`، `pop`، `shift`، `unshift`، `join`، `indexOf`، `includes`، `slice`، `reverse`، `sort`، `concat`، `for..of` |
-| الكائنات | `obj.key` و`obj["key"]` قراءة وإسناد، `hasOwnProperty` |
-| الدوال المدمجة | `Math.floor/ceil/round/abs/sqrt/pow/min/max/trunc/sign` و`Math.PI/E/LN2/LN10/SQRT2`، `parseInt`، `parseFloat`، `Number`، `String`، `Boolean`، `isNaN`، `isFinite`، `Array.isArray` |
+| الملف والاستيراد | `package main` (غيره مرفوض)، `import "fmt"` و`"strings"` و`"strconv"` و`"math"` (أي استيراد تاني برسالة واضحة)، والصيغة المجمّعة `import ( ... )` |
+| الدوال | `func main()` ودوال تانية بعدد معاملات وقيمة رجوع واحدة، المعاملات المتجمعة `a, b int`، والاستدعاء الذاتي؛ تعدد قيم الرجوع `(int, error)` مرفوض برسالة صريحة |
+| المتغيرات والثوابت | `var x int = 1`، `var x = 1`، `var x, y int`، `:=`، `const` (بما فيها كتل `const (...)`) |
+| الأنواع | `int`, `int64`, `int32`, `float64`, `string`, `bool`, `rune`، `[]T`، `[N]T`، `map[K]V`، `struct` |
+| الحرفيّات | أرقام عشرية/hex `0x`/ثنائية/ثمانية، أعداد عائمة، نصوص `"..."` واسترنجات خامة `` `...` ``، `'a'`، `true/false` |
+| التحكم | `if/else if/else` مع init، `for` (بثلاثة أجزاء / شرط / لانهائي) و`for range` على الشرائح والمصفوفات والخرائط، `switch` بقيمة أو مختلفة (tagless) مع `case` متعدد و`default` وinit، `break`/`continue`، `return` |
+| الشرائح والمصفوفات | `[]int{1, 2}`، `[3]int{7, 8, 9}`، `append` (بما فيه `append(s, other...)`)، `len`، `make([]T, n)`، الفهرسة والإسناد، والتقطيع `x[a:b]`/`x[:b]`/`x[a:]` |
+| الخرائط | `map[string]int{...}`، `make(map[K]V)`، `m[k]` (بترجع القيمة الصفرية لو مش موجودة)، `m[k] = v`، `m[k] += v`، `delete(m, k)`، `v, ok := m[k]`، `for k, v := range m` |
+| النصوص | `+`، `len`، `s[i]` (بايت)، التقطيع، و`strings.ToUpper/ToLower/Contains/HasPrefix/HasSuffix/Split/Join/TrimSpace/Index/ReplaceAll/Repeat/Count/Fields` |
+| strconv وmath | `strconv.Itoa`، `Quote`، `FormatFloat(.., 'f', ..)`؛ و`Atoi`/`ParseFloat` بصيغة القيمتين `n, _ := strconv.Atoi(s)`؛ و`math.Sqrt/Abs/Floor/Ceil/Max/Min/Pow` و`math.Pi/E` |
+| الأصناف والطرق | `type Point struct { X int; Y int }`، طرق بـvalue receiver أو pointer receiver (`func (p *Point) Move(...)` تعدّل الحقول)، `Point{X: 1}` مع القيم الصفرية للحقول الناقصة، ومؤشرات `&x`/`*p` بشكل مصغّر |
+| الطباعة | `fmt.Println`/`Print`/`Printf`/`Sprintf`: `Println` بيطبع الشرائح والمصفوفات زي Go `[1 2 3]`، و`Printf` يدعم `%d %s %f %.2f %v %t %q %c %%` والعرض `%5d`, `%-5d`, `%05d`, `%10s` |
+
+### الأنواع المولّدة
+
+| Go | Rust |
+|---|---|
+| `int`, `int64`, `int32` | `i64` |
+| `float64` | `f64` |
+| `string` | `String` |
+| `bool` | `bool` |
+| `rune` | `char` |
+| `[]T` | `Vec<T>` |
+| `[N]T` | `[T; N]` |
+| `map[K]V` | `std::collections::HashMap<K, V>` |
+| `struct` | `struct` مع `#[derive(Clone, Debug)]` |
+| `*T` | `&mut T` |
 
 ### مثال
 
-    const nums = [3, 1, 4, 1, 5];
-    let sum = 0;
-    for (const n of nums) {
-        sum += n;
-    }
-    const user = { name: "Mona", score: sum };
-    console.log(`hello ${user.name}, total = ${sum * 2}`);
-    console.log(user);
-    if (sum > 10) {
-        console.log("big");
+    package main
+
+    import "fmt"
+
+    type Point struct {
+        X int
+        Y int
     }
 
-يطبع:
+    func (p Point) Sum() int {
+        return p.X + p.Y
+    }
 
-    hello Mona, total = 28
-    { name: 'Mona', score: 14 }
-    big
+    func main() {
+        p := Point{X: 3, Y: 4}
+        nums := []int{1, 2}
+        nums = append(nums, 3)
+        total := 0
+        for i, v := range nums {
+            total += i * v
+        }
+        fmt.Println(p.Sum(), nums, total)
+        fmt.Printf("%s=%d (%.2f)\n", "done", 42, 3.14159)
+    }
 
-يتولّد منه `fn main` فيه `let mut __v_nums: JsVal = JsVal::Arr(vec![...]);`، وحلقات `for` بتتحول لـ`loop` بليبلات عشان `continue` يكمّل الـstep، والدوال بتتحول لـ`fn __f_<id>(__env, __args) -> JsVal` مربوطة بجدول، والـclosures بـ`__make_fn(id, env)` — فالاستدعاء قبل التعريف (hoisting) شغال، والاستدعاء بعدد وسائط أقل أو أكتر شغال (`undefined` للناقص).
+بيتولّد منه `fn main()` وأصناف Rust بطرق `impl Point { fn Sum(&mut self) -> i64 { ... } }`، والمتغيرات بأنواعها الحقيقية (`let mut p: Point = ...`، `let mut nums: Vec<i64> = vec![1, 2]`)، والمقارنات والعمليات كلها متوافقة مع Go في الناتج.
 
 ### القيود (خارج النطاق)
 
-- مفيهوش `super` ولا `import/export`/`async/await`/`yield` ولا RegExp ولا Date ولا I/O — بترجع خطأ واضح بسطر:عمود.
-- `Math.random` مرفوضة عن قصد (المخرجات حتمية) ورسالة الخطأ بتوضح كده.
-- الـgetters/setters مدعومة للأصناف والكائنات بشكل بسيط (instance accessors)، ومفيش static accessors ولا خصائص على الـprototype.
-- الـclosures بتلتقط المتغيرات بالمرجع (`Rc<RefCell<JsVal>>`) فالإسناد لمتغير خارجي جوه closure بيظهر برّه، لكن مفيش `var` hoisting ولا scoping على مستوى البلوك زي JS الكامل.
-- تفكيك المعاملات بسيط (`({a, b}) => ...`) والافتراضية `(a = 1)` بتتحوّل لفحص `undefined` أول الدالة.
-- `for..in` على مفاتيح الكائنات (المخفيّة مستبعدة)، و`delete` بيشيل الخاصية أو يخلّي عنصر المصفوفة `undefined`.
-- الوراثة المتعددة بكود مستقل، والـconstructor الابن لازم ياخد نفس أسماء بارامترات الأب لو بيستخدمها، ومفيش تفكيك بارامترات غير المدعوم أعلاه.
-- الكائنات والـprototypes مش مدعومين (كائنات = maps بمفاتيح نصية بترتيب الإدخال)، و`===` على المصفوفات بيقارن بالقيمة مش بالمرجع؛ والكائنات بتتقارن بالمرجع.
-- الأنواع كلها ديناميكية (`JsVal`) فالأداء أبطأ من Python→Rust اللي بيطلع أنواع ثابتة (i64/String/Vec) — الأولوية هنا للتطابق مع ناتج Node مش للسرعة.
-- `console.log` بيطبع المصفوفات بأكثر من 6 عناصر في سطر واحد بينما Node بيكسرها أسطر (الفروقات دي في اختباراتنا بتتجنب).
+- **بدون goroutines** (`go`)، `defer`، `select`، `goto`، `fallthrough`، القنوات (`chan`)، الدوال المجهولة (`func(...) { ... }`)، `interface`، `nil`، `iota`، والأصناف المembedدة — كلها برسالة خطأ بسطر:عمود.
+- **قيمة رجوع واحدة فقط**؛ تعدد القيم `(T, error)` مرفوض (استثناء: `strconv.Atoi`/`ParseFloat` بصيغة القيمتين)، ومفيش `error` كنوع.
+- **الاستيرادات المقبولة أربعة فقط** (`fmt`, `strings`, `strconv`, `math`)؛ أي حزمة تانية برسالة واضحة.
+- **حرفيات `fmt`**: `Printf`/`Sprintf` بيقبلوا نص صيغة حرفيًا فقط؛ `%x %b %o %e %g` مرفوضة بأخطاء واضحة (لو حابب `%x` اتطلب في إصدار جاي).
+- **الطباعة**: طباعة `struct` أو مؤشر مباشرة بـ`Println` مرفوضة (اطبع الحقول)، و`fmt.Print` مايضيفش مسافات تلقائيًا بين المعاملات.
+- **الخرائط**: ترتيب التكرار غير محدد (HashMap) زي Go؛ ماينفعش `&m[k]` ولا زيادة `map index` إلا بـ`m[k] += v` (مدعومة).
+- **المؤشرات**: `&x`/`*p` مدعومان بشكل مصغّر للـstruct receivers فقط تقريبًا (مفيش مؤشرات دالة ولا `nil` ولا `new(T)`).
+- **stdin/argv وI/O** وtime/errors/timeouts خارج النطاق؛ الـ`uint*` و`float32` بيتحولوا لـ`i64`/`f64`.
+- **الأعداد الصحيحة**: `int` → `i64` دايمًا حتى لو الكود معوّل على `int` 32-bit على منصات تانية.
+- **`const` النصي** لازم يكون نص حرفي (أو مقارنة نصية constant)، و`for range` على النص مش مدعومة.
+- **توقيت التشغيل**: `continue` في حلقة بثلاثة أجزاء بيشغّل خطوة الـpost (تصحيح ناتج عن توليده كـ`while`)؛ بحيرات `fmt` الحرفية مع الجداول الكبيرة (`%10.3f`) مدعومة عرضًا لكن مفيش دعم لكل flags.
 
-### اختبارات JavaScript
+### اختبارات Go
 
-`tests/js.rs` بيترجم كل ملفات `fixtures_js/*.js` (22 fixture) لـRust ويصرّفها بـ`rustc` ويشغّلها ويقارن stdout بالبايت مع `node <file>`. لو `node` مش موجود في PATH الاختبار بيتخطى برسالة واضحة بدل ما يفشل. على CI (`ubuntu-latest`) الـNode موجود، فالمقارنة بتشتغل كاملة.
-
-## TypeScript (نطاق معلن) → Rust
-
-من v0.26.0 قنطرة بتقبل ملفات TypeScript (`.ts`/`.mts`، أو `--lang ts`) وبتعيد استخدام نفس واجهة JavaScript بالكامل: الأنواع بتتقرأ وتُتجاهل (type erasure) والكود المولّد Rust مستقل بنفس runtime `JsVal`، فكل ميزات JavaScript الشغالة شغالة في ملفات TS بنفس الشكل. الاختيار تلقائي من الامتداد: `.ts`/`.mts` → TypeScript، و`.js`/`.mjs` → JavaScript، وأي حاجة تانية → Python.
-
-### التشغيل
-
-    qantara app.ts -o app.rs
-    rustc --edition=2021 app.rs -o app && ./app
-    qantara --check app.ts
-    qantara --lang ts - < app.ts
-
-### المدعوم في TypeScript
-
-- **متغيرات بأنواع**: `let x: number = 1;`، `const s: string = "a";`، `let b: boolean;`، و`let x!: number;` (الـ`!` بعد الاسم بتُتجاهل).
-- **دوال وأسهم بأنواع**: أنواع المعاملات وقيمة الرجوع `function f(a: number, b: string): boolean { ... }`، `const g = (n: number): number => n * 2`، ومعاملات اختيارية `b?: string` وباقي معاملات `...rest: number[]`.
-- **interfaces وtype aliases**: `interface X { ... }` (مع `extends`) و`type Y = ...;` بيتقروا ويتجاهلوا بالكامل (مفيش أي كود مولّد منهم).
-- **Generics في الأنواع**: معلمات عامة للدوال والأصناف والأسهم بتُتجاهل: `function id<T>(x: T): T`، `const wrap = <T>(x: T): T => x`، و`Array<number>`/`Map<K, V>` جوه الأنواع.
-- **`as` و`!`**: `x as string` و`obj!.name` بيتجاهلوا (بدون فحص أنواع وقت التشغيل).
-- **أصناف TypeScript**: حقول بأنواع `x: number = 1;` أو بدون قيمة `y: string;`، و`public`/`private`/`protected`/`readonly`/`override`/`abstract` على الحقول والـconstructor والمعاملات بتُتجاهل، و`implements` و`extends` بأنواع عامة، وأنواع رجوع الدوال.
-- **`enum` بسيط**: enums النصوص والأرقام (`enum Color { Red = "R" }`، `enum Level { Low, Mid = 5, High }`) بتتحوّل لـ`const` object (الأرقام بتتسلسل تلقائيًا). القيم لازم تكون نص أو رقم حرفي.
-- **`catch (e: unknown)`** و`for (let i: number = 0; ...)` بأنواع.
-- **`export`**: كلمة `export` (و`export default`) و`export { ... }` بتُتجاهل؛ `import` لسه خارج النطاق.
-- كل حاجة في قسم JavaScript (closures، أصناف، `switch`، `try/catch`، تفكيك، spread، JSON، template literals، إلخ) شغالة في TS زي ما هي.
-
-### القيود
-
-- **بدون فحص أنواع**: الأنواع بتتقرأ وتُتجاهل؛ مفيش type checker ومفيش تشغيل لـ`interface`/`type`.
-- **بدون تحويل غير قابل للمسح**: `namespace`/`module`، decorators، overloads، `abstract` methods المتقدمة، وparameter properties (`constructor(private x: number)`) — الـmodifier بيتجاهل والمتغير لازم يتسند صراحة `this.x = x` جوه الـconstructor.
-- **`enum`**: نصوص وأرقام حرفية فقط؛ مفيش حسابات ولا مراجع لأعضاء تانية، ومفيش reverse mapping للأرقام.
-- **Generics في النداءات** (`foo<number>(x)`) مش مدعومة في التعبيرات، و`for (const x: T of arr)` بأنواع مش مدعومة (اكتبها من غير نوع).
-- **`as const`** بيتجاهل كـ`as` عادي (مش بيغيّر السلوك)، و`import`/`export` من ملفات تانية خارج النطاق.
-- `verify` في MCP: بيصرّف الـRust المولّد ويقارن الناتج مع `node` على نسخة JavaScript بعد مسح الأنواع (ملف مؤقت `prog.js`)؛ لو المسح أو `node` مش متاح بيتخطى المقارنة برسالة واضحة (`node_compare`) بدل ما يفشل.
-
-### اختبارات TypeScript
-
-`fixtures_ts/` فيه 10 fixtures: متغيرات ودوال بأنواع، أسهم بأنواع رجوع، interfaces/types، أصناف بـmodifiers، generics، معاملات اختيارية وenums، closures مع template literals، و`as`/`!`. و`tests/ts.rs` بيترجم كل fixture لـRust ويصرّفه ويشغّله ويقارن stdout بالبايت مع `node` وهو شغال على نسخة `strip_types` (JavaScript نقي)، ولو `node` مش موجود بيتخطى برسالة واضحة. كمان فيه اختبارات CLI (`--check`/stdin/`--lang js|ts`)، تشخيصات JSON، وأدوات MCP.
+`fixtures_go/` فيه 11 fixture: `01_hello`، `02_arith`، `03_control`، `04_slices`، `05_maps`، `06_strings`، `07_switch`، `08_struct`، `09_funcs`، `10_fmt_math`، `11_consts`. و`tests/go.rs` بيترجم كل fixture لـRust ويصرّفه بـ`rustc` ويشغّله ويقارن stdout بالبايت مع `go run <file>` (مع `GOCACHE` مؤقت و`GO111MODULE=off`)؛ لو `go` مش موجود في PATH الاختبار بيتخطى برسالة واضحة. على CI (`ubuntu-latest`) الـGo موجود فالـ11 fixture بتتقارن كلها. كمان فيه اختبارات CLI (اكتشاف `.go`، `--lang go`، stdin، JSON diagnostics) وأدوات MCP (convert/check/verify).
 
 ## واجهة Python
 
@@ -169,8 +139,8 @@ rustc out.rs -o out && ./out
 
 - `-o <file.rs>`: الناتج دائمًا ملف Rust واحد مدمج (المجلدات مرفوضة برسالة واضحة).
 - `--emit-dir <dir>`: مشروع Cargo كامل (`Cargo.toml` + `src/main.rs`).
-- `--check`: فحص الصياغة فقط ويطبع `ok` أو خطأ مع سطر:عمود. نفس العلم شغال للـJavaScript.
-- `--lang js|py`: اختيار الواجهة (افتراضيًا من الامتداد).
+- `--check`: فحص الصياغة فقط ويطبع `ok` أو خطأ مع سطر:عمود. نفس العلم شغال للـJavaScript/TypeScript/Go.
+- `--lang js|ts|go|py`: اختيار الواجهة (افتراضيًا من الامتداد).
 - `--json-diagnostics` / `--error-format json`: كل خطأ كائن JSON فيه `file, line, column, end_column, code, message, source_line, caret, notes, help`.
 - `--quiet/-q`, `--max-errors N`, `--color auto|always|never`, `--no-optimize`, `--optimize basic|off`, `--jobs/-j N`, `--cache-dir`, `--cache-stats`, `--lenient`.
 - `--version`, `--help`, و`-` لقراءة المصدر من stdin.
@@ -245,7 +215,7 @@ rustc out.rs -o out && ./out
 
 ## التشخيصات (Diagnostics)
 
-`src/diag.rs` يحوّل رسالة الخطأ إلى تشخيص فيه: الملف، السطر، العمود، السطر من المصدر، مؤشر `^`، كود الخطأ (`E001` صياغة، `E010` ميزة غير مدعومة، `E020` أنواع، `E030` عام)، الرسالة، اقتراح `did you mean`، و`help`. يظهر كبلوك مقروء في CLI أو كـJSON مع `--json-diagnostics`. نفس التشخيصات بتشتغل للـJavaScript (`line L:C`).
+`src/diag.rs` يحوّل رسالة الخطأ إلى تشخيص فيه: الملف، السطر، العمود، السطر من المصدر، مؤشر `^`، كود الخطأ (`E001` صياغة، `E010` ميزة غير مدعومة، `E020` أنواع، `E030` عام)، الرسالة، اقتراح `did you mean`، و`help`. يظهر كبلوك مقروء في CLI أو كـJSON مع `--json-diagnostics`. نفس التشخيصات بتشتغل للـJavaScript/TypeScript/Go (`line L:C`).
 
 ## التحسينات (Optimizer)
 
@@ -253,7 +223,7 @@ rustc out.rs -o out && ./out
 
 ## وضع HTTP وMCP
 
-- `qantara-mcp` خادم MCP على stdio (JSON-RPC 2.0) بأدوات: `convert` (Python أو JavaScript → Rust)، `check`، `verify` (تصريف الكود المولّد بـ`rustc` ومقارنة الناتج مع `python3` أو `node` أو `expected_stdout`)، و`version`. كل أداة تقبل `path` أو `source`، و`filename`، و`lang` (`py|js`، واكتشاف تلقائي من `.js`/`.mjs`).
+- `qantara-mcp` خادم MCP على stdio (JSON-RPC 2.0) بأدوات: `convert` (Python/JavaScript/TypeScript/Go → Rust)، `check`، `verify` (تصريف الكود المولّد بـ`rustc` ومقارنة الناتج مع `python3` أو `node` أو `go run` أو `expected_stdout`)، و`version`. كل أداة تقبل `path` أو `source`، و`filename`، و`lang` (`py|js|ts|go`، واكتشاف تلقائي من `.js`/`.mjs`/`.ts`/`.mts`/`.go`).
 - وضع HTTP بـ`--http [addr:port]` (افتراضي `127.0.0.1:8765`): `POST /mcp`، `GET /health`، فحص `Origin` (localhost فقط إلا بـ`QANTARA_MCP_ALLOW_ORIGIN`)، وتوكن اختياري `QANTARA_MCP_TOKEN` عبر `Authorization: Bearer` أو `?token=`.
 - تفاصيل التسجيل في Claude Desktop/Cursor و`docs/MCP.md`.
 
@@ -267,10 +237,18 @@ rustc out.rs -o out && ./out
 - غير معالَج بعد: big ints، async/await، decorators مخصصة، closures، أنماط match المتقدمة (التسلسل/الأصناف/القاموس).
 - واجهة JavaScript: راجع «القيود (خارج النطاق)» في قسم JavaScript.
 - واجهة TypeScript: راجع «القيود» في قسم TypeScript.
+- واجهة Go: راجع «القيود (خارج النطاق)» في قسم Go.
 
 ## الترخيص
 
 AGPL-3.0 (راجع ملف LICENSE).
+
+## ما الجديد في v0.28.0
+
+- **الواجهة الثالثة: Go (نطاق معلن) → Rust** — `src/go/` كامل من الصفر (lexer بفاصلة منقوطة تلقائية، parser، AST، codegen بأنواع Rust حقيقية): `package main`، `func`/`var`/`:=`/`const`، `int/int64/float64/string/bool/rune`، `if`/`for`/`range`/`switch` (بالقيمة أو بدونها)، `fmt.Println/Printf/Sprintf` (بـ`%d %s %f %v %t %q %c` والعرض)، الشرائح و`append`/`len`/`make`/التقطيع، الخرائط و`delete`/`v, ok :=`، `strings.*` و`strconv.*` و`math.*`، والأصناف مع طرق value/pointer receiver.
+- **CLI**: اكتشاف `.go` تلقائيًا و`--lang go` (مع stdin)، `--check`، تشخيصات `line:col` وJSON diagnostics.
+- **MCP**: `convert`/`check`/`verify` بقوا يقبلوا `go`، و`verify` يقارن مع `go run` ويتخطى بملاحظة `go_compare` لو `go` مش موجود.
+- **اختبارات**: 11 fixtures في `fixtures_go/` بتتقارن بالبايت مع `go run` + `tests/go.rs`، وREADME (قسم Go) وCargo.toml/Cargo.lock إلى 0.28.0.
 
 ## ما الجديد في v0.27.0
 
