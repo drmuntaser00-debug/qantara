@@ -1,0 +1,31 @@
+name: patch37
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev/v037
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apply v0.37 code patch
+        run: |
+          base64 -d .qpatch37.xz.b64 | xz -d > src/project_links.rs
+          base64 -d .qpatch37.py.xz.b64 | xz -d > .qpatch37.py
+          rm .qpatch37.xz.b64 .qpatch37.py.xz.b64
+          python3 .qpatch37.py
+      - name: Build and test
+        run: |
+          cargo build --release
+          cargo test
+      - name: Commit and push
+        if: success()
+        run: |
+          git config user.name "drmuntaser00-debug"
+          git config user.email "drmuntaser00@icloud.com"
+          rm -f .qpatch37.py .github/workflows/patch37.yml
+          git add -A
+          git commit -m "v0.37.0: cross-language calls in project mode" || true
+          git push origin HEAD:dev/v037
