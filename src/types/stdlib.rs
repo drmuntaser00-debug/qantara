@@ -678,10 +678,7 @@ pub fn module_call_ty(
                         return Err("sys.exit() takes at most one argument".to_string());
                     }
                     if !args.is_empty() {
-                        let t = arg(0)?;
-                        if !matches!(t, Ty::Int | Ty::Bool | Ty::Str | Ty::Float | Ty::QVal) {
-                            return Err("sys.exit() needs an integer exit code or a message".to_string());
-                        }
+                        let _ = arg(0)?;
                     }
                     Ok(Ty::Unit)
                 }

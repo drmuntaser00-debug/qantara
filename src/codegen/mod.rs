@@ -278,7 +278,7 @@ pub(crate) fn scan_hoist_ast(
             Stmt::With { as_name, body, .. } => {
                 let mut e1 = env.clone();
                 e1.insert(as_name.clone(), Ty::File);
-                scan_hoist_ast(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                scan_hoist_ast(body, depth, &mut e1, funcs, classes, modules, map);
                 for (k, v) in e1 {
                     env.entry(k).or_insert(v);
                 }
@@ -402,7 +402,7 @@ pub(crate) fn scan_hoist_ir(
             IrStmt::With { as_name, body, .. } => {
                 let mut e1 = env.clone();
                 e1.insert(as_name.clone(), Ty::File);
-                scan_hoist_ir(body, depth + 1, &mut e1, funcs, classes, modules, map);
+                scan_hoist_ir(body, depth, &mut e1, funcs, classes, modules, map);
                 for (k, v) in e1 {
                     env.entry(k).or_insert(v);
                 }
@@ -1026,16 +1026,15 @@ impl Gen {
             } else {
                 ty.default_rust()
             };
-            let d = match default {
-                Some(d) => d,
-                None => "unimplemented!()".to_string(),
-            };
             if ty == Ty::QVal {
                 self.qval.insert(name.clone());
             }
             self.env.insert(name.clone(), ty.clone());
             self.declared.insert(name.clone());
-            self.line(&format!("let mut {}: {} = {};", name, ty.rust(), d));
+            match default {
+                Some(d) => self.line(&format!("let mut {}: {} = {};", name, ty.rust(), d)),
+                None => self.line(&format!("let mut {}: {};", name, ty.rust())),
+            }
         }
     }
 
@@ -1082,7 +1081,8 @@ impl Gen {
                 "{{ let __v: QVal = ({}).clone(); {} match __v {{ QVal::Int(__i) => {{ std::process::exit(__i as i32) }} QVal::Bool(__b) => {{ std::process::exit(if __b {{ 1 }} else {{ 0 }}) }} QVal::Str(__s) => {{ eprintln!(\"{{}}\", __s); std::process::exit(1) }} QVal::Float(__f) => {{ eprintln!(\"{{}}\", __f); std::process::exit(1) }} }} }}",
                 c, flush
             )),
-            _ => Err("exit needs an integer code or a message".to_string()),
+            Ty::Unit => Ok(format!("{{ {} std::process::exit(0) }}", flush)),
+            _ => Ok(format!("{{ let __msg = format!(\"{{:?}}\", ({})); {} eprintln!(\"{{}}\", __msg); std::process::exit(1) }}", c, flush)),
         }
     }
 

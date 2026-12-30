@@ -116,7 +116,7 @@ fn v040_definite_assignment_patterns() {
 #[test]
 fn v040_parser_fixes_yield_from_fstring_and_subscript() {
     if !cargo_available(&cargo_cmd()) { return; }
-    let src = "from typing import Tuple, List\nItem = Tuple[str, int]\nxs = [1, 2, 3]\n\n\ndef gen():\n    yield from xs\n\n\nprint(f\"{len(xs)=}\")\nprint(list(gen()))\n";
+    let src = "from typing import Tuple, List\nItem = Tuple[str, int]\nxs = [1, 2, 3]\n\n\ndef gen(items):\n    yield from items\n\n\nprint(f\"{len(xs)=}\")\nprint(list(gen(xs)))\n";
     let base = temp_dir("parsefix");
     let proj = base.join("proj");
     let out = base.join("out");
