@@ -30,14 +30,14 @@ fn project_links_enabled() -> bool {
 
 '''
     cg = cg.replace(anchor, helper + anchor, 1)
-    emit_anchor = "    g.out.push('\\n');
+    emit_anchor = '''    g.out.push('\n');
     for i in 0..defs_len {
         g.emit_function(i);
     }
-"
+'''
     if emit_anchor not in cg:
         raise SystemExit("js codegen emit anchor missing")
-    emit_block = '''    g.out.push('\\n');
+    emit_block = '''    g.out.push('\n');
     if project_links_enabled() {
         let mut ids: Vec<(String, usize)> = g
             .fn_ids
@@ -234,7 +234,6 @@ if "pub mod rt;" not in pm:
 wr("src/project_mode.rs", pm)
 
 # 4. tests
-import shutil
 tl = rd("tests/project_links.rs")
 if "js_project_links_imported_function" not in tl:
     tl += '''
