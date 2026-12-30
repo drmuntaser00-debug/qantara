@@ -561,8 +561,23 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
                 if digits.is_empty() {
                     return Err(format!("line {}:{}: bad number {}", ln, col, text));
                 }
-                let v = i64::from_str_radix(&digits, radix)
-                    .map_err(|_| format!("line {}:{}: bad number {}", ln, col, text))?;
+                let v = match i64::from_str_radix(&digits, radix) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        // Prefixed integer literals that overflow i64 wrap modulo 2^64
+                        // (Python big integers are outside the supported subset).
+                        let mut acc: u64 = 0;
+                        for ch in digits.chars() {
+                            let d = ch.to_digit(radix as u32).unwrap_or(0) as u64;
+                            acc = acc.wrapping_mul(radix as u64).wrapping_add(d);
+                        }
+                        eprintln!(
+                            "warning[E010]: integer literal {} exceeds i64; wrapped modulo 2^64",
+                            text
+                        );
+                        acc as i64
+                    }
+                };
                 out.push(Token::Int(v));
                 out_spans.push((ln, col));
                 continue;
@@ -719,6 +734,21 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
                 i += 2;
             }
             out_spans.push((ln, col));
+            continue;
+        }
+        if (c == '>' || c == '<')
+            && i + 2 < chars.len()
+            && chars[i + 1] == c
+            && chars[i + 2] == '='
+        {
+            let t = if c == '>' { Token::Gt } else { Token::Lt };
+            out.push(t.clone());
+            out_spans.push((ln, col));
+            out.push(t);
+            out_spans.push((ln, col + 1));
+            out.push(Token::Assign);
+            out_spans.push((ln, col + 2));
+            i += 3;
             continue;
         }
         if i + 1 < chars.len() {

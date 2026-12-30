@@ -4,6 +4,28 @@ use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Param, Pattern, Stmt, UnOp};
 
 use super::*;
 
+fn splat_inner(e: &Expr) -> Option<&Expr> {
+    if let Expr::Call { name, args, kwargs } = e {
+        if kwargs.is_empty()
+            && args.len() == 1
+            && (name == "__qantara_args_splat" || name == "__qantara_dict_splat")
+        {
+            return Some(&args[0]);
+        }
+    }
+    None
+}
+
+fn merge_elem(a: Ty, b: Ty) -> Option<Ty> {
+    if a == b {
+        Some(a)
+    } else if is_prim_or_qval(&a) && is_prim_or_qval(&b) {
+        Some(Ty::QVal)
+    } else {
+        None
+    }
+}
+
 pub fn path_name(e: &Expr) -> Option<String> {
     match e {
         Expr::Name(n) => Some(n.clone()),
@@ -457,44 +479,110 @@ pub fn infer_ty(
             if items.is_empty() {
                 return Err("empty list literal is not supported yet (add at least one item)".to_string());
             }
-            let first = infer_ty(&items[0], env, funcs, classes, modules)?;
-            if first == Ty::Unit {
-                return Err("list items have no value".to_string());
-            }
-            let mut elem = first.clone();
-            for it in &items[1..] {
-                let t = infer_ty(it, env, funcs, classes, modules)?;
-                if t == elem {
-                    continue;
-                }
-                if is_prim_or_qval(&elem) && is_prim_or_qval(&t) {
-                    elem = Ty::QVal;
+            let mut elem: Option<Ty> = None;
+            for item in items {
+                let t = if let Some(inner) = splat_inner(item) {
+                    let it = infer_ty(inner, env, funcs, classes, modules)?;
+                    match &it {
+                        Ty::List(e) => (**e).clone(),
+                        Ty::Set(e) => (**e).clone(),
+                        Ty::Str => Ty::Str,
+                        Ty::Tuple(ts) => {
+                            if ts.is_empty() {
+                                return Err("starred item needs a non-empty iterable".to_string());
+                            }
+                            if !ts.iter().all(|x| x == &ts[0]) {
+                                return Err("cannot spread a mixed tuple into a list".to_string());
+                            }
+                            ts[0].clone()
+                        }
+                        _ => return Err("starred item needs a list, tuple or set".to_string()),
+                    }
                 } else {
-                    return Err("list items have different types".to_string());
+                    infer_ty(item, env, funcs, classes, modules)?
+                };
+                if t == Ty::Unit {
+                    return Err("list items have no value".to_string());
                 }
+                elem = Some(match elem {
+                    None => t,
+                    Some(prev) => match merge_elem(prev, t) {
+                        Some(m) => m,
+                        None => return Err("list items have different types".to_string()),
+                    },
+                });
             }
-            Ok(Ty::List(Box::new(elem)))
+            Ok(Ty::List(Box::new(elem.unwrap_or(Ty::QVal))))
         }
         Expr::Set(items) => {
             if items.is_empty() {
                 return Err("empty set literal is not supported yet (add at least one item)".to_string());
             }
-            let first = infer_ty(&items[0], env, funcs, classes, modules)?;
-            if first == Ty::Unit {
-                return Err("set items have no value".to_string());
-            }
-            if !matches!(first, Ty::Int | Ty::Str | Ty::Bool) {
-                return Err("sets only support int, string or bool items".to_string());
-            }
-            for it in &items[1..] {
-                let t = infer_ty(it, env, funcs, classes, modules)?;
-                if t != first {
-                    return Err("set items have different types".to_string());
+            let mut elem: Option<Ty> = None;
+            for item in items {
+                let t = if let Some(inner) = splat_inner(item) {
+                    let it = infer_ty(inner, env, funcs, classes, modules)?;
+                    match &it {
+                        Ty::Set(e) | Ty::List(e) => (**e).clone(),
+                        Ty::Str => Ty::Str,
+                        _ => return Err("starred item needs a set or list".to_string()),
+                    }
+                } else {
+                    infer_ty(item, env, funcs, classes, modules)?
+                };
+                if t == Ty::Unit {
+                    return Err("set items have no value".to_string());
                 }
+                if !matches!(t, Ty::Int | Ty::Str | Ty::Bool) {
+                    return Err("sets only support int, string or bool items".to_string());
+                }
+                elem = Some(match elem {
+                    None => t,
+                    Some(prev) if prev == t => prev,
+                    Some(_) => return Err("set items have different types".to_string()),
+                });
             }
-            Ok(Ty::Set(Box::new(first)))
+            Ok(Ty::Set(Box::new(elem.unwrap_or(Ty::Int))))
         }
         Expr::Tuple(items) => {
+            if items.iter().any(|it| splat_inner(it).is_some()) {
+                let mut elem: Option<Ty> = None;
+                for item in items {
+                    let t = if let Some(inner) = splat_inner(item) {
+                        let it = infer_ty(inner, env, funcs, classes, modules)?;
+                        match &it {
+                            Ty::List(e) | Ty::Set(e) => (**e).clone(),
+                            Ty::Str => Ty::Str,
+                            Ty::Tuple(ts) => {
+                                if ts.is_empty() || !ts.iter().all(|x| x == &ts[0]) {
+                                    return Err(
+                                        "cannot spread a mixed or empty tuple".to_string()
+                                    );
+                                }
+                                ts[0].clone()
+                            }
+                            _ => {
+                                return Err(
+                                    "starred item needs a list, tuple or set".to_string()
+                                )
+                            }
+                        }
+                    } else {
+                        infer_ty(item, env, funcs, classes, modules)?
+                    };
+                    if t == Ty::Unit {
+                        return Err("tuple items have no value".to_string());
+                    }
+                    elem = Some(match elem {
+                        None => t,
+                        Some(prev) => match merge_elem(prev, t) {
+                            Some(m) => m,
+                            None => return Err("tuple items have different types".to_string()),
+                        },
+                    });
+                }
+                return Ok(Ty::List(Box::new(elem.unwrap_or(Ty::QVal))));
+            }
             let mut ts = Vec::new();
             for it in items {
                 let t = infer_ty(it, env, funcs, classes, modules)?;
@@ -511,26 +599,46 @@ pub fn infer_ty(
                     "empty dict literal is not supported yet (add at least one key)".to_string(),
                 );
             }
-            let (k0, v0) = &pairs[0];
-            let kt = infer_ty(k0, env, funcs, classes, modules)?;
-            if kt != Ty::Str && kt != Ty::Int {
-                return Err("dict keys must be strings or ints in this subset".to_string());
-            }
-            let vt = infer_ty(v0, env, funcs, classes, modules)?;
-            if vt == Ty::Unit {
-                return Err("dict value has no value".to_string());
-            }
-            for (k, v) in &pairs[1..] {
-                let k2 = infer_ty(k, env, funcs, classes, modules)?;
-                if k2 != kt {
-                    return Err("dict keys have different types".to_string());
+            let mut kt: Option<Ty> = None;
+            let mut vt: Option<Ty> = None;
+            for (k, v) in pairs {
+                let (k2, v2) = if let Some(inner) = splat_inner(k) {
+                    if !matches!(v, Expr::None) {
+                        return Err("** in a dict literal needs a dict".to_string());
+                    }
+                    let dt = infer_ty(inner, env, funcs, classes, modules)?;
+                    match dt {
+                        Ty::Dict(a, b) | Ty::DefaultDict(a, b) => (*a, *b),
+                        _ => return Err("** in a dict literal needs a dict".to_string()),
+                    }
+                } else {
+                    (
+                        infer_ty(k, env, funcs, classes, modules)?,
+                        infer_ty(v, env, funcs, classes, modules)?,
+                    )
+                };
+                if k2 != Ty::Str && k2 != Ty::Int {
+                    return Err("dict keys must be strings or ints in this subset".to_string());
                 }
-                let v2 = infer_ty(v, env, funcs, classes, modules)?;
-                if v2 != vt {
-                    return Err("dict values have different types".to_string());
+                if v2 == Ty::Unit {
+                    return Err("dict value has no value".to_string());
                 }
+                kt = Some(match kt {
+                    None => k2,
+                    Some(prev) => match merge_elem(prev, k2) {
+                        Some(m) => m,
+                        None => return Err("dict keys have different types".to_string()),
+                    },
+                });
+                vt = Some(match vt {
+                    None => v2,
+                    Some(prev) => match merge_elem(prev, v2) {
+                        Some(m) => m,
+                        None => return Err("dict values have different types".to_string()),
+                    },
+                });
             }
-            Ok(Ty::Dict(Box::new(kt), Box::new(vt)))
+            Ok(Ty::Dict(Box::new(kt.unwrap()), Box::new(vt.unwrap())))
         }
         Expr::ListComp { elem, var, iter, cond } => {
             let is_range = matches!(&**iter, Expr::Call { name, args, kwargs } if name == "range" && kwargs.is_empty());
@@ -1787,6 +1895,18 @@ pub(crate) fn call_ty(
     classes: &HashMap<String, ClassInfo>,
     modules: &ModuleEnv,
 ) -> Result<Ty, String> {
+    if name == "__qantara_args_splat" || name == "__qantara_dict_splat" {
+        if kwargs.is_empty() && args.len() == 1 {
+            return infer_ty(&args[0], env, funcs, classes, modules);
+        }
+        return Err("splat form is invalid".to_string());
+    }
+    if name == "__qantara_del"
+        || name == "__qantara_raise_any"
+        || name == "__qantara_slice_assign"
+    {
+        return Ok(Ty::Unit);
+    }
     if name == "__qantara_shl" || name == "__qantara_shr" {
         if !kwargs.is_empty() || args.len() != 2 {
             return Err("shift expression form is invalid".to_string());

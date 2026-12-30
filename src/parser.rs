@@ -734,18 +734,48 @@ impl Parser {
             }
             Token::KwIf => {
                 self.next();
-                let cond = self.parse_expr()?;
+                let mut cond = self.parse_expr()?;
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
                 let orelse = self.parse_elif_else()?;
-                Ok(Stmt::If { cond, body, orelse })
+                let mut pre: Vec<(String, Expr)> = Vec::new();
+                extract_walrus(&mut cond, &mut pre);
+                if pre.is_empty() {
+                    Ok(Stmt::If { cond, body, orelse })
+                } else {
+                    let mut stmts: Vec<Stmt> = pre
+                        .into_iter()
+                        .map(|(n, v)| Stmt::Assign { name: n, value: v })
+                        .collect();
+                    stmts.push(Stmt::If { cond, body, orelse });
+                    Ok(Stmt::If {
+                        cond: Expr::Bool(true),
+                        body: stmts,
+                        orelse: Vec::new(),
+                    })
+                }
             }
             Token::KwWhile => {
                 self.next();
-                let cond = self.parse_expr()?;
+                let mut cond = self.parse_expr()?;
                 self.expect(&Token::Colon)?;
                 let body = self.parse_block()?;
-                Ok(Stmt::While { cond, body })
+                let mut pre: Vec<(String, Expr)> = Vec::new();
+                extract_walrus(&mut cond, &mut pre);
+                if pre.is_empty() {
+                    Ok(Stmt::While { cond, body })
+                } else {
+                    let mut stmts: Vec<Stmt> = pre
+                        .into_iter()
+                        .map(|(n, v)| Stmt::Assign { name: n, value: v })
+                        .collect();
+                    stmts.push(Stmt::While { cond, body });
+                    Ok(Stmt::If {
+                        cond: Expr::Bool(true),
+                        body: stmts,
+                        orelse: Vec::new(),
+                    })
+                }
             }
             Token::KwFor => {
                 self.next();
@@ -1030,7 +1060,41 @@ impl Parser {
                     self.next();
                     return Ok(Stmt::Raise { kind: None, msg: None });
                 }
-                let kind = self.parse_dotted_name()?;
+                let save = self.pos;
+                let mut general = false;
+                let kind = match self.parse_dotted_name() {
+                    Ok(k) => {
+                        if self.at(&Token::Newline)
+                            || self.at(&Token::LParen)
+                            || self.at(&Token::KwFrom)
+                        {
+                            k
+                        } else {
+                            general = true;
+                            String::new()
+                        }
+                    }
+                    Err(_) => {
+                        general = true;
+                        String::new()
+                    }
+                };
+                if general {
+                    self.pos = save;
+                    let e = self.parse_expr()?;
+                    if self.at(&Token::KwFrom) {
+                        self.next();
+                        if !self.at(&Token::Newline) {
+                            let _ = self.parse_expr()?;
+                        }
+                    }
+                    self.expect(&Token::Newline)?;
+                    return Ok(Stmt::ExprStmt(Expr::Call {
+                        name: "__qantara_raise_any".to_string(),
+                        args: vec![e],
+                        kwargs: Vec::new(),
+                    }));
+                }
                 let msg = if self.at(&Token::LParen) {
                     self.next();
                     let mut args: Vec<Expr> = Vec::new();
@@ -1189,6 +1253,24 @@ impl Parser {
                 Ok(Stmt::Pass)
             }
             Token::Name(_) => {
+                if matches!(self.peek(), Token::Name(n) if n == "del") {
+                    self.next();
+                    let mut targets: Vec<Expr> = Vec::new();
+                    targets.push(self.parse_expr()?);
+                    while self.at(&Token::Comma) {
+                        self.next();
+                        if self.at(&Token::Newline) {
+                            break;
+                        }
+                        targets.push(self.parse_expr()?);
+                    }
+                    self.expect(&Token::Newline)?;
+                    return Ok(Stmt::ExprStmt(Expr::Call {
+                        name: "__qantara_del".to_string(),
+                        args: targets,
+                        kwargs: Vec::new(),
+                    }));
+                }
                 if self.peek_at(1) == &Token::Colon {
                     let name = self.expect_name()?;
                     self.expect(&Token::Colon)?;
@@ -1325,6 +1407,80 @@ impl Parser {
     }
 
     fn finish_assign_or_expr(&mut self, e: Expr) -> Result<Stmt, String> {
+        if self.at(&Token::Colon) {
+            // annotated assignment to an attribute or index: self.x: T = value / a[i]: T = value
+            self.next();
+            self.skip_annotation()?;
+            let value = if self.at(&Token::Assign) {
+                self.next();
+                Some(self.parse_assign_rhs()?)
+            } else {
+                None
+            };
+            self.expect(&Token::Newline)?;
+            let uniq = self.pos;
+            return match e {
+                Expr::Name(n) => Ok(Stmt::AnnAssign {
+                    name: n,
+                    annot: String::new(),
+                    default: value,
+                }),
+                Expr::Attr { obj, name } => {
+                    let v = value.ok_or_else(|| "annotated attribute needs a value".to_string())?;
+                    Ok(Stmt::AttrAssign {
+                        obj: *obj,
+                        attr: name,
+                        value: v,
+                    })
+                }
+                Expr::Index { obj, idx } => {
+                    let v = value.ok_or_else(|| "annotated index needs a value".to_string())?;
+                    Ok(Stmt::IndexAssign {
+                        obj: *obj,
+                        idx: *idx,
+                        value: v,
+                    })
+                }
+                _ => Err("unsupported assignment target".to_string()),
+            };
+        }
+        if self.at(&Token::Gt)
+            && self.peek_at(1) == &Token::Gt
+            && self.peek_at(2) == &Token::Assign
+            || self.at(&Token::Lt)
+                && self.peek_at(1) == &Token::Lt
+                && self.peek_at(2) == &Token::Assign
+        {
+            let is_shr = self.at(&Token::Gt);
+            self.next();
+            self.next();
+            self.next();
+            let value = self.parse_expr()?;
+            self.expect(&Token::Newline)?;
+            let opname = if is_shr { "__qantara_shr" } else { "__qantara_shl" };
+            let call = Expr::Call {
+                name: opname.to_string(),
+                args: vec![e.clone(), value],
+                kwargs: Vec::new(),
+            };
+            return match e {
+                Expr::Name(n) => Ok(Stmt::Assign {
+                    name: n,
+                    value: call,
+                }),
+                Expr::Attr { obj, name } => Ok(Stmt::AttrAssign {
+                    obj: *obj,
+                    attr: name,
+                    value: call,
+                }),
+                Expr::Index { obj, idx } => Ok(Stmt::IndexAssign {
+                    obj: *obj,
+                    idx: *idx,
+                    value: call,
+                }),
+                _ => Err("unsupported assignment target".to_string()),
+            };
+        }
         if self.at(&Token::Comma) {
             let mut targets = vec![e];
             loop {
@@ -1371,6 +1527,26 @@ impl Parser {
                 }),
                 Expr::Name(n) => Ok(Stmt::Assign { name: n, value }),
                 Expr::Tuple(items) => build_tuple_assign(items, value, uniq),
+                Expr::Slice { obj, start, stop, step } => {
+                    if step.is_some() {
+                        return Err(
+                            "slice assignment with a step is not supported".to_string()
+                        );
+                    }
+                    let start_e = match start {
+                        Some(x) => *x,
+                        None => Expr::None,
+                    };
+                    let stop_e = match stop {
+                        Some(x) => *x,
+                        None => Expr::None,
+                    };
+                    Ok(Stmt::ExprStmt(Expr::Call {
+                        name: "__qantara_slice_assign".to_string(),
+                        args: vec![*obj, start_e, stop_e, value],
+                        kwargs: Vec::new(),
+                    }))
+                }
                 _ => Err("unsupported assignment target".to_string()),
             };
         }
@@ -1446,6 +1622,12 @@ impl Parser {
 
     fn peek_cmp_op(&self) -> Option<CmpOp> {
         match self.peek() {
+            Token::Gt if self.peek_at(1) == &Token::Gt && self.peek_at(2) == &Token::Assign => {
+                None
+            }
+            Token::Lt if self.peek_at(1) == &Token::Lt && self.peek_at(2) == &Token::Assign => {
+                None
+            }
             Token::Eq => Some(CmpOp::Eq),
             Token::Ne => Some(CmpOp::Ne),
             Token::Lt => Some(CmpOp::Lt),
@@ -1539,9 +1721,15 @@ impl Parser {
     fn parse_shift(&mut self) -> Result<Expr, String> {
         let mut l = self.parse_add()?;
         loop {
-            let kind = if self.at(&Token::Lt) && self.peek_at(1) == &Token::Lt {
+            let kind = if self.at(&Token::Lt)
+                && self.peek_at(1) == &Token::Lt
+                && self.peek_at(2) != &Token::Assign
+            {
                 Some("shl")
-            } else if self.at(&Token::Gt) && self.peek_at(1) == &Token::Gt {
+            } else if self.at(&Token::Gt)
+                && self.peek_at(1) == &Token::Gt
+                && self.peek_at(2) != &Token::Assign
+            {
                 Some("shr")
             } else {
                 None
@@ -1886,6 +2074,28 @@ impl Parser {
         })
     }
 
+    fn parse_star_splat_item(&mut self) -> Result<Option<Expr>, String> {
+        if self.at(&Token::Star) {
+            self.next();
+            let v = self.parse_expr()?;
+            return Ok(Some(Expr::Call {
+                name: "__qantara_args_splat".to_string(),
+                args: vec![v],
+                kwargs: Vec::new(),
+            }));
+        }
+        if self.at(&Token::Pow) {
+            self.next();
+            let v = self.parse_expr()?;
+            return Ok(Some(Expr::Call {
+                name: "__qantara_dict_splat".to_string(),
+                args: vec![v],
+                kwargs: Vec::new(),
+            }));
+        }
+        Ok(None)
+    }
+
     fn parse_atom(&mut self) -> Result<Expr, String> {
         match self.peek().clone() {
             Token::Int(n) => {
@@ -1963,27 +2173,46 @@ impl Parser {
                     self.next();
                     return Ok(Expr::Tuple(Vec::new()));
                 }
-                let first = self.parse_expr()?;
-                if self.at(&Token::KwFor) {
-                    let lc = self.parse_comp(first)?;
-                    self.expect(&Token::RParen)?;
-                    return Ok(lc);
+                if let Token::Name(wname) = self.peek().clone() {
+                    if self.peek_at(1) == &Token::Colon && self.peek_at(2) == &Token::Assign {
+                        self.next();
+                        self.next();
+                        self.next();
+                        let wval = self.parse_expr()?;
+                        self.expect(&Token::RParen)?;
+                        return Ok(Expr::Call {
+                            name: "__qantara_walrus".to_string(),
+                            args: vec![Expr::Str(wname), wval],
+                            kwargs: Vec::new(),
+                        });
+                    }
+                }
+                let mut items: Vec<Expr> = Vec::new();
+                if let Some(st) = self.parse_star_splat_item()? {
+                    if matches!(&st, Expr::Call { name, .. } if name == "__qantara_dict_splat") {
+                        return Err("** cannot be used in a tuple literal".to_string());
+                    }
+                    items.push(st);
+                } else {
+                    let first = self.parse_expr()?;
+                    if self.at(&Token::KwFor) {
+                        let lc = self.parse_comp(first)?;
+                        self.expect(&Token::RParen)?;
+                        return Ok(lc);
+                    }
+                    items.push(first);
                 }
                 if self.at(&Token::Comma) {
-                    let mut items = vec![first];
                     while self.at(&Token::Comma) {
                         self.next();
                         if self.at(&Token::RParen) {
                             break;
                         }
-                        if self.at(&Token::Star) {
-                            self.next();
-                            let v = self.parse_expr()?;
-                            items.push(Expr::Call {
-                                name: "__qantara_args_splat".to_string(),
-                                args: vec![v],
-                                kwargs: Vec::new(),
-                            });
+                        if let Some(st) = self.parse_star_splat_item()? {
+                            if matches!(&st, Expr::Call { name, .. } if name == "__qantara_dict_splat") {
+                                return Err("** cannot be used in a tuple literal".to_string());
+                            }
+                            items.push(st);
                         } else {
                             items.push(self.parse_expr()?);
                         }
@@ -1992,7 +2221,7 @@ impl Parser {
                     Ok(Expr::Tuple(items))
                 } else {
                     self.expect(&Token::RParen)?;
-                    Ok(first)
+                    Ok(items.remove(0))
                 }
             }
             Token::LBracket => {
@@ -2001,26 +2230,31 @@ impl Parser {
                     self.next();
                     return Ok(Expr::List(Vec::new()));
                 }
-                let first = self.parse_expr()?;
-                if self.at(&Token::KwFor) {
-                    let lc = self.parse_comp(first)?;
-                    self.expect(&Token::RBracket)?;
-                    return Ok(lc);
+                let mut items: Vec<Expr> = Vec::new();
+                if let Some(st) = self.parse_star_splat_item()? {
+                    if matches!(&st, Expr::Call { name, .. } if name == "__qantara_dict_splat") {
+                        return Err("** cannot be used in a list literal".to_string());
+                    }
+                    items.push(st);
+                } else {
+                    let first = self.parse_expr()?;
+                    if self.at(&Token::KwFor) {
+                        let lc = self.parse_comp(first)?;
+                        self.expect(&Token::RBracket)?;
+                        return Ok(lc);
+                    }
+                    items.push(first);
                 }
-                let mut items = vec![first];
                 while self.at(&Token::Comma) {
                     self.next();
                     if self.at(&Token::RBracket) {
                         break;
                     }
-                    if self.at(&Token::Star) {
-                        self.next();
-                        let v = self.parse_expr()?;
-                        items.push(Expr::Call {
-                            name: "__qantara_args_splat".to_string(),
-                            args: vec![v],
-                            kwargs: Vec::new(),
-                        });
+                    if let Some(st) = self.parse_star_splat_item()? {
+                        if matches!(&st, Expr::Call { name, .. } if name == "__qantara_dict_splat") {
+                            return Err("** cannot be used in a list literal".to_string());
+                        }
+                        items.push(st);
                     } else {
                         items.push(self.parse_expr()?);
                     }
@@ -2033,6 +2267,64 @@ impl Parser {
                 if self.at(&Token::RBrace) {
                     self.next();
                     return Ok(Expr::Dict(Vec::new()));
+                }
+                if self.at(&Token::Pow) {
+                    let mut pairs = Vec::new();
+                    loop {
+                        if self.at(&Token::Pow) {
+                            self.next();
+                            let v = self.parse_expr()?;
+                            pairs.push((
+                                Expr::Call {
+                                    name: "__qantara_dict_splat".to_string(),
+                                    args: vec![v],
+                                    kwargs: Vec::new(),
+                                },
+                                Expr::None,
+                            ));
+                        } else {
+                            let k = self.parse_expr()?;
+                            self.expect(&Token::Colon)?;
+                            let val = self.parse_expr()?;
+                            pairs.push((k, val));
+                        }
+                        if self.at(&Token::Comma) {
+                            self.next();
+                            if self.at(&Token::RBrace) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RBrace)?;
+                    return Ok(Expr::Dict(pairs));
+                }
+                if self.at(&Token::Star) {
+                    let mut items = Vec::new();
+                    loop {
+                        if self.at(&Token::Star) {
+                            self.next();
+                            let v = self.parse_expr()?;
+                            items.push(Expr::Call {
+                                name: "__qantara_args_splat".to_string(),
+                                args: vec![v],
+                                kwargs: Vec::new(),
+                            });
+                        } else {
+                            items.push(self.parse_expr()?);
+                        }
+                        if self.at(&Token::Comma) {
+                            self.next();
+                            if self.at(&Token::RBrace) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&Token::RBrace)?;
+                    return Ok(Expr::Set(items));
                 }
                 let first = self.parse_expr()?;
                 if self.at(&Token::Colon) {
@@ -2059,6 +2351,19 @@ impl Parser {
                         self.next();
                         if self.at(&Token::RBrace) {
                             break;
+                        }
+                        if self.at(&Token::Pow) {
+                            self.next();
+                            let v = self.parse_expr()?;
+                            pairs.push((
+                                Expr::Call {
+                                    name: "__qantara_dict_splat".to_string(),
+                                    args: vec![v],
+                                    kwargs: Vec::new(),
+                                },
+                                Expr::None,
+                            ));
+                            continue;
                         }
                         let k = self.parse_expr()?;
                         self.expect(&Token::Colon)?;
@@ -2087,7 +2392,17 @@ impl Parser {
                         if self.at(&Token::RBrace) {
                             break;
                         }
-                        items.push(self.parse_expr()?);
+                        if self.at(&Token::Star) {
+                            self.next();
+                            let v = self.parse_expr()?;
+                            items.push(Expr::Call {
+                                name: "__qantara_args_splat".to_string(),
+                                args: vec![v],
+                                kwargs: Vec::new(),
+                            });
+                        } else {
+                            items.push(self.parse_expr()?);
+                        }
                     }
                     self.expect(&Token::RBrace)?;
                     Ok(Expr::Set(items))
@@ -2366,5 +2681,44 @@ fn parser_pattern_has_capture(p: &Pattern) -> bool {
         Pattern::Seq(ps) => ps.iter().any(parser_pattern_has_capture),
         Pattern::Class { fields, .. } => fields.iter().any(|(_, q)| parser_pattern_has_capture(q)),
         _ => false,
+    }
+}
+
+
+fn extract_walrus(e: &mut Expr, out: &mut Vec<(String, Expr)>) {
+    match e {
+        Expr::Call { name, args, .. } if name == "__qantara_walrus" && args.len() == 2 => {
+            let n = match &args[0] {
+                Expr::Str(s) => s.clone(),
+                _ => return,
+            };
+            let mut v = args[1].clone();
+            extract_walrus(&mut v, out);
+            *e = Expr::Name(n.clone());
+            out.push((n, v));
+        }
+        Expr::BoolOp { l, r, .. } | Expr::Bin { l, r, .. } | Expr::Compare { l, r, .. } => {
+            extract_walrus(l, out);
+            extract_walrus(r, out);
+        }
+        Expr::Unary { e: inner, .. } => extract_walrus(inner, out),
+        Expr::Call { args, kwargs, .. } => {
+            for a in args.iter_mut() {
+                extract_walrus(a, out);
+            }
+            for (_, v) in kwargs.iter_mut() {
+                extract_walrus(v, out);
+            }
+        }
+        Expr::MethodCall { obj, args, kwargs, .. } => {
+            extract_walrus(obj, out);
+            for a in args.iter_mut() {
+                extract_walrus(a, out);
+            }
+            for (_, v) in kwargs.iter_mut() {
+                extract_walrus(v, out);
+            }
+        }
+        _ => {}
     }
 }

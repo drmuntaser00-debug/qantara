@@ -249,6 +249,7 @@ pub struct ClassInfo {
     pub field_inits: Vec<(String, Expr)>,
     pub own_methods: Vec<String>,
     pub consts: Vec<(String, Ty, Expr)>,
+    pub init_body: Option<Vec<Stmt>>,
 }
 
 pub struct ProgramInfo {
@@ -414,18 +415,25 @@ pub fn bind_call(
             let mut kt: Option<Ty> = None;
             for (_, v) in &kw_pairs {
                 let t = infer_ty(v, env, funcs, classes, modules)?;
-                match &kt {
-                    Some(prev) if *prev != t => {
+                kt = Some(match kt {
+                    None => t,
+                    Some(prev) if prev == t => prev,
+                    Some(prev) if is_prim_or_qval(&prev) && is_prim_or_qval(&t) => Ty::QVal,
+                    Some(prev) => {
                         return Err(format!(
                             "{}: **kwargs values must share one type, got {:?} and {:?}",
                             ctx, prev, t
                         ));
                     }
-                    _ => kt = Some(t),
-                }
+                });
             }
-            let kt = kt.unwrap_or_else(|| params[i].clone());
-            if kt != params[i] {
+            let mut kt = kt.unwrap_or_else(|| params[i].clone());
+            if params[i] == Ty::QVal && is_prim_or_qval(&kt) {
+                kt = Ty::QVal;
+            }
+            let compatible =
+                kt == params[i] || (params[i] == Ty::QVal && is_prim_or_qval(&kt));
+            if !compatible {
                 return Err(format!(
                     "{}: **kwargs values have type {:?}, expected {:?}",
                     ctx, kt, params[i]
