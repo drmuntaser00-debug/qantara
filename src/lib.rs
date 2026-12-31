@@ -23,6 +23,7 @@ pub mod repair;
 pub mod stdlib2;
 pub mod symtab;
 pub mod types;
+pub mod wasm;
 
 use std::path::{Path, PathBuf};
 use ast::Stmt;
@@ -116,6 +117,11 @@ pub fn convert_go(source: &str) -> Result<String, String> {
 /// Validate Go syntax only (lexer + parser); nothing is generated.
 pub fn check_go(source: &str) -> Result<(), String> {
     go::check(source)
+}
+
+/// Emit a standalone WebAssembly (WASI) module for the supported Python subset.
+pub fn emit_wasm(source: &str) -> Result<Vec<u8>, String> {
+    wasm::emit_wasm(source)
 }
 
 /// Validate syntax only (lexer + parser); nothing is generated.

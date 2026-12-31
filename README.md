@@ -650,3 +650,37 @@ func main() { fmt.Println(add(20, 22)) } // 42
 - تغطية أوسع لجزء Python في TheAlgorithms: 1608 ملف متحوّل بلا أخطاء/ستابس ملفّية، و101 روابط linked من 163، وcargo check بصفر أخطاء.
 - إصلاحات parser/lexer لـ`except A, B:` و`async` و`@` والفواصل في الشرائح المتعددة والـmatch المتقدم وf-string ذي الـtuple وأعداد i64 الكبيرة برسالة واضحة.
 - إصلاحات أنواع وتوليد: تحويلات int↔float، `**kwargs` كخريطة، ثوابت الموديول، `random.randrange`، `math.asin/...`، `sys.maxsize`، `in` على tuple، وإسناد الفهرس المتداخل.
+
+## backend مباشر: WASM (v0.45.0)
+
+`qantara emit-wasm <file.py> -o out.wasm` يبني ملف WebAssembly (WASI) مستقل مباشرة من شجرة Python المحلّلة — من غير مصدر Rust ولا rustc. ونفس الشيء من الأمر الرئيسي:
+
+```bash
+qantara emit-wasm fixtures_wasm/02_fib.py -o fib.wasm
+node scripts/wasm_run.js fib.wasm      # أو wasmtime fib.wasm
+qantara fixtures_wasm/01_arith.py --target wasm -o arith.wasm
+```
+
+الموديول بيصدّر `_start` (نقطة التشغيل) و`memory`، وبيستورد `wasi_snapshot_preview1.fd_write` للطباعة.
+
+**التمثيل**: كل القيم i64 موسومة — int بعمق 61 بت (`n << 3`، المدى ±2^60)، bool، None، float (مؤشر لـ f64)، str (مؤشر لـ [طول + بايتات])، list (مؤشر لـ [طول، سعة، بيانات])؛ مع bump allocator في الذاكرة الخطية ينمو بـ `memory.grow`.
+
+**المدعوم**:
+- حرفيات int/float/str/bool/None، المتغيرات والعوامات العلوية، الدوال والاستدعاء الذاتي (recursion).
+- الحساب: `+ - * / // % **` بدلالات بايثون (// و% نحو الأرضية، والقسمة على صفر trap)، والمقارنات، و`and/or/not` بقيمة الطرف مع short-circuit.
+- الجمل: if/elif/else، while، for range بخطوة، for على القوائم، break/continue، return.
+- الدوال المدمجة: `print()` (مسافات بين الوسائط وسطر جديد)، `str()`، `int()`، `float()`، `len()`، `abs()`، `bool()`.
+- نصوص: `+` و`==`/`<` ومقارنة و`len` وf-strings (بدون مواصفات تنسيق).
+- قوائم: حرفية، `append`، فهرسة (بالسالب)، إسناد عنصر، `len`، `for v in xs`، طباعة.
+- طباعة float مطابقة لـ `repr` في بايثون (أقصر تمثيل يعيد نفس الـf64: `0.1 + 0.2` → `0.30000000000000004`).
+
+**الحدود (كلها برسالة رفض واضحة)**:
+- Python فقط حاليًا؛ JS/TS/Go مرفوضة (`the WASM backend only supports Python for now`).
+- غير مدعوم بعد: import/المكتبات القياسية، الكلاسات، try/except، with، match، yield/generators، lambda، comprehensions، dict/tuple/set، الشرائح، مواصفات f-string (`{x:.2f}`)، الطرق غير `list.append`، الوسائط الافتراضية و`*args`/`**kwargs`، تعريف الدوال المتداخلة.
+- الأعداد خارج ±2^60 مرفوضة وقت الترجمة، والحساب يلتف عند التجاوز (مش bigint).
+- طباعة قائمة نصوص تحط علامات اقتباس مفردة زي بايثون (بدون هروب للاقتباس الداخلي).
+- القسمة على صفر trap (RuntimeError في WASM) مش استثناء قابل للصيد، ومفيش `input()`/ملفات/شبكة.
+
+**الاختبارات**: `tests/wasm.rs` يولّد `.wasm` لكل برنامج في `fixtures_wasm/` (9 fixtures: حساب، فيبوناتشي، حلقات، fizzbuzz، نصوص، منطق بولي، تنسيق طباعة، أعداد أولية، قوائم) ويشغّله بـ node عبر `scripts/wasm_run.js` ويقارن الناتج بسطر مع `python3`.
+
+**ما بعده**: backend لـ x86-64 asm ثم ARM64 asm مباشرة من نفس IR، وتوسيع تغطية WASM (نصوص أكثر، dicts، استثناءات).

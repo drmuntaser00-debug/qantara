@@ -1,3 +1,13 @@
+## v0.45.0 — backend مباشر: WASM (Python → .wasm بدون Rust) (2026-12-31)
+
+- **`qantara emit-wasm <file.py> -o out.wasm`** وأيضًا `qantara <file.py> --target wasm -o out.wasm`: backend جديد يبني ملف WebAssembly 1.0 مستقل مباشرة من شجرة Python المحلّلة — مفيش مصدر Rust ولا rustc في الطريق؛ الملف الثنائي متولّد بالكامل داخل قنطرة (std فقط): `src/wasm/asm.rs` (مجمّع ثنائي صغير للأقسام والتعليمات)، `src/wasm/compile.rs` (مولّد الشفرة)، `src/wasm/runtime.rs` (runtime مكتوب بلغة Python الفرعية الدنيا وبيتجمّع مع البرنامج في نفس الموديول).
+- **تمثيل القيم**: كل قيمة i64 موسوم — int (61 بت؛ `n << 3`)، bool، None، float (مؤشر لـ f64)، str (مؤشر لـ [طول u32 + بايتات])، list (مؤشر لـ [طول، سعة، بيانات]). الذاكرة الخطية فيها bump allocator بينمو بـ `memory.grow`، والحرفيات في data segments.
+- **المدعوم**: حرفيات int/float/str/bool/None، المتغيرات والعوامات العلوية، الدوال والاستدعاء الذاتي/المتكرر، `+ - * / // % **` بدلالات بايثون (// و% على الأرضية، والقسمة على صفر trap)، المقارنات، `and/or/not` بقيمة الطرف مع short-circuit، if/elif/else، while، for-range بخطوة، for على القوائم، break/continue، print() بمسافات وسطر جديد، str/int/float/len/abs/bool، f-strings بدون spec، قوائم (append/فهرسة سالبة/إسناد فهرس/len/تكرار/طباعة).
+- **طباعة float مطابقة لبايثون**: تحويل عشري دقيق (bignum بأساس 1e9) + اختيار أقصر تمثيل يعيد نفس الـf64 — يطابق `repr` (0.1+0.2 → 0.30000000000000004، 1/3، 2/7، 1e20، 1e-5، -0.0، 10.0).
+- **التشغيل**: الموديول بيصدّر `_start` و`memory` وبيستورد `wasi_snapshot_preview1.fd_write` للطباعة (مخزن إخراج 64KB).
+- **رفض واضح**: JS/TS/Go (Python فقط حاليًا)، import/المكتبات، الكلاسات، try/except، with، match، yield/generators، lambda، comprehensions، dict/tuple/set، الشرائح، مواصفات f-string، الطرق غير list.append، الوسائط الافتراضية/*args/**kwargs، الدوال المتداخلة، والأعداد خارج ±2^60.
+- **اختبارات**: `tests/wasm.rs` + `fixtures_wasm/` (9 برامج: حساب، فيبوناتشي، حلقات، fizzbuzz، نصوص، منطق بولي، تنسيق طباعة، أعداد أولية، قوائم) تتشغّل بـ node عبر `scripts/wasm_run.js` وتُقارن سطرًا بسطر بمخرج python3؛ + trap القسمة على صفر، + اختبارات CLI (`emit-wasm`، `--target wasm`، ورفض غير Python). README فيه قسم «backend مباشر: WASM».
+
 ## v0.44.0 — تغطية TheAlgorithms: صفر أخطاء تحويل، 108 روابط، وربط أعمق (2026-12-31)
 
 - **TheAlgorithms/Python**: التحويل `--lenient` بقى **1608 متحوّل، 0 خطأ/ستاب على مستوى الملفات، 105 متخطّى** (كان 1500 متحوّل و108 خطأ/stub)، والروابط **101 linked / 62 stub من 163** (كانت 76/55 من 131). `cargo check` على الكرت المولّد: **صفر أخطاء** (مع تحذيرات فقط).

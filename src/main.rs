@@ -25,6 +25,7 @@ fn print_help() {
     println!("    qantara verify <file>              compile with rustc and compare output with python3/node/go");
     println!("    qantara new <goal...> [-o <dir>]    generate a full Rust project from a goal description");
     println!("    qantara plan \"<goal>\" [--json]      show planner decisions without writing files");
+    println!("    qantara emit-wasm <file.py> [-o out.wasm]  compile a Python subset to a standalone WebAssembly (WASI) module");
     println!();
     println!("OPTIONS:");
     println!("    -o <file.rs>   write generated Rust to this file instead of stdout (a directory is not supported)");
@@ -44,6 +45,7 @@ fn print_help() {
     println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or QANTARA_CACHE)");
     println!("    --cache-stats  print cache hit/miss counts to stderr");
     println!("    --lang <py|js|ts|go> choose the source language (default: auto from the file extension)");
+    println!("    --target <rust|wasm>  output backend (default: rust; wasm = direct WebAssembly module, Python only)");
     println!("    -h, --help     show this help");
     println!("    -V, --version  show the version");
 }
@@ -299,6 +301,166 @@ fn run_verify_cli(args: &[String]) -> i32 {
     if compiled_ok && !match_failed && !explicit_fail { 0 } else { 1 }
 }
 
+
+fn default_wasm_out(path: &str) -> String {
+    if path == "-" {
+        "out.wasm".to_string()
+    } else {
+        Path::new(path).with_extension("wasm").display().to_string()
+    }
+}
+
+fn print_wasm_help() {
+    println!("qantara emit-wasm <file.py> [-o out.wasm]");
+    println!("Compile a Python subset directly into a standalone WebAssembly (WASI) module.");
+    println!();
+    println!("USAGE:");
+    println!("    qantara emit-wasm <file.py> [-o out.wasm]   emit a .wasm binary (Python only for now)");
+    println!("    qantara <file.py> --target wasm [-o out.wasm]   same thing from the main command");
+    println!("    qantara emit-wasm - -o out.wasm             read Python source from stdin");
+    println!();
+    println!("The module exports `_start` (run entry point) and `memory`, and imports");
+    println!("`wasi_snapshot_preview1.fd_write` for print(). Supported subset:");
+    println!("  int/float/str/bool/None literals, variables, functions (recursion),");
+    println!("  + - * / // % **, comparisons, and/or/not, if/elif/else, while,");
+    println!("  for-range, break/continue, print(), str()/int()/float()/len()/abs()/bool(),");
+    println!("  f-strings without format specs, lists (append/index/iteration/len).");
+    println!("Not supported yet (clear error): imports/stdlib, classes, try/except, with,");
+    println!("match, generators/lambda/comprehensions/dicts/tuples/sets, ints outside ±2^60.");
+    println!();
+    println!("OPTIONS:");
+    println!("    -o, --out <file>   output .wasm path (default: <input>.wasm)");
+    println!("    --lang <py>        source language (Python only for the WASM backend)");
+    println!("    -h, --help         show this help");
+}
+
+fn run_wasm_cli(args: &[String]) -> i32 {
+    let mut input: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut lang: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-h" || a == "--help" {
+            print_wasm_help();
+            return 0;
+        } else if a == "-o" || a == "--out" {
+            match args.get(i + 1) {
+                Some(v) => {
+                    out = Some(v.clone());
+                    i += 2;
+                }
+                None => {
+                    eprintln!("error: -o needs an output file");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            out = Some(v.to_string());
+            i += 1;
+        } else if a == "--lang" {
+            match args.get(i + 1) {
+                Some(v) => {
+                    lang = Some(v.clone());
+                    i += 2;
+                }
+                None => {
+                    eprintln!("error: --lang needs a language");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--lang=") {
+            lang = Some(v.to_string());
+            i += 1;
+        } else if a == "--target" {
+            match args.get(i + 1) {
+                Some(v) if v == "wasm" => {
+                    i += 2;
+                }
+                Some(v) => {
+                    eprintln!("error: emit-wasm only supports --target wasm (got '{}')", v);
+                    return 2;
+                }
+                None => {
+                    eprintln!("error: --target needs a value");
+                    return 2;
+                }
+            }
+        } else if a == "--target=wasm" {
+            i += 1;
+        } else if a.starts_with('-') && a != "-" {
+            eprintln!("error: unknown option '{}' for emit-wasm", a);
+            return 2;
+        } else if input.is_none() {
+            input = Some(a.clone());
+            i += 1;
+        } else {
+            eprintln!("error: unexpected argument '{}'", a);
+            return 2;
+        }
+    }
+    let path = match input {
+        Some(p) => p,
+        None => {
+            eprintln!("usage: qantara emit-wasm <file.py> -o out.wasm");
+            return 2;
+        }
+    };
+    let detected = match lang.as_deref() {
+        Some("py") | Some("python") => "py",
+        Some(other) => other,
+        None => {
+            if path != "-" && qantara::go::is_go_path(Path::new(&path)) {
+                "go"
+            } else if path != "-" && qantara::js::is_ts_path(Path::new(&path)) {
+                "ts"
+            } else if path != "-" && qantara::js::is_js_path(Path::new(&path)) {
+                "js"
+            } else {
+                "py"
+            }
+        }
+    };
+    if detected != "py" {
+        eprintln!(
+            "error: the WASM backend only supports Python for now ('{}' is not supported yet; direct JS/TS/Go WASM backends are planned)",
+            detected
+        );
+        return 2;
+    }
+    let src = if path == "-" {
+        let mut s = String::new();
+        if let Err(e) = io::stdin().read_to_string(&mut s) {
+            eprintln!("cannot read stdin: {}", e);
+            return 1;
+        }
+        s
+    } else {
+        match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot read {}: {}", path, e);
+                return 1;
+            }
+        }
+    };
+    match qantara::emit_wasm(&src) {
+        Ok(bytes) => {
+            let out = out.unwrap_or_else(|| default_wasm_out(&path));
+            if let Err(e) = fs::write(&out, &bytes) {
+                eprintln!("cannot write {}: {}", out, e);
+                return 1;
+            }
+            println!("wrote {} ({} bytes)", out, bytes.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() >= 2 && args[1] == "verify" {
@@ -311,6 +473,10 @@ fn main() {
     }
     if args.len() >= 2 && (args[1] == "build" || args[1] == "project") {
         let code = run_project_cli(&args[2..]);
+        process::exit(code);
+    }
+    if args.len() >= 2 && args[1] == "emit-wasm" {
+        let code = run_wasm_cli(&args[2..]);
         process::exit(code);
     }
     let mut input: Option<String> = None;
@@ -327,6 +493,7 @@ fn main() {
     let mut optimize = true;
     let mut lenient = false;
     let mut lang_opt: Option<String> = None;
+    let mut target = String::from("rust");
     let mut repair_cmd: Option<String> = env::var("QANTARA_REPAIR_CMD")
         .ok()
         .map(|v| v.trim().to_string())
@@ -435,6 +602,21 @@ fn main() {
                     process::exit(2);
                 }
             },
+            "--target" => match next {
+                Some(v) => {
+                    if v == "rust" || v == "wasm" {
+                        target = v;
+                        i += 2;
+                    } else {
+                        eprintln!("error: unknown target '{}' (use rust or wasm)", v);
+                        process::exit(2);
+                    }
+                }
+                None => {
+                    eprintln!("error: --target needs 'rust' or 'wasm'");
+                    process::exit(2);
+                }
+            },
             "--lang" => match next {
                 Some(v) => {
                     lang_opt = Some(v);
@@ -530,6 +712,14 @@ fn main() {
                 } else if let Some(v) = other.strip_prefix("--cache-dir=") {
                     cache_dir = Some(PathBuf::from(v));
                     i += 1;
+                } else if let Some(v) = other.strip_prefix("--target=") {
+                    if v == "rust" || v == "wasm" {
+                        target = v.to_string();
+                        i += 1;
+                    } else {
+                        eprintln!("error: unknown target '{}' (use rust or wasm)", v);
+                        process::exit(2);
+                    }
                 } else if let Some(v) = other.strip_prefix("--lang=") {
                     lang_opt = Some(v.to_string());
                     i += 1;
@@ -617,6 +807,30 @@ fn main() {
     } else {
         path.clone()
     };
+    if target == "wasm" {
+        if lang != "py" {
+            eprintln!(
+                "error: --target wasm only supports Python for now ('{}' is not supported yet)",
+                lang
+            );
+            process::exit(2);
+        }
+        match qantara::emit_wasm(&src) {
+            Ok(bytes) => {
+                let out = out_path.unwrap_or_else(|| default_wasm_out(&path));
+                if let Err(e) = fs::write(&out, &bytes) {
+                    eprintln!("cannot write {}: {}", out, e);
+                    process::exit(1);
+                }
+                println!("wrote {} ({} bytes)", out, bytes.len());
+                return;
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
+        }
+    }
     let mut opts = Options::new();
     if let Some(n) = jobs {
         opts.jobs = n;

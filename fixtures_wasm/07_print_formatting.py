@@ -1,0 +1,7 @@
+print(1, 2, 3)
+print("a", "b")
+print(3.0, 2.5, 100.0, 0.001, 1e20, 1e-5)
+print(0.1 + 0.2, 1 / 3, 2 / 7, 123.456)
+print(True, False, None)
+print(-0.0, -2.5, -42)
+print("plain", "text")
