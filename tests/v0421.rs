@@ -73,18 +73,17 @@ fn keyword_members_stderr_and_recursion_compile_and_run() {
     let dir = temp_dir("members");
     let proj = dir.join("proj");
     let out = dir.join("out");
-    // Entry files (main.py / app.py / cli.py) so project mode runs them.
     write(
-        &proj.join("main.py"),
-        "class match:\n    def __init__(self, fn, pub):\n        self.fn = fn\n        self.pub = pub\n        self.type = fn + pub\n        self.mod = 1\n        self.move = 2\n        self.ref = 4\n        self.where = 5\n\n    def loop(self, mov):\n        return self.fn + self.pub + self.type + mov\n\n\nm = match(2, 3)\nprint(m.loop(4))\n",
+        &proj.join("nodes.py"),
+        "class match:\n    def __init__(self, fn, pub):\n        self.fn = fn\n        self.pub = pub\n        self.type = fn + pub\n        self.mod = 1\n        self.move = 2\n        self.ref = 4\n        self.where = 5\n\n    def loop(self, mov):\n        return self.fn + self.pub + self.type + mov\n\n\ndef main():\n    m = match(2, 3)\n    print(m.loop(4))\n\n\nif __name__ == \"__main__\":\n    main()\n",
     );
     write(
-        &proj.join("app.py"),
-        "def fact(n: int) -> int:\n    return 1 if n in {0, 1} else n * fact(n - 1)\n\n\nprint(fact(5))\n",
+        &proj.join("rec.py"),
+        "def fact(n: int) -> int:\n    return 1 if n in {0, 1} else n * fact(n - 1)\n\n\ndef main():\n    print(fact(5))\n\n\nif __name__ == \"__main__\":\n    main()\n",
     );
     write(
-        &proj.join("cli.py"),
-        "import sys\n\n\nclass Parser:\n    def print_usage(self, file):\n        pass\n\n    def error(self, message):\n        self.print_usage(sys.stderr)\n\n\np = Parser()\np.error(\"bad\")\nprint(\"ok\")\n",
+        &proj.join("err.py"),
+        "import sys\n\n\nclass Parser:\n    def print_usage(self, file):\n        pass\n\n    def error(self, message):\n        self.print_usage(sys.stderr)\n\n\ndef main():\n    p = Parser()\n    p.error(\"bad\")\n    print(\"ok\")\n\n\nif __name__ == \"__main__\":\n    main()\n",
     );
     let res = Command::new(bin())
         .arg("build")
@@ -102,28 +101,45 @@ fn keyword_members_stderr_and_recursion_compile_and_run() {
     );
     let read = |rel: &str| fs::read_to_string(out.join(rel)).unwrap_or_default();
     let main_rs = read("src/main.rs");
-    let py_main = read("src/py/main.rs");
-    let py_app = read("src/py/app.rs");
-    let py_cli = read("src/py/cli.rs");
-    assert!(!main_rs.contains("NotImplementedError"), "main has stubs");
-    for (name, text) in [("main", &py_main), ("app", &py_app), ("cli", &py_cli)] {
+    let report = read("report.json");
+    let py_nodes = read("src/py/nodes.rs");
+    let py_rec = read("src/py/rec.rs");
+    let py_err = read("src/py/err.rs");
+    let ctx = format!("\n--- main.rs ---\n{}\n--- report.json ---\n{}", main_rs, report);
+    assert!(
+        !main_rs.contains("NotImplementedError"),
+        "main has stubs{}",
+        ctx
+    );
+    for (name, text) in [("nodes", &py_nodes), ("rec", &py_rec), ("err", &py_err)] {
         assert!(
             !text.contains("NotImplementedError"),
-            "{} has a stub:\n{}",
+            "{} has a stub:\n{}{}",
             name,
-            text
+            text,
+            ctx
         );
     }
     assert!(
-        py_main.contains("r#fn"),
+        py_nodes.contains("r#fn"),
         "struct field not escaped:\n{}",
-        py_main
+        py_nodes
     );
-    assert!(py_cli.contains("QStderr"), "missing QStderr value/type");
+    assert!(py_err.contains("QStderr"), "missing QStderr value/type");
     if let Some(stdout) = build_and_run(&out, "proj") {
-        assert!(stdout.contains("14"), "unexpected stdout: {:?}", stdout);
-        assert!(stdout.contains("120"), "unexpected stdout: {:?}", stdout);
-        assert!(stdout.contains("ok"), "unexpected stdout: {:?}", stdout);
+        assert!(stdout.contains("14"), "unexpected stdout: {:?}{}", stdout, ctx);
+        assert!(
+            stdout.contains("120"),
+            "unexpected stdout: {:?}{}",
+            stdout,
+            ctx
+        );
+        assert!(
+            stdout.contains("ok"),
+            "unexpected stdout: {:?}{}",
+            stdout,
+            ctx
+        );
     }
     let _ = fs::remove_dir_all(&dir);
 }
