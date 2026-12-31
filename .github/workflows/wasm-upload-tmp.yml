@@ -24,6 +24,7 @@ jobs:
           5ad9f56683a5742822f28fcd8df27a74991cabd6a3fa9660d7b4c2094fca8b6a  c3
           26d0925e88d0b7e9cc6a5ca96953950e1898961e37a81553c1394bf50401c922  c4
           EOS
+          sed -i 's/^ *//' sums.txt
           sha256sum -c sums.txt
           cat c0 c1 c2 c3 c4 | tr -d '\n' > /tmp/p.b64
           cd "$GITHUB_WORKSPACE"
