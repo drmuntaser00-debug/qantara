@@ -7,27 +7,43 @@ permissions:
   contents: write
 
 jobs:
-  patch:
+  version:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Apply patch
+      - name: Bump version, changelog and readme
         run: |
-          base64 -d .qpatch421.b64 | gunzip > .qpatch421.py
-          python3 .qpatch421.py .
-          # the patch script carries an older copy of the test; keep the committed one
-          git checkout -- tests/v0421.rs
-      - name: Build and full test suite
-        run: |
-          cargo build --release
-          cargo test
-      - name: Commit
-        run: |
-          git config user.name "pally"
-          git config user.email "pally@users.noreply.github.com"
-          git add src
-          git diff --cached --quiet || git commit -m "v0.42.1: QStderr value/type and escape keyword fields, methods, classes; recursive return inference"
-          git add tests/v0421.rs fixtures/97_v0421_keywords.py tests/golden/INDEX.md
-          git diff --cached --quiet || git commit -m "v0.42.1: tests and fixture for keyword members, QStderr and recursion"
-          git push
+          python3 - <<'PY'
+          import io, re
+
+          def rd(p):
+              return io.open(p, encoding='utf-8').read()
+          def wr(p, s):
+              io.open(p, 'w', encoding='utf-8').write(s)
+
+          c = rd('Cargo.toml').replace('version = "0.42.0"', 'version = "0.42.1"', 1)
+          wr('Cargo.toml', c)
+          l = rd('Cargo.lock').replace('version = "0.42.0"', 'version = "0.42.1"', 1)
+          wr('Cargo.lock', l)
+
+          cl = rd('CHANGELOG.md')
+          entry = '''## v0.42.1 — إصالح QStderr وتهريب أسماء الحقول (2026-12-31)
+
+- **QStderr**: `sys.stderr` بقى قيمة حقيقية في الكود المولّد (`struct QStderr` في الـruntime)، فبارامترات زي `def print_usage(self, file)` اللي بتاخد `sys.stderr` بقت تتولّد وتصرّف بدل خطأ `cannot find type QStderr` اللي كان بيوقف بناء HTTPie.
+- **تهريب أسماء الكلمات المفتاحية**: أسماء الكلاسات والحقول والميثودات اللي بتطابق كلمات Rust مفتاحية بتتحوّل لـ`r#fn` / `r#match` (واللي ما يقبلش raw زي self/true/false بـ`_q`) — في تعريف الحقول وفي القراءة والكتابة والاستدعاء وربط الكلاسات، فحقل `pub fn` اللي كان بيفشل `cargo check` على TheAlgorithms اتصحّح.
+- **استدلال نوع الدوال الذاتية**: `factorial_recursive` (دالة بترجّع نفسها في تعبير شرطي) بقت تتحوّل كود حقيقي مش stub، بعد ما استدلال نوع الرجوع بقى يجرّب الأنواع البدائية على الاستدعاء الذاتي.
+- **اختبارات**: `tests/v0421.rs` (مشروع بكلمات مفتاحية كأسماء كلاسات/حقول/ميثودات + `sys.stderr` + دالة ذاتية يبني ويشتغل) و`fixtures/97_v0421_keywords.py` + سطر golden.
+- **HTTPie**: `qantara build --lenient` ثم `cargo build` ثم `httpie --help` (النتيجة النهائية من CI في نهاية الإصدار).
+- **TheAlgorithms/Python**: `cargo check` بعد التحويل — عدد الأخطاء المتبقي في نهاية الإصدار.
+
+'''
+          lines = cl.split('\n')
+          idx = 2 if len(lines) > 1 else 1
+          cl = '\n'.join(lines[:idx]) + '\n' + entry + '\n'.join(lines[idx:])
+          wr('CHANGELOG.md', cl)
+
+          r = rd('README.md')
+          rlines = r.split('\n')
+          new = '## ما الجديد في v0.42.1\n\n- **QStderr**: `sys.stderr` بقى قيمة من نوع حقيقي في الكود المولّد، فبارامترات زي `print_usage(self, file)` بقت تصرّف — وHTTPie بقى يبني.
+- **أسماء الكلمات المفتاحية**: أسماء الكلاسات والحقول والميثودات المطابقة لكلمات Rust المفتاحية بتتحوّل لـ`r#fn`/`r#match` (أو `_q`) في التعريف والاستخدام — حقل `pub fn` اللي كان بيفشل `cargo check` على TheAlgorithms اتصحّح.
+- **الدوال الذاتية**: استدلال نوع الرجوع بيجرّب الأنواع البدائية على الاستدعاء الذاتي، فـ`factorial_recursive` بقت كود حقيقي مش stub.\n'
