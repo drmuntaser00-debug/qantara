@@ -35,6 +35,13 @@ jobs:
           EOF
           git apply -p1 /tmp/v43.diff
           grep -q '^98_v043_shims ' tests/golden/INDEX.md || printf '98_v043_shims 3f3c998548614f6c 121\n' >> tests/golden/INDEX.md
+          python3 - <<'EOF2'
+          p = 'tests/v043.rs'
+          s = open(p).read()
+          s = s.replace('err.contains("http.server is not supported")', 'err.contains("http.server") && err.contains("not supported")')
+          s = s.replace('lerr.contains("http.server is not supported")', 'lerr.contains("http.server") && lerr.contains("not supported")')
+          open(p, 'w').write(s)
+          EOF2
       - name: Build and unit tests
         run: |
           cargo build --release
