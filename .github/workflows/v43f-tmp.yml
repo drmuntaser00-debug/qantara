@@ -34,10 +34,12 @@ jobs:
           print('chunks OK, diff bytes', len(d))
           EOF
           git apply -p1 /tmp/v43.diff
+          grep -q '^98_v043_shims ' tests/golden/INDEX.md || printf '98_v043_shims 3f3c998548614f6c 121\n' >> tests/golden/INDEX.md
       - name: Build and unit tests
         run: |
           cargo build --release
           cargo test --test v043
+          cargo test --test fixtures 98_v043_shims
       - name: Runtime shim test (sqlite3 + urllib.request + verify --call)
         run: |
           mkdir -p /tmp/qt/www
@@ -94,8 +96,8 @@ jobs:
         run: |
           git config user.name "qantara-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add -A src
-          git commit -m "v0.43: stdlib shims (urllib.parse, urllib.request, sqlite3, threading), http.server refusal, verify --call/--args"
+          git add -A src tests fixtures
+          git commit -m "v0.43: stdlib shims (urllib.parse, urllib.request, sqlite3, threading), http.server refusal, verify --call/--args, golden fixture"
           git rm -r tmp_patch2 .github/workflows/v43f-tmp.yml
           git commit -m "remove temp patch files"
           git push origin HEAD:main
