@@ -1,0 +1,32 @@
+name: v43patch2-tmp
+on: workflow_dispatch
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Apply patch
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/drmuntaser00-debug/qantara/main/.github/workflows/v43patch-tmp.yml -o /tmp/w.yml
+          python3 - <<'EOF'
+          import re,base64,gzip
+          t=open('/tmp/w.yml').read()
+          b=re.search(r"echo '([A-Za-z0-9+/=]+)' \| base64", t).group(1)
+          d=gzip.decompress(base64.b64decode(b)).decode()
+          d=d.replace("\ns=open(p).read()", "\np='src/project_links.rs'\ns=open(p).read()")
+          open('/tmp/p.py','w').write(d)
+          EOF
+          python3 /tmp/p.py
+      - name: Commit
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add src/parser.rs src/project_links.rs
+          git commit -m "parser: inline bodies and PEP 695 type params; project_links: package/namespace/unique-stem resolution"
+          git rm .github/workflows/v43patch-tmp.yml .github/workflows/v43patch2-tmp.yml
+          git commit -m "remove temp patch workflows"
+          git push origin HEAD:main
