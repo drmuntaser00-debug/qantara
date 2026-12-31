@@ -41,6 +41,17 @@ jobs:
           s = s.replace('err.contains("http.server is not supported")', 'err.contains("http.server") && err.contains("not supported")')
           s = s.replace('lerr.contains("http.server is not supported")', 'lerr.contains("http.server") && lerr.contains("not supported")')
           open(p, 'w').write(s)
+          p = 'src/codegen/runtime2.rs'
+          s = open(p).read()
+          s = s.replace('"QCsvWriterD", "QCsvDictWriterD", "QStringIO", "QStat",', '"QCsvWriterD", "QCsvDictWriterD", "QStringIO", "QStat", "__qurlopen", "QUrlResp",')
+          open(p, 'w').write(s)
+          p = 'src/codegen/runtime3.rs'
+          s = open(p).read()
+          old = 'let mut stmt = conn.borrow().conn.prepare(sql).unwrap_or_else(|e| __qraise("OperationalError", format!("{}", e)));'
+          new = 'let __qconn_ref = conn.clone();\n    let __qconn_borrow = __qconn_ref.borrow();\n    let mut stmt = __qconn_borrow.conn.prepare(sql).unwrap_or_else(|e| __qraise("OperationalError", format!("{}", e)));'
+          assert old in s
+          s = s.replace(old, new, 1)
+          open(p, 'w').write(s)
           EOF2
       - name: Build and unit tests
         run: |
