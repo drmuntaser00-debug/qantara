@@ -379,9 +379,16 @@ pub fn infer_ty(
                 } else if matches!(&**l, Expr::None) {
                     r
                 } else {
-                    return Err(
-                        "'is' / 'is not' is only supported against None in this subset".to_string(),
-                    );
+                    let lt = infer_ty(l, env, funcs, classes, modules)?;
+                    let rt = infer_ty(r, env, funcs, classes, modules)?;
+                    let prim = |t: &Ty| is_prim_or_qval(t);
+                    if !(prim(&lt) && prim(&rt) && (lt == rt || lt == Ty::QVal || rt == Ty::QVal)) {
+                        return Err(
+                            "'is' / 'is not' is only supported on int, float, str, bool or None in this subset"
+                                .to_string(),
+                        );
+                    }
+                    return Ok(Ty::Bool);
                 };
                 let t = infer_ty(other, env, funcs, classes, modules)?;
                 if t == Ty::Unit {

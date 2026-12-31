@@ -7,22 +7,23 @@ pub struct Parser {
     cols: Vec<usize>,
     pos: usize,
     pub lenient: bool,
+    pub quiet: bool,
     gensym: usize,
 }
 
 impl Parser {
     pub fn new(toks: Vec<Token>) -> Self {
         let n = toks.len();
-        Parser { toks, lines: vec![0; n], cols: vec![0; n], pos: 0, lenient: false, gensym: 0 }
+        Parser { toks, lines: vec![0; n], cols: vec![0; n], pos: 0, lenient: false, gensym: 0 , quiet: false }
     }
 
     pub fn with_lines(toks: Vec<Token>, lines: Vec<usize>) -> Self {
         let n = toks.len();
-        Parser { toks, lines, cols: vec![0; n], pos: 0, lenient: false, gensym: 0 }
+        Parser { toks, lines, cols: vec![0; n], pos: 0, lenient: false, gensym: 0 , quiet: false }
     }
 
     pub fn with_spans(toks: Vec<Token>, lines: Vec<usize>, cols: Vec<usize>) -> Self {
-        Parser { toks, lines, cols, pos: 0, lenient: false, gensym: 0 }
+        Parser { toks, lines, cols, pos: 0, lenient: false, gensym: 0 , quiet: false }
     }
 
     pub fn parse_module(&mut self) -> Result<Vec<Stmt>, String> {
@@ -642,11 +643,13 @@ impl Parser {
                         if self.at(&Token::Newline) {
                             self.next();
                         }
-                        eprintln!(
-                            "line {}: warning[E010]: decorator @{} ignored in lenient mode",
-                            self.cur_line(),
-                            dec
-                        );
+                        if !self.quiet {
+                            eprintln!(
+                                "line {}: warning[E010]: decorator @{} ignored in lenient mode",
+                                self.cur_line(),
+                                dec
+                            );
+                        }
                         let inner = self.parse_stmt_inner()?;
                         return match inner {
                             Stmt::FuncDef { .. } | Stmt::ClassDef { .. } => Ok(inner),

@@ -1619,13 +1619,19 @@ impl Gen {
     pub(crate) fn gen_compare(&mut self, op: CmpOp, l: &Expr, r: &Expr) -> Result<String, String> {
         match op {
             CmpOp::Is | CmpOp::IsNot => {
-                let other = if matches!(r, Expr::None) {
-                    l
-                } else if matches!(l, Expr::None) {
-                    r
-                } else {
-                    return Err("'is' / 'is not' is only supported against None".to_string());
-                };
+                if !matches!(r, Expr::None) && !matches!(l, Expr::None) {
+                    let lt = self.expr_ty(l)?;
+                    let rt = self.expr_ty(r)?;
+                    let a = self.gen_expr(l)?;
+                    let b = self.gen_expr(r)?;
+                    let eq = if lt == Ty::QVal || rt == Ty::QVal {
+                        format!("__qval_eq({}, {})", self.qval_ref(&lt, &a), self.qval_ref(&rt, &b))
+                    } else {
+                        format!("(({}) == ({}))", a, b)
+                    };
+                    return Ok(if op == CmpOp::IsNot { format!("(!{})", eq) } else { eq });
+                }
+                let other = if matches!(r, Expr::None) { l } else { r };
                 let code = self.gen_expr(other)?;
                 let base = format!("__qis_none(&({}))", code);
                 if op == CmpOp::IsNot {

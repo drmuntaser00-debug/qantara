@@ -2223,14 +2223,22 @@ pub fn parse_annot_ty(annot: &str, class_names: &[String]) -> Option<Ty> {
     if a.is_empty() {
         return None;
     }
+    for pfx in ["MutableSequence[", "Sequence[", "Iterable[", "Collection[", "list[", "List["] {
+        if let Some(inner) = a.strip_prefix(pfx) {
+            if let Some(x) = inner.strip_suffix(']') {
+                let t = parse_annot_ty(x, class_names).unwrap_or(Ty::QVal);
+                return Some(Ty::List(Box::new(t)));
+            }
+        }
+    }
     if let Some(inner) = a.strip_prefix("list[").or_else(|| a.strip_prefix("List[")) {
         if let Some(x) = inner.strip_suffix(']') {
             let t = parse_annot_ty(x, class_names).unwrap_or(Ty::QVal);
             return Some(Ty::List(Box::new(t)));
         }
     }
-    if a == "list" || a == "List" {
-        return None;
+    if a == "list" || a == "List" || a == "MutableSequence" || a == "Sequence" || a == "Iterable" {
+        return Some(Ty::List(Box::new(Ty::QVal)));
     }
     if let Some(inner) = a.strip_prefix("set[").or_else(|| a.strip_prefix("Set[")) {
         if let Some(x) = inner.strip_suffix(']') {

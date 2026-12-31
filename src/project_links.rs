@@ -138,6 +138,8 @@ fn parse_py_ast(src: &str) -> Option<Vec<Stmt>> {
     };
     let (toks, lines) = crate::lexer::tokenize_with_lines(&clean).ok()?;
     let mut p = crate::parser::Parser::with_lines(toks, lines);
+    p.lenient = true;
+    p.quiet = true;
     p.parse_module().ok()
 }
 
@@ -1265,6 +1267,7 @@ fn extract_class_source(source: &str, cname: &str) -> Option<String> {
         if line.len() - t.len() == 0 {
             if t.starts_with(&format!("class {}(", cname))
                 || t.starts_with(&format!("class {}:", cname))
+                || t.starts_with(&format!("class {}[", cname))
             {
                 idx = Some(i);
                 break;
@@ -1815,7 +1818,7 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                             let is_pkg = target.rel.ends_with("__init__.py");
                             for (n, al) in names {
                                 let local = al.clone().unwrap_or_else(|| n.clone());
-                                if is_pkg && local == *n {
+                                if is_pkg {
                                     let sub_name = format!("{}.{}", tname, n);
                                     if let Some(sub) = mods.get(&sub_name) {
                                         if !plan.deps.contains(&sub.full) {
