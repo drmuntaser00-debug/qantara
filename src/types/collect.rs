@@ -132,6 +132,9 @@ pub(crate) fn collect_pattern_captures(
             }
             _ => {}
         },
+        Pattern::TypeCapture { inner, .. } => {
+            collect_pattern_captures(inner, t, classes, env);
+        }
         Pattern::Class { name, fields } => {
             if let Ty::Class(cname) = t {
                 if let Some(info) = classes.get(cname).or_else(|| classes.get(name)) {
@@ -1149,6 +1152,31 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
         }
     }
 
+    // 1b. Module-level simple literal constants
+    let mut top_consts: HashMap<String, Ty> = HashMap::new();
+    for s in stmts {
+        match s {
+            Stmt::Assign { name, value } | Stmt::AnnAssign { name, default: Some(value), .. } => {
+                let t = match value {
+                    Expr::Int(_) => Some(Ty::Int),
+                    Expr::Float(_) => Some(Ty::Float),
+                    Expr::Str(_) => Some(Ty::Str),
+                    Expr::Bool(_) => Some(Ty::Bool),
+                    Expr::Unary { op: crate::ast::UnOp::Neg, e } => match &**e {
+                        Expr::Int(_) => Some(Ty::Int),
+                        Expr::Float(_) => Some(Ty::Float),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(t) = t {
+                    top_consts.insert(name.clone(), t);
+                }
+            }
+            _ => {}
+        }
+    }
+
     // 2. Raw function defs and class defs
     let mut raw_funcs: Vec<(String, Vec<Param>, Vec<Stmt>)> = Vec::new();
     let mut raw_classes: Vec<(String, Option<String>, Vec<Stmt>, bool)> = Vec::new();
@@ -1204,9 +1232,13 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
             static_methods: Vec::new(),
             consts: Vec::new(),
         };
+        let has_manual_init = body.iter().any(|st| matches!(st, Stmt::FuncDef { name, .. } if name == "__init__"));
         for st in body {
             match st {
                 Stmt::FuncDef { name, params, body, is_static, is_property, is_lru_cache } => {
+                    if name == "__new__" && lenient {
+                        continue;
+                    }
                     if *is_lru_cache {
                         return Err(format!(
                             "class '{}': @lru_cache is only supported on top-level functions (found on '{}')",
@@ -1286,7 +1318,14 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                                 || name == "__mul__"
                                 || name == "__iter__"
                                 || name == "__next__"
-                                || name == "__bool__";
+                                || name == "__bool__"
+                                || name == "__neg__"
+                                || name == "__truediv__"
+                                || name == "__delitem__"
+                                || name == "__floordiv__"
+                                || name == "__mod__"
+                                || name == "__pow__"
+                                || name == "__matmul__";
                             if !allowed {
                                 return Err(format!(
                                     "class '{}': special method '{}' is not supported (supported: __init__, __str__, __repr__, __eq__)",
@@ -1394,6 +1433,9 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                         continue;
                     }
                     let _ = annotation_ty(annot);
+                    if *is_dc && has_manual_init {
+                        continue;
+                    }
                     if rc.init_own {
                         return Err(format!(
                             "class '{}': @dataclass cannot combine automatic fields with a manual __init__",
@@ -1414,13 +1456,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 }
             }
         }
-        if *is_dc {
-            if rc.init_own {
-                return Err(format!(
-                    "class '{}': @dataclass cannot be combined with a manual __init__",
-                    cname
-                ));
-            }
+        if *is_dc && !rc.init_own {
             rc.init_own = true;
         }
         parsed.insert(cname.clone(), rc);
@@ -1698,13 +1734,17 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                     .get(i)
                     .and_then(|a| a.as_ref())
                     .and_then(|a| parse_annot_ty(a, class_names));
-                let flag = ann_ty.is_some();
+                let has_annot = m.param_annots.get(i).and_then(|a| a.as_ref()).is_some();
+                let unknown_annot = has_annot && ann_ty.is_none();
+                let flag = ann_ty.is_some() || unknown_annot;
                 let t = if Some(i) == m.vararg {
-                    ann_ty.unwrap_or(Ty::Int)
+                    ann_ty.unwrap_or(Ty::QVal)
                 } else if Some(i) == m.varkw {
-                    ann_ty.unwrap_or(Ty::Str)
+                    ann_ty.unwrap_or(Ty::QVal)
                 } else if let Some(t) = ann_ty {
                     t
+                } else if unknown_annot {
+                    Ty::QVal
                 } else if let Some(Some(d)) = m.defaults.get(i) {
                     def_val_ty(d)
                 } else {
@@ -1736,13 +1776,17 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                     .get(i)
                     .and_then(|a| a.as_ref())
                     .and_then(|a| parse_annot_ty(a, class_names));
-                let flag = ann_ty.is_some();
+                let has_annot = m.param_annots.get(i).and_then(|a| a.as_ref()).is_some();
+                let unknown_annot = has_annot && ann_ty.is_none();
+                let flag = ann_ty.is_some() || unknown_annot;
                 let t = if Some(i) == m.vararg {
-                    ann_ty.unwrap_or(Ty::Int)
+                    ann_ty.unwrap_or(Ty::QVal)
                 } else if Some(i) == m.varkw {
-                    ann_ty.unwrap_or(Ty::Str)
+                    ann_ty.unwrap_or(Ty::QVal)
                 } else if let Some(t) = ann_ty {
                     t
+                } else if unknown_annot {
+                    Ty::QVal
                 } else if let Some(Some(d)) = m.defaults.get(i) {
                     def_val_ty(d)
                 } else {
@@ -1777,13 +1821,17 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 .get(i)
                 .and_then(|a| a.as_ref())
                 .and_then(|a| parse_annot_ty(a, class_names));
-            let flag = ann_ty.is_some();
+            let has_annot = raw.init_annots.get(i).and_then(|a| a.as_ref()).is_some();
+            let unknown_annot = has_annot && ann_ty.is_none();
+            let flag = ann_ty.is_some() || unknown_annot;
             if Some(i) == init_vararg {
-                init_args.push(ann_ty.unwrap_or(Ty::Int));
+                init_args.push(ann_ty.unwrap_or(Ty::QVal));
             } else if Some(i) == init_varkw {
-                init_args.push(ann_ty.unwrap_or(Ty::Str));
+                init_args.push(ann_ty.unwrap_or(Ty::QVal));
             } else if let Some(t) = ann_ty {
                 init_args.push(t);
+            } else if unknown_annot {
+                init_args.push(Ty::QVal);
             } else if let Some(Some(d)) = init_defaults.get(i) {
                 init_args.push(def_val_ty(d));
             } else {
@@ -1869,16 +1917,24 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 .annot
                 .as_ref()
                 .and_then(|a| parse_annot_ty(a, &class_names));
+            let unknown_annot = p.annot.is_some() && annot_ty.is_none();
             if p.varkw {
-                ptypes.push(annot_ty.unwrap_or(Ty::Str));
+                ptypes.push(annot_ty.unwrap_or(Ty::QVal));
                 defaults.push(None);
             } else if p.vararg {
-                ptypes.push(annot_ty.unwrap_or(Ty::Int));
+                ptypes.push(annot_ty.unwrap_or(Ty::QVal));
                 defaults.push(None);
             } else if let Some(d) = &p.default {
                 let dv = def_val_of(d)?;
-                ptypes.push(annot_ty.unwrap_or_else(|| def_val_ty(&dv)));
+                if unknown_annot {
+                    ptypes.push(Ty::QVal);
+                } else {
+                    ptypes.push(annot_ty.unwrap_or_else(|| def_val_ty(&dv)));
+                }
                 defaults.push(Some(dv));
+            } else if unknown_annot {
+                ptypes.push(Ty::QVal);
+                defaults.push(None);
             } else {
                 ptypes.push(annot_ty.unwrap_or(Ty::Int));
                 defaults.push(None);
@@ -1970,7 +2026,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 }
             }
             sig.params = ptypes.clone();
-            let mut env: HashMap<String, Ty> = HashMap::new();
+            let mut env: HashMap<String, Ty> = top_consts.clone();
             for (i, p) in params.iter().enumerate() {
                 if i >= ptypes.len() {
                     break;
@@ -2219,10 +2275,63 @@ pub fn annotation_ty(annot: &str) -> Result<Ty, String> {
 }
 
 pub fn parse_annot_ty(annot: &str, class_names: &[String]) -> Option<Ty> {
-    let a = annot.trim();
-    if a.is_empty() {
+    let a0 = annot.trim();
+    if a0.is_empty() {
         return None;
     }
+    // Top-level union: A | B (also Optional[A]); pick the first usable non-None type.
+    {
+        let mut depth = 0i32;
+        let mut parts: Vec<&str> = Vec::new();
+        let mut start = 0usize;
+        let bytes = a0.as_bytes();
+        let mut i = 0usize;
+        while i < a0.len() {
+            let c = a0[i..].chars().next().unwrap();
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth -= 1,
+                '|' if depth == 0 => {
+                    parts.push(&a0[start..i]);
+                    start = i + c.len_utf8();
+                }
+                _ => {}
+            }
+            i += c.len_utf8();
+        }
+        let _ = bytes;
+        parts.push(&a0[start..]);
+        if parts.len() > 1 {
+            let mut parsed: Vec<Ty> = Vec::new();
+            for p in parts.iter().map(|x| x.trim()) {
+                if p == "None" || p.is_empty() {
+                    continue;
+                }
+                if let Some(t) = parse_annot_ty(p, class_names) {
+                    parsed.push(t);
+                }
+            }
+            if parsed.is_empty() {
+                return None;
+            }
+            let has_float = parsed.iter().any(|t| *t == Ty::Float);
+            let all_num = parsed.iter().all(|t| matches!(t, Ty::Int | Ty::Float | Ty::Bool));
+            if all_num && has_float {
+                return Some(Ty::Float);
+            }
+            let first = parsed.remove(0);
+            if parsed.iter().all(|t| *t == first) {
+                return Some(first);
+            }
+            if crate::types::is_prim_or_qval(&first)
+                && parsed.iter().all(crate::types::is_prim_or_qval)
+            {
+                return Some(Ty::QVal);
+            }
+            return Some(first);
+        }
+    }
+    let a = a0;
     for pfx in ["MutableSequence[", "Sequence[", "Iterable[", "Collection[", "list[", "List["] {
         if let Some(inner) = a.strip_prefix(pfx) {
             if let Some(x) = inner.strip_suffix(']') {

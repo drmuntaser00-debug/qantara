@@ -725,6 +725,12 @@ thread_local! {
 }
 fn __qrand_float() -> f64 { __QRNG.with(|r| r.borrow_mut().float()) }
 fn __qrand_int(a: i64, b: i64) -> i64 { __QRNG.with(|r| r.borrow_mut().randint(a, b)) }
+fn __qrand_range(a: i64, b: i64, step: i64) -> i64 {
+    if step == 0 { panic!("range() arg 3 must not be zero"); }
+    if (step > 0 && a >= b) || (step < 0 && a <= b) { panic!("empty range for randrange"); }
+    let n = if step > 0 { (b - a - 1) / step + 1 } else { (a - b - 1) / (-step) + 1 };
+    __qrand_int(0, n - 1) * step + a
+}
 fn __qrand_seed(s: i64) {
     __QRNG.with(|r| {
         let mut g = r.borrow_mut();

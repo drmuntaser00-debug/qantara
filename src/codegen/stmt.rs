@@ -103,7 +103,7 @@ impl Gen {
                 if ty == Ty::Unit {
                     return Err(format!("assignment to '{}' has no value", name));
                 }
-                let raw = self.gen_expr(value)?;
+                let raw = if ty == Ty::Lambda { "()".to_string() } else { self.gen_expr(value)? };
                 if self.is_qval_target(name) {
                     return self.qval_bind(name, &ty, raw);
                 }
@@ -266,6 +266,66 @@ impl Gen {
                             return Ok(());
                         }
                     }
+                }
+                if !matches!(obj, Expr::Name(_)) {
+                    fn chain(e: &Expr, out: &mut Vec<Expr>) -> Option<String> {
+                        match e {
+                            Expr::Name(n) => Some(n.clone()),
+                            Expr::Index { obj: o, idx } => {
+                                let base = chain(o, out)?;
+                                out.push((**idx).clone());
+                                Some(base)
+                            }
+                            _ => None,
+                        }
+                    }
+                    let mut idxs: Vec<Expr> = Vec::new();
+                    if let Some(base) = chain(obj, &mut idxs) {
+                        idxs.push(idx.clone());
+                        let mut cur_ty = self
+                            .env
+                            .get(&base)
+                            .cloned()
+                            .ok_or_else(|| format!("unknown variable '{}'", base))?;
+                        let v_ty = self.expr_ty(value)?;
+                        let mut path = base.clone();
+                        let mut guards: Vec<String> = Vec::new();
+                        for (n, ix) in idxs.iter().enumerate() {
+                            let k_ty = self.expr_ty(ix)?;
+                            match &cur_ty {
+                                Ty::List(inner) => {
+                                    if k_ty != Ty::Int {
+                                        return Err("list index must be an integer".to_string());
+                                    }
+                                    let raw_i = self.gen_expr(ix)?;
+                                    let iname = self.fresh("__i");
+                                    guards.push(format!("let {}: usize = __qidx(({}).len(), {});", iname, path, raw_i));
+                                    path = format!("{}[{}]", path, iname);
+                                    cur_ty = (**inner).clone();
+                                }
+                                Ty::Dict(k, v) => {
+                                    if !crate::types::types_compatible(k, &k_ty) {
+                                        return Err("dict key type mismatch".to_string());
+                                    }
+                                    let raw_k = self.gen_expr(ix)?;
+                                    let kne = format!("__qnd_{}", self.fresh("k"));
+                                    guards.push(format!("let {} = {};", kne, self.copy_val(k, raw_k)));
+                                    path = format!("({}).get_mut(&{}).expect(\"KeyError\")", path, kne);
+                                    cur_ty = (**v).clone();
+                                }
+                                _ => return Err("index assignment is only supported for dicts and lists".to_string()),
+                            }
+                        }
+                        if !crate::types::types_compatible(&cur_ty, &v_ty) {
+                            return Err("list element type mismatch".to_string());
+                        }
+                        let raw_v = self.gen_expr(value)?;
+                        let v_code = self.coerce_value(&cur_ty, &v_ty, raw_v, "index value")?;
+                        let stmt = format!("{} = {};", path, v_code);
+                        self.line(&format!("{{ {} {} }}", guards.join(" "), stmt));
+                        return Ok(());
+                    }
+                    return Err("index assignment needs a variable on the left".to_string());
                 }
                 let name = match obj {
                     Expr::Name(n) => n.clone(),
@@ -584,6 +644,9 @@ impl Gen {
                     self.env.insert(p.name.clone(), pt);
                     self.declared.insert(p.name.clone());
                 }
+                for (k, (t, _)) in &self.module_consts {
+                    self.env.entry(k.clone()).or_insert(t.clone());
+                }
                 self.indent += 1;
                 self.hoist_ast_locals(body);
                 if is_gen {
@@ -741,6 +804,10 @@ impl Gen {
                         return Ok(());
                     }
                     let t = self.expr_ty(e)?;
+                    if t == Ty::Lambda && matches!(self.cur_ret, Ty::Unit | Ty::Lambda) {
+                        self.line("return ();");
+                        return Ok(());
+                    }
                     let empty_list = matches!(e, Expr::List(items) if items.is_empty());
                     let ok = t == self.cur_ret
                         || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t))

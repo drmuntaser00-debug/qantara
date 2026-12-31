@@ -19,6 +19,7 @@ impl Gen {
             ("sys", "argv") => Ok("__qargv()".to_string()),
             ("sys", "version") => Ok("String::from(\"3.12.0\")".to_string()),
             ("sys", "stderr") => Ok("QStderr".to_string()),
+            ("sys", "maxsize") => Ok("i64::MAX".to_string()),
             ("os.path", "sep") | ("os.path", "pathsep") => {
                 Ok("String::from(std::path::MAIN_SEPARATOR.to_string())".to_string())
             }
@@ -125,6 +126,16 @@ impl Gen {
                     "sin" => Ok(format!("({}).sin()", a0.ok_or("sin needs an argument")?)),
                     "cos" => Ok(format!("({}).cos()", a0.ok_or("cos needs an argument")?)),
                     "tan" => Ok(format!("({}).tan()", a0.ok_or("tan needs an argument")?)),
+                    "asin" => Ok(format!("({}).asin()", a0.ok_or("asin needs an argument")?)),
+                    "acos" => Ok(format!("({}).acos()", a0.ok_or("acos needs an argument")?)),
+                    "atan" => Ok(format!("({}).atan()", a0.ok_or("atan needs an argument")?)),
+                    "sinh" => Ok(format!("({}).sinh()", a0.ok_or("sinh needs an argument")?)),
+                    "cosh" => Ok(format!("({}).cosh()", a0.ok_or("cosh needs an argument")?)),
+                    "tanh" => Ok(format!("({}).tanh()", a0.ok_or("tanh needs an argument")?)),
+                    "atan2" => {
+                        let a1 = self.gen_expr(&args[1])?;
+                        Ok(format!("({}).atan2({} as f64)", a0.unwrap(), a1))
+                    }
                     "exp" => Ok(format!("({}).exp()", a0.ok_or("exp needs an argument")?)),
                     "fabs" => Ok(format!("({}).abs()", a0.ok_or("fabs needs an argument")?)),
                     "floor" => Ok(format!("({}).floor() as i64", a0.ok_or("floor needs an argument")?)),
@@ -203,6 +214,23 @@ impl Gen {
             }
             "random" => match symbol {
                 "random" => Ok("__qrand_float()".to_string()),
+                "randrange" => {
+                    if !kwargs.is_empty() || args.is_empty() || args.len() > 3 {
+                        return Err("random.randrange() takes 1 to 3 arguments".to_string());
+                    }
+                    let mut cs = Vec::new();
+                    for a in args {
+                        if self.expr_ty(a)? != Ty::Int {
+                            return Err("random.randrange() needs integer bounds".to_string());
+                        }
+                        cs.push(self.gen_expr(a)?);
+                    }
+                    match cs.len() {
+                        1 => Ok(format!("__qrand_range(0, {}, 1)", cs[0])),
+                        2 => Ok(format!("__qrand_range({}, {}, 1)", cs[0], cs[1])),
+                        _ => Ok(format!("__qrand_range({}, {}, {})", cs[0], cs[1], cs[2])),
+                    }
+                }
                 "randint" => {
                     let a = self.gen_expr(&args[0])?;
                     let b = self.gen_expr(&args[1])?;

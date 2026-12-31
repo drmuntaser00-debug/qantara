@@ -85,6 +85,26 @@ pub(crate) fn is_prim_or_qval(t: &Ty) -> bool {
     matches!(t, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::QVal)
 }
 
+pub(crate) fn types_compatible(target: &Ty, actual: &Ty) -> bool {
+    if target == actual {
+        return true;
+    }
+    match (target, actual) {
+        (Ty::QVal, Ty::Int | Ty::Float | Ty::Str | Ty::Bool) => true,
+        (Ty::Float, Ty::Int) => true,
+        (Ty::List(t), Ty::List(a)) => types_compatible(t, a),
+        (Ty::Set(t), Ty::Set(a)) => types_compatible(t, a),
+        (Ty::Deque(t), Ty::Deque(a)) => types_compatible(t, a),
+        (Ty::Tuple(ts), Ty::Tuple(as_)) => {
+            ts.len() == as_.len() && ts.iter().zip(as_.iter()).all(|(x, y)| types_compatible(x, y))
+        }
+        (Ty::Dict(tk, tv), Ty::Dict(ak, av)) => {
+            types_compatible(tk, ak) && types_compatible(tv, av)
+        }
+        _ => false,
+    }
+}
+
 impl Ty {
     pub fn rust(&self) -> String {
         match self {
@@ -351,6 +371,7 @@ pub enum BoundArg {
     One(Expr),
     Many(Vec<Expr>),
     Kw(Vec<(String, Expr)>, Ty),
+    KwMap(Expr),
 }
 
 pub struct BoundCall {
@@ -379,7 +400,18 @@ pub fn bind_call(
     let mut extras: Vec<Expr> = Vec::new();
     let mut kw_pairs: Vec<(String, Expr)> = Vec::new();
     let mut i_arg = 0usize;
+    let mut kw_splat_expr: Option<Expr> = None;
+    let mut pos_args: Vec<Expr> = Vec::new();
     for a in args {
+        if let Expr::Call { name, args: sargs, kwargs: skw } = a {
+            if name == "__qantara_kwargs_splat" && sargs.len() == 1 && skw.is_empty() {
+                kw_splat_expr = Some(sargs[0].clone());
+                continue;
+            }
+        }
+        pos_args.push(a.clone());
+    }
+    for a in &pos_args {
         while i_arg < n
             && (Some(i_arg) == vararg || Some(i_arg) == varkw || is_kwonly(i_arg))
         {
@@ -432,6 +464,21 @@ pub fn bind_call(
             continue;
         }
         if Some(i) == varkw {
+            if let Some(splat) = &kw_splat_expr {
+                if !kw_pairs.is_empty() {
+                    return Err(format!("{}: keyword arguments plus **kwargs is not supported", ctx));
+                }
+                let st = infer_ty(splat, env, funcs, classes, modules)?;
+                let val_t = match st {
+                    Ty::Dict(k, v) if *k == Ty::Str => *v,
+                    _ => return Err(format!("{}: **kwargs needs a dict with string keys", ctx)),
+                };
+                if !types_compatible(&params[i], &val_t) && !types_compatible(&val_t, &params[i]) {
+                    return Err(format!("{}: **kwargs values have type {:?}, expected {:?}", ctx, val_t, params[i]));
+                }
+                out.push(BoundArg::KwMap(splat.clone()));
+                continue;
+            }
             let mut kt: Option<Ty> = None;
             for (_, v) in &kw_pairs {
                 let t = infer_ty(v, env, funcs, classes, modules)?;
@@ -482,8 +529,7 @@ pub fn bind_call(
         };
         let t = infer_ty(&e, env, funcs, classes, modules)?;
         let empty_list = matches!(&e, Expr::List(items) if items.is_empty());
-        let compatible = t == params[i]
-            || (params[i] == Ty::QVal && is_prim_or_qval(&t))
+        let compatible = types_compatible(&params[i], &t)
             || (empty_list && matches!(params[i], Ty::List(_)));
         if !compatible {
             return Err(format!(
@@ -497,7 +543,7 @@ pub fn bind_call(
         let vt = &params[vi];
         for a in &extras {
             let t = infer_ty(a, env, funcs, classes, modules)?;
-            let compatible = t == *vt || (*vt == Ty::QVal && is_prim_or_qval(&t));
+            let compatible = types_compatible(vt, &t);
             if !compatible {
                 return Err(format!(
                     "extra argument to {} has type {:?}, expected {:?} (all *{} values must share one type)",

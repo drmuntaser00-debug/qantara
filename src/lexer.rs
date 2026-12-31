@@ -2,6 +2,7 @@
 pub enum Token {
     Name(String),
     Int(i64),
+    BigInt(String),
     Float(f64),
     Str(String),
     FStr(String),
@@ -46,6 +47,7 @@ pub enum Token {
     Pow,
     Tilde,
     Ellipsis,
+    Imag(f64),
     Slash,
     FloorDiv,
     Percent,
@@ -618,23 +620,31 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
                 .iter()
                 .filter(|c| **c != '_')
                 .collect();
+            if i < chars.len() && (chars[i] == 'j' || chars[i] == 'J') {
+                i += 1;
+                let v: f64 = text
+                    .parse()
+                    .map_err(|_| format!("line {}:{}: bad number {}", ln, col, text))?;
+                out.push(Token::Imag(v));
+                out_spans.push((ln, col));
+                continue;
+            }
             if has_dot {
                 let v: f64 = text
                     .parse()
                     .map_err(|_| format!("line {}:{}: bad number {}", ln, col, text))?;
                 out.push(Token::Float(v));
             } else {
-                let v: i64 = text.parse().map_err(|_| {
-                    if text.chars().all(|c| c.is_ascii_digit()) {
-                        format!(
-                            "line {}:{}: integer literal {} does not fit in i64; big integers are not supported yet",
-                            ln, col, text
-                        )
-                    } else {
-                        format!("line {}:{}: bad number {}", ln, col, text)
+                match text.parse::<i64>() {
+                    Ok(v) => out.push(Token::Int(v)),
+                    Err(_) => {
+                        if text.chars().all(|c| c.is_ascii_digit()) {
+                            out.push(Token::BigInt(text.clone()));
+                        } else {
+                            return Err(format!("line {}:{}: bad number {}", ln, col, text));
+                        }
                     }
-                })?;
-                out.push(Token::Int(v));
+                }
             }
             out_spans.push((ln, col));
             continue;

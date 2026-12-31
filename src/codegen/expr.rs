@@ -412,6 +412,26 @@ impl Gen {
             ))
         } else {
             let el_e = elem_a.unwrap();
+            if let Some(inner) = splat_src(el_e) {
+                let ity = self.expr_ty(inner)?;
+                let et_out = match &ity {
+                    Ty::Set(e) | Ty::List(e) => (**e).clone(),
+                    Ty::Str => Ty::Str,
+                    _ => return Err("starred comprehension item needs a set or list".to_string()),
+                };
+                let ic = self.to_vec_expr(inner, &ity)?;
+                for (v, old) in saved {
+                    match old {
+                        Some(t) => { self.env.insert(v, t); }
+                        None => { self.env.remove(&v); }
+                    }
+                }
+                let d = self.fresh("__dc");
+                return Ok(format!(
+                    "{{ let mut {}: BTreeSet<{}> = BTreeSet::new(); for {} in {} {{ {} for __sx in {} {{ {}.insert(__sx); }} }} {} }}",
+                    d, et_out.rust(), pat, iter_code, cond_part, ic, d, d
+                ));
+            }
             let et_out = self.expr_ty(el_e)?;
             if et_out == Ty::Unit {
                 return Err("comprehension expression has no value".to_string());
@@ -672,7 +692,7 @@ impl Gen {
 
     pub(crate) fn gen_expr(&mut self, e: &Expr) -> Result<String, String> {
         match e {
-            Expr::Int(n) => Ok(format!("{}", n)),
+            Expr::Int(n) => Ok(format!("{}i64", n)),
             Expr::Float(f) => Ok(format!("{:?}", f)),
             Expr::Str(s) => Ok(format!("String::from({:?})", s)),
             Expr::Bool(b) => Ok(if *b {
@@ -684,6 +704,9 @@ impl Gen {
             Expr::Name(n) => {
                 if n == "self" && self.cur_class.is_some() {
                     return Err("'self' must be used with an attribute or method".to_string());
+                }
+                if self.module_consts.contains_key(n) && !self.declared.contains(n) {
+                    return Ok(format!("__QCONST_{}", n));
                 }
                 if !self.env.contains_key(n) {
                     if let Some((module, symbol)) = self.modules.symbols.get(n).cloned() {
@@ -731,6 +754,10 @@ impl Gen {
                 let mut parts = Vec::new();
                 for it in items {
                     let t = self.expr_ty(it)?;
+                    if t == Ty::Lambda {
+                        parts.push("()".to_string());
+                        continue;
+                    }
                     let code = self.gen_expr(it)?;
                     parts.push(self.copy_val(&t, code));
                 }
@@ -951,6 +978,7 @@ impl Gen {
                         BinOp::FloorDiv => "__qval_floordiv",
                         BinOp::Mod => "__qval_mod",
                         BinOp::Pow => "__qval_pow",
+                        BinOp::MatMul => return Err("matrix multiplication '@' is not supported".to_string()),
                         _ => {
                             return Err(
                                 "bitwise operators are not supported on dynamic values (QVal)"
@@ -964,6 +992,11 @@ impl Gen {
                 }
                 match op {
                     BinOp::Div => {
+                        if let Ty::Class(cn) = &lt {
+                            if self.classes.get(cn).map(|c| c.methods.contains_key("__truediv__")).unwrap_or(false) {
+                                return self.gen_method_call(l, "__truediv__", &[ (**r).clone() ], &[]);
+                            }
+                        }
                         if lt == Ty::Path && rt == Ty::Str {
                             Ok(format!("__qpath_div(&({}), &({}))", a, b))
                         } else if lt == Ty::Path && rt == Ty::Path {
@@ -997,7 +1030,16 @@ impl Gen {
                             ))
                         }
                     }
+                    BinOp::MatMul => Err("matrix multiplication '@' is not supported".to_string()),
                     BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor => {
+                        if matches!(lt, Ty::Int | Ty::Bool) && matches!(rt, Ty::Int | Ty::Bool) {
+                            let sym = match op {
+                                BinOp::BitOr => "|",
+                                BinOp::BitAnd => "&",
+                                _ => "^",
+                            };
+                            return Ok(format!("((({}) as i64) {} (({}) as i64))", a, sym, b));
+                        }
                         let bvar = self.fresh("__sb");
                         match op {
                             BinOp::BitOr => Ok(format!(
@@ -1193,6 +1235,11 @@ impl Gen {
                 }
                 UnOp::Neg => {
                     let t = self.expr_ty(e)?;
+                    if let Ty::Class(cn) = &t {
+                        if self.classes.get(cn).map(|c| c.methods.contains_key("__neg__")).unwrap_or(false) {
+                            return self.gen_method_call(e, "__neg__", &[], &[]);
+                        }
+                    }
                     let v = self.gen_expr(e)?;
                     if t == Ty::QVal {
                         return Ok(format!("__qval_neg(&({}))", v));
@@ -1246,8 +1293,17 @@ impl Gen {
                             d, o, d, d, i
                         ))
                     }
-                    Ty::Dict(_, _) => {
+                    Ty::Dict(kty, _) => {
                         let k = self.gen_expr(idx)?;
+                        let k = if it == Ty::QVal && *kty != Ty::QVal {
+                            match *kty {
+                                Ty::Str => format!("__qval_str(&({}))", k),
+                                Ty::Int => format!("__qval_int_of(&({})).unwrap()", k),
+                                Ty::Float => format!("__qval_float_of(&({})).unwrap()", k),
+                                Ty::Bool => format!("__qval_truthy(&({}))", k),
+                                _ => k,
+                            }
+                        } else { k };
                         Ok(format!(
                             "({}).get(&({})).cloned().unwrap_or_else(|| panic!(\"key not found\"))",
                             o, k
@@ -1592,10 +1648,12 @@ impl Gen {
                 } else if kwargs.is_empty() && name == "__qantara_ifexp" && args.len() == 3 {
                     let ty = self.expr_ty(e)?;
                     let cond = self.gen_cond(&args[0])?;
+                    let at = self.expr_ty(&args[1])?;
                     let a = self.gen_expr(&args[1])?;
-                    let a = self.copy_val(&ty, a);
+                    let a = self.coerce_value(&ty, &at, a, "conditional branch")?;
+                    let bt = self.expr_ty(&args[2])?;
                     let b = self.gen_expr(&args[2])?;
-                    let b = self.copy_val(&ty, b);
+                    let b = self.coerce_value(&ty, &bt, b, "conditional branch")?;
                     Ok(format!("(if {} {{ {} }} else {{ {} }})", cond, a, b))
                 } else if kwargs.is_empty() && name == "__qantara_kwget" && args.len() == 2 {
                     let dt = self.expr_ty(&args[0])?;
@@ -1677,6 +1735,28 @@ impl Gen {
                 let inner = match rt {
                     Ty::List(_) | Ty::Set(_) | Ty::Deque(_) => {
                         format!("{}.contains(&({}))", b, a)
+                    }
+                    Ty::Tuple(ts) => {
+                        let t = self.expr_ty(l)?;
+                        let mut checks: Vec<String> = Vec::new();
+                        for (i, et) in ts.iter().enumerate() {
+                            if t == Ty::QVal || *et == Ty::QVal {
+                                let needle = self.qval_wrap_value("value", &t, a.clone())?;
+                                let eref = self.qval_ref(et, &format!("__qt.{}", i));
+                                checks.push(format!(
+                                    "{{ let __needle = {}; __qval_eq({}, &__needle) }}",
+                                    needle, eref
+                                ));
+                            } else if *et == Ty::Float && t == Ty::Int {
+                                checks.push(format!("((__qt.{} == (({}) as f64)))", i, a));
+                            } else if *et == Ty::Int && t == Ty::Float {
+                                checks.push(format!("(((__qt.{} as f64) == ({})))", i, a));
+                            } else {
+                                checks.push(format!("(__qt.{} == ({}))", i, a));
+                            }
+                        }
+                        let cond = if checks.is_empty() { "false".to_string() } else { format!("({})", checks.join(" || ")) };
+                        format!("{{ let __qt = ({}); {} }}", b, cond)
                     }
                     Ty::Dict(_, _) | Ty::DefaultDict(_, _) => {
                         format!("{}.contains_key(&({}))", b, a)
@@ -1967,6 +2047,15 @@ impl Gen {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| format!("class '{}' has no method '{}'", cname, name))?;
+                let local_struct = self.out.contains(&format!("struct {} {{", member_ident(&cname)));
+                if !local_struct
+                    && (m.ret == Ty::QVal || m.params.iter().any(|t| *t == Ty::QVal))
+                {
+                    return Err(format!(
+                        "cross-module method '{}.{}' passes dynamic (QVal) values and is not linkable",
+                        cname, name
+                    ));
+                }
                 if m.is_property {
                     return Err(format!("'{}' is a property; use it without ()", name));
                 }

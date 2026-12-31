@@ -255,6 +255,9 @@ impl Gen {
                     self.env.insert(p.name.clone(), pt);
                     self.declared.insert(p.name.clone());
                 }
+                for (k, (t, _)) in &self.module_consts {
+                    self.env.entry(k.clone()).or_insert(t.clone());
+                }
                 self.indent += 1;
                 self.hoist_ir_locals(&f.body);
                 if is_gen {
@@ -560,6 +563,10 @@ impl Gen {
                         return Ok(());
                     }
                     let t = self.ir_ty(e)?;
+                    if t == Ty::Lambda && matches!(self.cur_ret, Ty::Unit | Ty::Lambda) {
+                        self.line("return ();");
+                        return Ok(());
+                    }
                     let empty_list = matches!(&e.kind, IrExprKind::List(items) if items.is_empty());
                     let ok = t == self.cur_ret
                         || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t))
@@ -1014,7 +1021,7 @@ impl Gen {
                 })?;
                 self.gen_expr(&ast)
             }
-            IrExprKind::Int(n) => Ok(format!("{}", n)),
+            IrExprKind::Int(n) => Ok(format!("{}i64", n)),
             IrExprKind::Float(f) => Ok(format!("{:?}", f)),
             IrExprKind::Str(s) => Ok(format!("String::from({:?})", s)),
             IrExprKind::Bool(b) => Ok(if *b {
@@ -1202,6 +1209,10 @@ impl Gen {
                 let mut parts = Vec::new();
                 for it in items {
                     let t = self.ir_ty(it)?;
+                    if t == Ty::Lambda {
+                        parts.push("()".to_string());
+                        continue;
+                    }
                     let code = self.gen_expr_ir(it)?;
                     parts.push(self.copy_val(&t, code));
                 }

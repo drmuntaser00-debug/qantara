@@ -155,6 +155,9 @@ impl Parser {
     }
 
     fn looks_like_match_stmt(&self) -> bool {
+        if self.peek_at(1) == &Token::Colon {
+            return false;
+        }
         let mut depth = 0i32;
         let mut k = self.pos + 1;
         while k < self.toks.len() {
@@ -270,9 +273,19 @@ impl Parser {
             }
             Token::Name(n) => {
                 self.next();
+                let mut cname = n.clone();
+                let mut dotted = false;
+                while self.at(&Token::Dot) {
+                    self.next();
+                    let part = self.expect_name()?;
+                    cname.push('.');
+                    cname.push_str(&part);
+                    dotted = true;
+                }
                 if self.at(&Token::LParen) {
                     self.next();
                     let mut fields: Vec<(String, Pattern)> = Vec::new();
+                    let mut positional: Vec<Pattern> = Vec::new();
                     while !self.at(&Token::RParen) {
                         if self.at(&Token::Comma) {
                             self.next();
@@ -281,12 +294,16 @@ impl Parser {
                         if self.at(&Token::Star) {
                             return Err("star patterns are not supported".to_string());
                         }
+                        let save = self.pos;
                         let fname = self.expect_name()?;
                         if !self.at(&Token::Assign) {
-                            return Err(
-                                "class patterns only support keyword fields like Point(x=0)"
-                                    .to_string(),
-                            );
+                            self.pos = save;
+                            let pat = self.parse_pattern()?;
+                            positional.push(pat);
+                            if self.at(&Token::Comma) {
+                                self.next();
+                            }
+                            continue;
                         }
                         self.next();
                         let pat = self.parse_pattern()?;
@@ -296,13 +313,18 @@ impl Parser {
                         }
                     }
                     self.expect(&Token::RParen)?;
-                    return Ok(Pattern::Class { name: n, fields });
+                    if !positional.is_empty() && fields.is_empty() {
+                        if (n == "int" || n == "str" || n == "float" || n == "bool")
+                            && positional.len() == 1
+                        {
+                            return Ok(Pattern::TypeCapture { name: n, var: None, inner: Box::new(positional.remove(0)) });
+                        }
+                        return Err(format!("class pattern '{}' with positional fields is not supported", n));
+                    }
+                    return Ok(Pattern::Class { name: cname, fields });
                 }
-                if self.at(&Token::Dot) {
-                    return Err(
-                        "dotted value patterns are not supported; use literals, names, _ or '1 | 2'"
-                            .to_string(),
-                    );
+                if dotted {
+                    return Ok(Pattern::Value(cname));
                 }
                 Ok(Pattern::Capture(n))
             }
@@ -729,6 +751,10 @@ impl Parser {
                     }
                 }
             }
+            Token::Name(ref kw) if kw == "async" => {
+                self.next();
+                self.parse_stmt_inner()
+            }
             Token::KwDef => {
                 self.next();
                 let name = self.expect_name()?;
@@ -758,7 +784,16 @@ impl Parser {
             }
             Token::Name(ref kw) if kw == "match" && self.looks_like_match_stmt() => {
                 self.next();
-                let subject = self.parse_expr()?;
+                let first_subj = self.parse_expr()?;
+                let subject = if self.at(&Token::Comma) {
+                    let mut items = vec![first_subj];
+                    while self.at(&Token::Comma) {
+                        self.next();
+                        if self.at(&Token::Colon) { break; }
+                        items.push(self.parse_expr()?);
+                    }
+                    Expr::Tuple(items)
+                } else { first_subj };
                 self.expect(&Token::Colon)?;
                 self.expect(&Token::Newline)?;
                 self.expect(&Token::Indent)?;
@@ -772,7 +807,17 @@ impl Parser {
                             return Err(format!("expected 'case', found {:?}", other));
                         }
                     }
-                    let mut patterns = vec![self.parse_pattern()?];
+                    let mut pat0 = self.parse_pattern()?;
+                    if self.at(&Token::Comma) {
+                        let mut items = vec![pat0];
+                        while self.at(&Token::Comma) {
+                            self.next();
+                            if self.at(&Token::Colon) || self.at(&Token::KwIf) { break; }
+                            items.push(self.parse_pattern()?);
+                        }
+                        pat0 = Pattern::Seq(items);
+                    }
+                    let mut patterns = vec![pat0];
                     while self.at(&Token::Pipe) {
                         self.next();
                         patterns.push(self.parse_pattern()?);
@@ -875,7 +920,18 @@ impl Parser {
                     self.expect(&Token::RParen)?;
                 }
                 self.expect(&Token::Colon)?;
-                let body = self.parse_block()?;
+                let mut body = self.parse_block()?;
+                let mut nested: Vec<Stmt> = Vec::new();
+                body.retain(|st| {
+                    if matches!(st, Stmt::ClassDef { .. }) {
+                        nested.push(st.clone());
+                        false
+                    } else { true }
+                });
+                if !nested.is_empty() {
+                    nested.push(Stmt::ClassDef { name, base, body, is_dataclass: false });
+                    return Ok(Stmt::If { cond: Expr::Bool(true), body: nested, orelse: Vec::new() });
+                }
                 Ok(Stmt::ClassDef { name, base, body, is_dataclass: false })
             }
             Token::KwIf => {
@@ -1226,6 +1282,17 @@ impl Parser {
                                 )
                             }
                         }
+                        while self.at(&Token::Comma) {
+                            self.next();
+                            if self.at(&Token::KwAs) || self.at(&Token::Colon) {
+                                break;
+                            }
+                            let e2 = self.parse_expr()?;
+                            match expr_dotted_name(&e2) {
+                                Some(n2) => kinds.push(n2),
+                                None => return Err("except clause only supports exception type names".to_string()),
+                            }
+                        }
                         if self.at(&Token::KwAs) {
                             self.next();
                             name = Some(self.expect_name()?);
@@ -1550,6 +1617,16 @@ impl Parser {
                         kwargs: Vec::new(),
                     }));
                 }
+                if matches!(self.peek(), Token::Name(n) if n == "type")
+                    && matches!(self.peek_at(1), Token::Name(_))
+                    && self.peek_at(2) == &Token::Assign
+                {
+                    while !self.at(&Token::Newline) && !self.at(&Token::Eof) {
+                        self.next();
+                    }
+                    if self.at(&Token::Newline) { self.next(); }
+                    return Ok(Stmt::Pass);
+                }
                 if self.peek_at(1) == &Token::Colon {
                     let name = self.expect_name()?;
                     self.expect(&Token::Colon)?;
@@ -1617,7 +1694,7 @@ impl Parser {
                 let e = self.parse_expr()?;
                 self.finish_assign_or_expr(e)
             }
-            Token::LParen | Token::LBracket | Token::LBrace | Token::Int(_)
+            Token::LParen | Token::LBracket | Token::LBrace | Token::Int(_) | Token::BigInt(_)
             | Token::Float(_) | Token::Str(_) | Token::FStr(_) => {
                 let e = self.parse_expr()?;
                 self.finish_assign_or_expr(e)
@@ -1654,8 +1731,14 @@ impl Parser {
                 }
             }
             self.expect(&Token::RBracket)?;
+        } else if self.at(&Token::Star) {
+            self.next();
+            let n = self.expect_name()?;
+            out.push(format!("__star_{}", n));
         } else {
-            out.push(self.expect_name()?);
+            let mut n = self.expect_name()?;
+            if n == "_" { n = "__q_underscore".to_string(); }
+            out.push(n);
         }
         Ok(())
     }
@@ -1675,9 +1758,6 @@ impl Parser {
             Expr::Name(n) => Ok(Stmt::Assign { name: n, value }),
             Expr::Tuple(items) | Expr::List(items) => build_tuple_assign(items, value, uniq),
             Expr::Slice { obj, start, stop, step } => {
-                if step.is_some() {
-                    return Err("slice assignment with a step is not supported".to_string());
-                }
                 let start_e = match start {
                     Some(x) => *x,
                     None => Expr::None,
@@ -1686,6 +1766,17 @@ impl Parser {
                     Some(x) => *x,
                     None => Expr::None,
                 };
+                let step_e = match step {
+                    Some(x) => *x,
+                    None => Expr::None,
+                };
+                if !matches!(step_e, Expr::None) {
+                    return Ok(Stmt::ExprStmt(Expr::Call {
+                        name: "__qantara_slice_assign_step".to_string(),
+                        args: vec![*obj, start_e, stop_e, step_e, value],
+                        kwargs: Vec::new(),
+                    }));
+                }
                 Ok(Stmt::ExprStmt(Expr::Call {
                     name: "__qantara_slice_assign".to_string(),
                     args: vec![*obj, start_e, stop_e, value],
@@ -1793,11 +1884,42 @@ impl Parser {
                     targets.push(self.parse_expr()?);
                 }
             }
-            self.expect(&Token::Assign)?;
-            let value = self.parse_assign_rhs()?;
+            if !self.at(&Token::Assign) {
+                self.expect(&Token::Newline)?;
+                return Ok(Stmt::ExprStmt(Expr::Tuple(targets)));
+            }
+            let mut all_targets: Vec<Expr> = vec![Expr::Tuple(targets)];
+            let mut value_opt: Option<Expr> = None;
+            loop {
+                self.next();
+                let rhs = self.parse_assign_rhs()?;
+                if self.at(&Token::Assign) {
+                    all_targets.push(rhs);
+                    continue;
+                }
+                value_opt = Some(rhs);
+                break;
+            }
+            let value = value_opt.unwrap();
             self.expect(&Token::Newline)?;
             let uniq = self.pos;
-            return build_tuple_assign(targets, value, uniq);
+            if all_targets.len() == 1 {
+                if let Some(Expr::Tuple(ts)) = all_targets.pop() {
+                    return build_tuple_assign(ts, value, uniq);
+                }
+                unreachable!();
+            }
+            self.gensym += 1;
+            let tmp = format!("__q_chain_{}", self.gensym);
+            let mut body = vec![Stmt::Assign { name: tmp.clone(), value }];
+            for t in all_targets {
+                let st = match t {
+                    Expr::Tuple(ts) => build_tuple_assign(ts, Expr::Name(tmp.clone()), uniq)?,
+                    other => self.emit_assign_target(other, Expr::Name(tmp.clone()), uniq)?,
+                };
+                body.push(st);
+            }
+            return Ok(Stmt::If { cond: Expr::Bool(true), body, orelse: Vec::new() });
         }
         if self.at(&Token::Assign) {
             let mut targets: Vec<Expr> = vec![e];
@@ -2074,6 +2196,7 @@ impl Parser {
                 Token::Slash => BinOp::Div,
                 Token::FloorDiv => BinOp::FloorDiv,
                 Token::Percent => BinOp::Mod,
+                Token::At => BinOp::MatMul,
                 _ => break,
             };
             self.next();
@@ -2088,6 +2211,10 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, String> {
+        if matches!(self.peek(), Token::Name(n) if n == "await") {
+            self.next();
+            return self.parse_unary();
+        }
         match self.peek() {
             Token::Minus => {
                 self.next();
@@ -2148,7 +2275,10 @@ impl Parser {
             if self.at(&Token::Star) || self.at(&Token::Pow) {
                 let is_kw = self.at(&Token::Pow);
                 self.next();
-                let v = self.parse_expr()?;
+                let mut v = self.parse_expr()?;
+                if !is_kw && self.at(&Token::KwFor) {
+                    v = self.parse_comp(v)?;
+                }
                 args.push(Expr::Call {
                     name: if is_kw {
                         "__qantara_kwargs_splat".to_string()
@@ -2180,16 +2310,42 @@ impl Parser {
         loop {
             if self.at(&Token::LBracket) {
                 self.next();
-                if self.at(&Token::Colon) {
-                    self.next();
-                    let stop = if self.at(&Token::RBracket) || self.at(&Token::Colon) {
+                let mut items: Vec<Expr> = Vec::new();
+                let mut saw_comma = false;
+                loop {
+                    if self.at(&Token::RBracket) {
+                        break;
+                    }
+                    if self.at(&Token::Comma) {
+                        saw_comma = true;
+                        self.next();
+                        continue;
+                    }
+                    let start = if self.at(&Token::Colon) {
+                        None
+                    } else {
+                        let e = self.parse_expr()?;
+                        if !self.at(&Token::Colon) {
+                            items.push(e);
+                            if self.at(&Token::Comma) {
+                                saw_comma = true;
+                                self.next();
+                                continue;
+                            }
+                            break;
+                        }
+                        Some(e)
+                    };
+                    // slice starting here
+                    self.expect(&Token::Colon)?;
+                    let stop = if self.at(&Token::RBracket) || self.at(&Token::Comma) || self.at(&Token::Colon) {
                         None
                     } else {
                         Some(Box::new(self.parse_expr()?))
                     };
                     let step = if self.at(&Token::Colon) {
                         self.next();
-                        if self.at(&Token::RBracket) {
+                        if self.at(&Token::RBracket) || self.at(&Token::Comma) {
                             None
                         } else {
                             Some(Box::new(self.parse_expr()?))
@@ -2197,60 +2353,34 @@ impl Parser {
                     } else {
                         None
                     };
-                    self.expect(&Token::RBracket)?;
-                    e = Expr::Slice {
-                        obj: Box::new(e),
-                        start: None,
+                    items.push(Expr::Slice {
+                        obj: Box::new(Expr::None),
+                        start: start.map(Box::new),
                         stop,
                         step,
-                    };
-                } else {
-                    let first = self.parse_expr()?;
-                    if self.at(&Token::Colon) {
+                    });
+                    if self.at(&Token::Comma) {
+                        saw_comma = true;
                         self.next();
-                        let stop = if self.at(&Token::RBracket) || self.at(&Token::Colon) {
-                            None
-                        } else {
-                            Some(Box::new(self.parse_expr()?))
-                        };
-                        let step = if self.at(&Token::Colon) {
-                            self.next();
-                            if self.at(&Token::RBracket) {
-                                None
-                            } else {
-                                Some(Box::new(self.parse_expr()?))
-                            }
-                        } else {
-                            None
-                        };
-                        self.expect(&Token::RBracket)?;
-                        e = Expr::Slice {
-                            obj: Box::new(e),
-                            start: Some(Box::new(first)),
-                            stop,
-                            step,
-                        };
-                    } else if self.at(&Token::Comma) {
-                        let mut items = vec![first];
-                        while self.at(&Token::Comma) {
-                            self.next();
-                            if self.at(&Token::RBracket) {
-                                break;
-                            }
-                            items.push(self.parse_expr()?);
-                        }
-                        self.expect(&Token::RBracket)?;
-                        e = Expr::Index {
-                            obj: Box::new(e),
-                            idx: Box::new(Expr::Tuple(items)),
-                        };
-                    } else {
-                        self.expect(&Token::RBracket)?;
-                        e = Expr::Index {
-                            obj: Box::new(e),
-                            idx: Box::new(first),
-                        };
+                        continue;
                     }
+                    break;
+                }
+                self.expect(&Token::RBracket)?;
+                if items.len() == 1 && !saw_comma {
+                    match items.pop().unwrap() {
+                        Expr::Slice { start, stop, step, .. } => {
+                            e = Expr::Slice { obj: Box::new(e), start, stop, step };
+                        }
+                        other => {
+                            e = Expr::Index { obj: Box::new(e), idx: Box::new(other) };
+                        }
+                    }
+                } else {
+                    e = Expr::Index {
+                        obj: Box::new(e),
+                        idx: Box::new(Expr::Tuple(items)),
+                    };
                 }
             } else if self.at(&Token::LParen) {
                 self.next();
@@ -2505,9 +2635,17 @@ impl Parser {
                 self.next();
                 Ok(Expr::Int(n))
             }
+            Token::BigInt(t) => {
+                self.next();
+                Ok(Expr::Call { name: "__qantara_bigint_literal".to_string(), args: vec![Expr::Str(t)], kwargs: Vec::new() })
+            }
             Token::Float(f) => {
                 self.next();
                 Ok(Expr::Float(f))
+            }
+            Token::Imag(v) => {
+                self.next();
+                Ok(Expr::Call { name: "__qantara_complex".to_string(), args: vec![Expr::Float(v)], kwargs: Vec::new() })
             }
             Token::Str(_) | Token::FStr(_) => self.parse_string_concat(),
             Token::KwTrue => {
@@ -2559,8 +2697,21 @@ impl Parser {
                     body: Box::new(body),
                 })
             }
-            Token::KwYield => Err("yield is only supported as a statement (not inside an expression)".to_string()),
+            Token::KwYield => {
+                self.next();
+                if self.at(&Token::KwFrom) {
+                    self.next();
+                    let e = self.parse_expr()?;
+                    Ok(Expr::Call { name: "__qantara_yield_expr".to_string(), args: vec![e], kwargs: Vec::new() })
+                } else if self.at(&Token::Newline) || self.at(&Token::RParen) || self.at(&Token::Comma) {
+                    Ok(Expr::Call { name: "__qantara_yield_expr".to_string(), args: vec![Expr::None], kwargs: Vec::new() })
+                } else {
+                    let e = self.parse_expr()?;
+                    Ok(Expr::Call { name: "__qantara_yield_expr".to_string(), args: vec![e], kwargs: Vec::new() })
+                }
+            }
             Token::Name(n) => {
+                let n = if n == "_" { "__q_underscore".to_string() } else { n };
                 self.next();
                 if self.at(&Token::LParen) {
                     self.next();
@@ -2642,6 +2793,11 @@ impl Parser {
                     if matches!(&st, Expr::Call { name, .. } if name == "__qantara_dict_splat") {
                         return Err("** cannot be used in a list literal".to_string());
                     }
+                    if self.at(&Token::KwFor) {
+                        let lc = self.parse_comp(st)?;
+                        self.expect(&Token::RBracket)?;
+                        return Ok(lc);
+                    }
                     items.push(st);
                 } else {
                     let first = self.parse_expr()?;
@@ -2681,14 +2837,17 @@ impl Parser {
                         if self.at(&Token::Pow) {
                             self.next();
                             let v = self.parse_expr()?;
-                            pairs.push((
-                                Expr::Call {
-                                    name: "__qantara_dict_splat".to_string(),
-                                    args: vec![v],
-                                    kwargs: Vec::new(),
-                                },
-                                Expr::None,
-                            ));
+                            let splat = Expr::Call {
+                                name: "__qantara_dict_splat".to_string(),
+                                args: vec![v],
+                                kwargs: Vec::new(),
+                            };
+                            if self.at(&Token::KwFor) {
+                                let clauses = self.parse_comp_clauses()?;
+                                self.expect(&Token::RBrace)?;
+                                return Ok(self.build_synthetic_comp("dict", Some(Expr::Call{name:"__qantara_dictcompkey".to_string(),args:vec![splat.clone()],kwargs:Vec::new()}), splat, clauses));
+                            }
+                            pairs.push((splat, Expr::None));
                         } else {
                             let k = self.parse_expr()?;
                             self.expect(&Token::Colon)?;
@@ -2713,13 +2872,25 @@ impl Parser {
                         if self.at(&Token::Star) {
                             self.next();
                             let v = self.parse_expr()?;
-                            items.push(Expr::Call {
+                            let splat = Expr::Call {
                                 name: "__qantara_args_splat".to_string(),
                                 args: vec![v],
                                 kwargs: Vec::new(),
-                            });
+                            };
+                            if self.at(&Token::KwFor) {
+                                let clauses = self.parse_comp_clauses()?;
+                                self.expect(&Token::RBrace)?;
+                                return Ok(self.build_synthetic_comp("set", None, splat, clauses));
+                            }
+                            items.push(splat);
                         } else {
-                            items.push(self.parse_expr()?);
+                            let v = self.parse_expr()?;
+                            if self.at(&Token::KwFor) {
+                                let clauses = self.parse_comp_clauses()?;
+                                self.expect(&Token::RBrace)?;
+                                return Ok(self.build_synthetic_comp("set", None, v, clauses));
+                            }
+                            items.push(v);
                         }
                         if self.at(&Token::Comma) {
                             self.next();
@@ -2937,7 +3108,16 @@ fn parse_fstring(content: &str) -> Result<Expr, String> {
             }
             let toks = lexer::tokenize_expr(es)?;
             let mut p = Parser::new(toks);
-            let mut expr = p.parse_expr()?;
+            let first_e = p.parse_expr()?;
+            let mut expr = if p.at(&Token::Comma) {
+                let mut items = vec![first_e];
+                while p.at(&Token::Comma) {
+                    p.next();
+                    if p.at(&Token::Eof) { break; }
+                    items.push(p.parse_expr()?);
+                }
+                Expr::Tuple(items)
+            } else { first_e };
             if !p.at(&Token::Eof) {
                 return Err(format!(
                     "f-string: could not parse expression '{}'",
@@ -3093,6 +3273,7 @@ fn parser_pattern_has_capture(p: &Pattern) -> bool {
         Pattern::Capture(_) => true,
         Pattern::Seq(ps) => ps.iter().any(parser_pattern_has_capture),
         Pattern::Class { fields, .. } => fields.iter().any(|(_, q)| parser_pattern_has_capture(q)),
+        Pattern::TypeCapture { inner, .. } => parser_pattern_has_capture(inner),
         _ => false,
     }
 }

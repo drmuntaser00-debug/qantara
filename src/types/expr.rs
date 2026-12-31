@@ -194,6 +194,12 @@ pub fn infer_ty(
                 BinOp::Div => {
                     if a == Ty::Path && (b == Ty::Str || b == Ty::Path) {
                         Ok(Ty::Path)
+                    } else if let Ty::Class(cn) = &a {
+                        if let Some(mi) = classes.get(cn).and_then(|c| c.methods.get("__truediv__")) {
+                            Ok(mi.ret.clone())
+                        } else {
+                            Err("division needs numbers".to_string())
+                        }
                     } else if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
                         Ok(Ty::Float)
                     } else {
@@ -309,8 +315,12 @@ pub fn infer_ty(
                 BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor => {
                     match (&a, &b) {
                         (Ty::Set(x), Ty::Set(y)) if x == y => Ok(a),
+                        (Ty::Int | Ty::Bool, Ty::Int | Ty::Bool) => Ok(Ty::Int),
                         _ => Err("bitwise operators are only supported on sets of the same type".to_string()),
                     }
+                }
+                BinOp::MatMul => {
+                    Err("matrix multiplication '@' is not supported".to_string())
                 }
                 BinOp::Mod => {
                     if let (Some(Ty::Int), Some(Ty::Int)) = (arith_kind(&a), arith_kind(&b)) {
@@ -365,6 +375,12 @@ pub fn infer_ty(
                         Ok(Ty::Int)
                     } else if t.numeric() {
                         Ok(t)
+                    } else if let Ty::Class(cn) = &t {
+                        if let Some(mi) = classes.get(cn).and_then(|c| c.methods.get("__neg__")) {
+                            Ok(mi.ret.clone())
+                        } else {
+                            Err("unary minus needs a number".to_string())
+                        }
                     } else {
                         Err("unary minus needs a number".to_string())
                     }
@@ -413,6 +429,11 @@ pub fn infer_ty(
                     Ty::Set(inner) => {
                         if lt != **inner {
                             return Err("'in' set element type mismatch".to_string());
+                        }
+                    }
+                    Ty::Tuple(ts) => {
+                        if !ts.iter().any(|t| *t == lt || *t == Ty::QVal) && lt != Ty::QVal {
+                            return Err("'in' tuple element type mismatch".to_string());
                         }
                     }
                     Ty::Deque(inner) => {
@@ -726,19 +747,19 @@ pub fn infer_ty(
                     Ok(*inner)
                 }
                 Ty::Dict(k, v) => {
-                    if i != *k {
+                    if i != *k && !(i == Ty::QVal && is_prim_or_qval(&k)) && !types_compatible(&k, &i) {
                         return Err("dict key type mismatch".to_string());
                     }
                     Ok(*v)
                 }
                 Ty::DefaultDict(k, v) => {
-                    if i != *k {
+                    if i != *k && !(i == Ty::QVal && is_prim_or_qval(&k)) && !types_compatible(&k, &i) {
                         return Err("defaultdict key type mismatch".to_string());
                     }
                     Ok(*v)
                 }
                 Ty::Counter(k) => {
-                    if i != *k {
+                    if i != *k && !(i == Ty::QVal && is_prim_or_qval(&k)) && !types_compatible(&k, &i) {
                         return Err("counter key type mismatch".to_string());
                     }
                     Ok(Ty::Int)
@@ -1025,7 +1046,7 @@ pub(crate) fn method_call_ty(
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 1)?;
                 let a = arg(0)?;
-                if a != **inner && !(**inner == Ty::QVal && is_prim_or_qval(&a)) {
+                if !types_compatible(inner, &a) {
                     return Err("append() value type does not match the list".to_string());
                 }
                 Ok(Ty::Unit)
@@ -1111,7 +1132,7 @@ pub(crate) fn method_call_ty(
                 }
                 let _ = has_key;
                 match &**inner {
-                    Ty::Int | Ty::Float | Ty::Str | Ty::Tuple(_) => Ok(Ty::Unit),
+                    Ty::Int | Ty::Float | Ty::Str | Ty::Tuple(_) | Ty::List(_) => Ok(Ty::Unit),
                     _ => Err("sort() is only supported for lists of numbers, strings or tuples".to_string()),
                 }
             }
@@ -1978,6 +1999,12 @@ pub(crate) fn call_ty(
         }
         return Err("splat form is invalid".to_string());
     }
+    if name == "__qantara_bigint_literal" {
+        return Err("integer literal does not fit in i64; big integers are not supported yet".to_string());
+    }
+    if name == "__qantara_yield_expr" {
+        return Err("yield expression inside a value is not supported".to_string());
+    }
     if name == "__qantara_del"
         || name == "__qantara_raise_any"
         || name == "__qantara_slice_assign"
@@ -2119,6 +2146,14 @@ pub(crate) fn call_ty(
                 return Err("comprehension expression has no value".to_string());
             }
             return Ok(Ty::Dict(Box::new(kt), Box::new(vt)));
+        }
+        if let Some(inner) = splat_inner(elem_a.unwrap()) {
+            let it = infer_ty(inner, &lenv, funcs, classes, modules)?;
+            match it {
+                Ty::Set(e) | Ty::List(e) => return Ok(Ty::Set(e)),
+                Ty::Str => return Ok(Ty::Set(Box::new(Ty::Str))),
+                _ => return Err("starred comprehension item needs a set or list".to_string()),
+            }
         }
         let out = infer_ty(elem_a.unwrap(), &lenv, funcs, classes, modules)?;
         if out == Ty::Unit {

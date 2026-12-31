@@ -376,7 +376,7 @@ fn __qstat_variance(v: &[f64]) -> f64 {
 
 const R_QVAL: &str = r##"
 #[derive(Clone, Debug)]
-enum QVal {
+pub enum QVal {
     Int(i64),
     Float(f64),
     Str(String),

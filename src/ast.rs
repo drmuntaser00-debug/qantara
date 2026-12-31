@@ -7,6 +7,7 @@ pub enum BinOp {
     FloorDiv,
     Mod,
     Pow,
+    MatMul,
     BitOr,
     BitAnd,
     BitXor,
@@ -75,6 +76,12 @@ pub enum Pattern {
     Class {
         name: String,
         fields: Vec<(String, Pattern)>,
+    },
+    Value(String),
+    TypeCapture {
+        name: String,
+        var: Option<String>,
+        inner: Box<Pattern>,
     },
 }
 

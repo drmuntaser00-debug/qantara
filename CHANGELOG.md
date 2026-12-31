@@ -1,3 +1,10 @@
+## v0.44.0 — تغطية TheAlgorithms: صفر أخطاء تحويل، 108 روابط، وربط أعمق (2026-12-31)
+
+- **TheAlgorithms/Python**: التحويل `--lenient` بقى **1608 متحوّل، 0 خطأ/ستاب على مستوى الملفات، 105 متخطّى** (كان 1500 متحوّل و108 خطأ/stub)، والروابط **101 linked / 62 stub من 163** (كانت 76/55 من 131). `cargo check` على الكرت المولّد: **صفر أخطاء** (مع تحذيرات فقط).
+- **المحلل (lexer/parser)**: أرقام خيالية `1j`؛ أعداد أكبر من i64 كـtoken بدل فشل التحليل؛ `@` كعامل ضرب مصفوفات مع رفض واضح؛ `match` كاسم متغير (`match: list[int] = ...`)؛ subject الـmatch بالفواصل وأنماط متعددة/قيم نقطية/`int(x)`؛ كلاس متداخل يُرفع لمستوى الملف؛ `async`/`await` و`type X = ...`؛ `except A, B:`؛ إسناد الشرائح بخطوة؛ `*` في الـfor والـcomprehensions والنداءات؛ tuples في f-string؛ `yield` كتعبير؛ الشرائح المتعددة `a[i:j, k]`.
+- **الأنواع والتوليد**: bitwise على الأعداد؛ `in` على tuple؛ `__neg__`/`__truediv__`/`__delitem__`؛ `@dataclass` مع `__init__` يدوي؛ `__new__` يُتجاهل في lenient؛ تحويل int→float و`List(QVal)`؛ `**kwargs` تُمرَّر كخريطة؛ ثوابت الموديول كـ`__QCONST_`؛ `random.randrange`؛ `math.asin/acos/atan/atan2/sinh/cosh/tanh`؛ `sys.maxsize`؛ إسناد الفهرس المتداخل `d[i][j]`؛ `bool`/`in` للـtuple؛ ربط دوال ترجع أنواعًا مركّبة (Vector/Matrix/tuples).
+- **اختبارات**: `tests/v044.rs`؛ `cargo test --release` يمر عدا اختبار `v039_requests_http_roundtrip` الذي يحتاج تنزيل `ureq` من الإنترنت (بيئة بلا شبكة).
+
 ## v0.43.0 — ربط الموديولات، شيمات stdlib للسيرفرات، وverify --call (2026-12-31)
 
 - **ربط موديولات Python**: حل الاستيراد النسبي والمطلق عبر مجلدات بدون __init__.py، وfrom pkg import submodule بالـalias، وfallback للـstem الفريد؛ TheAlgorithms بقى 76 linked / 55 stub من 131 لينك (قبلها 16/220 من 236).

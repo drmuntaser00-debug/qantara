@@ -27,6 +27,10 @@ impl Gen {
                         let o = self.gen_expr(obj)?;
                         let i = self.gen_expr(idx)?;
                         match ot {
+                            Ty::Class(ref cn) if self.classes.get(cn).map(|c| c.methods.contains_key("__delitem__")).unwrap_or(false) => {
+                                let call = self.gen_method_call(obj, "__delitem__", &[ (**idx).clone() ], &[])?;
+                                out.push_str(&format!("{}; ", call));
+                            }
                             Ty::Dict(_, _) | Ty::DefaultDict(_, _) | Ty::Counter(_) => {
                                 out.push_str(&format!("({}).remove(&({})); ", o, i));
                             }

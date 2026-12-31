@@ -207,8 +207,57 @@ impl Gen {
         code: String,
         what: &str,
     ) -> Result<String, String> {
+        if *target == Ty::Lambda || *actual == Ty::Lambda {
+            return Ok("()".to_string());
+        }
         if *target == Ty::QVal {
-            return self.qval_wrap_value(what, actual, code);
+            if matches!(actual, Ty::Int | Ty::Float | Ty::Str | Ty::Bool) {
+                return self.qval_wrap_value(what, actual, code);
+            }
+            return Ok(self.copy_val(target, code));
+        }
+        if *target == Ty::Float && *actual == Ty::Int {
+            return Ok(format!("(({}) as f64)", code));
+        }
+        if let (Ty::Tuple(ts), Ty::Tuple(as_)) = (target, actual) {
+            if ts.len() == as_.len() && ts.len() <= 5 {
+                let names: Vec<String> = (0..ts.len()).map(|i| format!("__ta{}", i)).collect();
+                let pat = if names.len() == 1 { format!("({},)", names[0]) } else { format!("({})", names.join(", ")) };
+                let mut vals: Vec<String> = Vec::new();
+                for i in 0..ts.len() {
+                    vals.push(self.coerce_value(&ts[i], &as_[i], names[i].clone(), what)?);
+                }
+                let out = if vals.len() == 1 { format!("({},)", vals[0]) } else { format!("({})", vals.join(", ")) };
+                return Ok(format!("{{ let {} = {}; {} }}", pat, code, out));
+            }
+        }
+        if let (Ty::List(t), Ty::List(a)) = (target, actual) {
+            if code.trim() == "vec![]" {
+                return Ok(format!("Vec::<{}>::new()", t.rust()));
+            }
+            if **t == Ty::QVal && matches!(&**a, Ty::Int | Ty::Float | Ty::Str | Ty::Bool) {
+                let wrap = self.qval_wrap_value(what, a, "__x".to_string())?;
+                return Ok(format!(
+                    "((({}).clone()).into_iter().map(|__x: {}| {}).collect::<Vec<QVal>>())",
+                    code, a.rust(), wrap
+                ));
+            }
+            if **t == Ty::Float && **a == Ty::Int {
+                return Ok(format!(
+                    "((({}).clone()).into_iter().map(|__x: {}| (__x) as f64).collect::<Vec<f64>>())",
+                    code, a.rust()
+                ));
+            }
+            if **t == Ty::QVal && **a == Ty::QVal {
+                return Ok(self.copy_val(target, code));
+            }
+            if t != a {
+                let conv = self.coerce_value(t, a, "__x".to_string(), what)?;
+                return Ok(format!(
+                    "((({}).clone()).into_iter().map(|__x: {}| {}).collect::<Vec<{}>>())",
+                    code, a.rust(), conv, t.rust()
+                ));
+            }
         }
         Ok(self.copy_val(target, code))
     }

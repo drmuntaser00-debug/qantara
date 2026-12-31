@@ -614,6 +614,7 @@ impl Gen {
             &self.modules,
         );
         self.qval = qv;
+        let body_out_start = self.out.len();
         if let Some(body) = body_ir {
             self.hoist_ir_locals(body);
             for st in body {
@@ -627,6 +628,12 @@ impl Gen {
                 if !self.try_stmt(st) {
                     break;
                 }
+            }
+        }
+        if !is_gen && mi.ret != Ty::Unit {
+            let body_txt = self.out[body_out_start..].to_string();
+            if !body_txt.contains("return") && !body_txt.contains("panic!") && !body_txt.contains("__qraise") {
+                self.line(&format!("panic!(\"NotImplementedError: method {}.{} could not be lowered\")", struct_class, emit_name));
             }
         }
         if is_gen {

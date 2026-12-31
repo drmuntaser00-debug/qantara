@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{BinOp, BoolOp, CmpOp, Expr, FStrPart, Pattern, Stmt, UnOp};
 use crate::types::{
+    types_compatible,
     bind_call, collect_program, BoundArg, BoundCall, elem_type_of_iter, infer_ty, module_attr_ty, path_name,
     stmts_have_yield, is_builtin_exception, ArgDefault, ClassInfo, FuncSig, MethodInfo, ModuleEnv, Ty,
     SUPPORTED_MODULES,
@@ -54,6 +55,9 @@ pub(crate) fn rust_ident(n: &str) -> String {
 /// keywords become raw identifiers (`r#fn`); words that cannot be raw
 /// identifiers get a `_q` suffix instead.
 pub(crate) fn member_ident(n: &str) -> String {
+    if n == "HashMap" {
+        return "HashMap__q".to_string();
+    }
     if matches!(n, "self" | "Self" | "super" | "crate" | "true" | "false") {
         format!("{}_q", n)
     } else {
@@ -277,6 +281,7 @@ pub(crate) struct Gen {
     pub(crate) warnings: Vec<String>,
     pub(crate) qval: HashSet<String>,
     pub(crate) skipped_classes: HashSet<String>,
+    pub(crate) module_consts: HashMap<String, (Ty, String)>,
 }
 
 #[derive(Clone, Default)]
@@ -643,6 +648,7 @@ pub(crate) fn bin_sym(op: BinOp) -> &'static str {
         BinOp::BitOr => "|",
         BinOp::BitAnd => "&",
         BinOp::BitXor => "^",
+        BinOp::MatMul => "@",
     }
 }
 
@@ -819,6 +825,7 @@ pub fn generate_collect_full(
         warnings: Vec::new(),
         qval: HashSet::new(),
         skipped_classes: HashSet::new(),
+        module_consts: HashMap::new(),
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -830,6 +837,41 @@ pub fn generate_collect_full(
         }
         stmts.iter().any(func_has_try)
     };
+    {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for st in stmts {
+            match st {
+                Stmt::Assign { name, .. } | Stmt::AnnAssign { name, .. } => {
+                    *counts.entry(name.clone()).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+        fn lit(item: &Expr) -> Option<(Ty, String)> {
+            match item {
+                Expr::Int(n) => Some((Ty::Int, format!("{}i64", n))),
+                Expr::Float(f) => Some((Ty::Float, format!("{:?}f64", f))),
+                Expr::Bool(b) => Some((Ty::Bool, if *b { "true".to_string() } else { "false".to_string() })),
+                Expr::Unary { op: crate::ast::UnOp::Neg, e } => {
+                    let (t, c) = lit(e)?;
+                    Some((t, format!("-({})", c)))
+                }
+                _ => None,
+            }
+        }
+        for st in stmts {
+            match st {
+                Stmt::Assign { name, value } | Stmt::AnnAssign { name, default: Some(value), .. } => {
+                    if counts.get(name).copied().unwrap_or(0) == 1 {
+                        if let Some((t, c)) = lit(value) {
+                            g.module_consts.insert(name.clone(), (t, c));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     let order = g.class_order.clone();
     for cname in &order {
         if !lenient && g.errors.len() >= g.max_errors {
@@ -901,6 +943,9 @@ pub fn generate_collect_full(
             }
             let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
             let mut penv: HashMap<String, Ty> = HashMap::new();
+            for (k, (t, _)) in &g.module_consts {
+                penv.insert(k.clone(), t.clone());
+            }
             if let Some(sig) = g.funcs.get(name) {
                 for (p, t) in params.iter().zip(sig.params.iter()) {
                     let pt = if p.vararg {
@@ -991,6 +1036,19 @@ pub fn generate_collect_full(
         return Err(std::mem::take(&mut g.errors));
     }
     g.out.push_str("}\n");
+    if !g.module_consts.is_empty() {
+        let mut decls = String::new();
+        let mut keys: Vec<&String> = g.module_consts.keys().collect();
+        keys.sort();
+        for k in keys {
+            let (t, c) = &g.module_consts[k];
+            decls.push_str(&format!("const __QCONST_{}: {} = {};\n", k, t.rust(), c));
+        }
+        let main_pos = g.out.find("\nfn main() {").map(|i| i + 1).unwrap_or(g.out.len());
+        let tail = g.out.split_off(main_pos);
+        g.out.push_str(&decls);
+        g.out.push_str(&tail);
+    }
     let body = std::mem::take(&mut g.out);
     if lenient {
         for w in &g.warnings {
@@ -1350,6 +1408,35 @@ impl Gen {
                 ))
             }
             Pattern::None => Ok((format!("__qis_none(&({}))", acc), Vec::new())),
+            Pattern::Value(p) => {
+                let path_expr: Expr = {
+                    let parts: Vec<&str> = p.split('.').collect();
+                    let mut e = Expr::Name(parts[0].to_string());
+                    for seg in &parts[1..] {
+                        e = Expr::Attr { obj: Box::new(e), name: seg.to_string() };
+                    }
+                    e
+                };
+                let rhs = self.gen_expr(&path_expr)?;
+                let rt = self.expr_ty(&path_expr)?;
+                let eq = if *sty == Ty::QVal || rt == Ty::QVal {
+                    format!("__qval_eq({}, {})", self.qval_ref(sty, acc), self.qval_ref(&rt, &rhs))
+                } else {
+                    format!("(({}) == ({}))", acc, rhs)
+                };
+                Ok((eq, Vec::new()))
+            }
+            Pattern::TypeCapture { name, inner, .. } => {
+                let ok_ty = match name.as_str() {
+                    "int" => *sty == Ty::Int,
+                    "float" => *sty == Ty::Float || *sty == Ty::Int,
+                    "str" => *sty == Ty::Str,
+                    "bool" => *sty == Ty::Bool,
+                    _ => true,
+                };
+                let (c, b) = self.gen_pattern(inner, sty, acc)?;
+                if ok_ty { Ok((c, b)) } else { Ok((format!("false && ({})", c), b)) }
+            }
             Pattern::Seq(items) => match sty {
                 Ty::List(inner) => {
                     let mut conds: Vec<String> = vec![format!("(({}).len() == {})", acc, items.len())];
@@ -1473,6 +1560,24 @@ impl Gen {
                         items.push(self.coerce_value(&et, &at, code, "argument")?);
                     }
                     parts.push(format!("vec![{}]", items.join(", ")));
+                }
+                BoundArg::KwMap(splat) => {
+                    let at = self.expr_ty(splat)?;
+                    let code = self.gen_expr(splat)?;
+                    let target = params[i].clone();
+                    let val_t = match &at {
+                        Ty::Dict(_, v) => (**v).clone(),
+                        _ => Ty::QVal,
+                    };
+                    if val_t == target {
+                        parts.push(self.copy_val(&target, code));
+                    } else {
+                        let conv = self.coerce_value(&target, &val_t, "v".to_string(), "kwarg")?;
+                        parts.push(format!(
+                            "(({}).into_iter().map(|(k, v)| (k, {})).collect::<HashMap<String, {}>>())",
+                            code, conv, target.rust()
+                        ));
+                    }
                 }
                 BoundArg::Kw(pairs, kt) => {
                     let mut body = format!(

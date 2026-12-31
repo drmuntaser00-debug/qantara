@@ -108,6 +108,7 @@ fn enc_binop(op: BinOp) -> Json {
         BinOp::BitOr => "bitor",
         BinOp::BitAnd => "bitand",
         BinOp::BitXor => "bitxor",
+        BinOp::MatMul => "matmul",
     })
 }
 
@@ -164,6 +165,10 @@ fn enc_pattern(p: &Pattern) -> Json {
         Pattern::Seq(items) => {
             obj(vec![("k", s("seq")), ("items", Json::Arr(items.iter().map(enc_pattern).collect()))])
         }
+        Pattern::Value(v) => obj(vec![("k", s("value")), ("v", s(v))]),
+        Pattern::TypeCapture { name, inner, .. } => obj(vec![
+            ("k", s("typecapture")), ("name", s(name)), ("inner", enc_pattern(inner))
+        ]),
         Pattern::Class { name, fields } => obj(vec![
             ("k", s("class")),
             ("name", s(name)),

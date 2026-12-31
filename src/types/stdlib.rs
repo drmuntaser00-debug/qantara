@@ -175,6 +175,7 @@ pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
         ("math", "pi") | ("math", "e") | ("math", "tau") | ("math", "inf") | ("math", "nan") => Ok(Ty::Float),
         ("sys", "argv") => Ok(Ty::List(Box::new(Ty::Str))),
         ("sys", "version") => Ok(Ty::Str),
+        ("sys", "maxsize") => Ok(Ty::Int),
         ("sys", "stderr") => Ok(Ty::Stderr),
         ("os", "environ") => Ok(Ty::Environ),
         ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
@@ -219,7 +220,7 @@ pub fn module_call_ty(
         "math" => {
             no_kwargs(&format!("math.{}", symbol), kwargs)?;
             match symbol {
-                "sqrt" | "sin" | "cos" | "tan" | "exp" | "fabs" => {
+                "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sinh" | "cosh" | "tanh" | "exp" | "fabs" => {
                     need_args(symbol, args, 1)?;
                     let t = arg(0)?;
                     if !t.numeric() {
@@ -231,6 +232,13 @@ pub fn module_call_ty(
                     need_args(symbol, args, 1)?;
                     if !arg(0)?.numeric() {
                         return Err(format!("math.{}() needs a number", symbol));
+                    }
+                    Ok(Ty::Float)
+                }
+                "atan2" => {
+                    need_args("math.atan2", args, 2)?;
+                    if !arg(0)?.numeric() || !arg(1)?.numeric() {
+                        return Err("math.atan2() needs numbers".to_string());
                     }
                     Ok(Ty::Float)
                 }
@@ -365,6 +373,17 @@ pub fn module_call_ty(
                 "random" => {
                     need_args(symbol, args, 0)?;
                     Ok(Ty::Float)
+                }
+                "randrange" => {
+                    if args.is_empty() || args.len() > 3 {
+                        return Err("random.randrange() takes 1 to 3 arguments".to_string());
+                    }
+                    for a in args {
+                        if infer_ty(a, env, funcs, classes, modules)? != Ty::Int {
+                            return Err("random.randrange() needs integer bounds".to_string());
+                        }
+                    }
+                    Ok(Ty::Int)
                 }
                 "randint" => {
                     need_args(symbol, args, 2)?;

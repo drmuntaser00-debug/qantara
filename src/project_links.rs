@@ -119,6 +119,9 @@ fn is_rust_keyword(s: &str) -> bool {
 }
 
 fn rust_ident_for(n: &str) -> String {
+    if n == "HashMap" {
+        return "HashMap__q".to_string();
+    }
     if is_rust_keyword(n) && !matches!(n, "self" | "Self" | "super" | "crate" | "true" | "false")
     {
         format!("r#{}", n)
@@ -420,7 +423,7 @@ fn stub_body_for_ret(ret: &str) -> Option<&'static str> {
         "String" | "&str" | "&'static str" => Some("return \"\""),
         "()" => Some("pass"),
         "Vec<i64>" | "Vec<f64>" | "Vec<String>" | "Vec<bool>" | "Vec<QVal>" => Some("return []"),
-        _ => None,
+        _ => Some("pass"),
     }
 }
 
@@ -1256,6 +1259,7 @@ struct PyModule {
     class_src: HashMap<String, String>,
     const_vals: HashMap<String, String>,
     rust_classes: HashSet<String>,
+    qval_classes: HashSet<String>,
 }
 
 
@@ -1422,6 +1426,13 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                             || rust.contains(&format!("struct {} {{ ", rn))
                         {
                             m.rust_classes.insert(name.clone());
+                        }
+                        let marker = format!("impl {} {{", rn);
+                        if let Some(pos) = rust.find(&marker) {
+                            let end = rust[pos..].find("\n}").map(|e| pos + e).unwrap_or(rust.len());
+                            if rust[pos..end].contains("QVal") {
+                                m.qval_classes.insert(name.clone());
+                            }
                         }
                     }
                     Stmt::Assign { name, value } => {
@@ -1915,7 +1926,7 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                                     }
                                 } else if target.classes.contains(n) {
                                     let mut linked = false;
-                                    if local == *n && target.rust_classes.contains(n) {
+                                    if local == *n && target.rust_classes.contains(n) && !target.qval_classes.contains(n) {
                                         if let Some(csrc) = target.class_src.get(n) {
                                             stubs_src.push_str("\n\n");
                                             stubs_src.push_str(csrc);
