@@ -16,6 +16,8 @@ jobs:
         run: |
           base64 -d .qpatch421.b64 | gunzip > .qpatch421.py
           python3 .qpatch421.py .
+          # the patch script carries an older copy of the test; keep the committed one
+          git checkout -- tests/v0421.rs
       - name: Build and full test suite
         run: |
           cargo build --release
