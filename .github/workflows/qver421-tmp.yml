@@ -1,0 +1,28 @@
+name: qver421
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bump version
+        run: python3 .qver421.py
+      - name: Commit version bump
+        run: |
+          git config user.name "pally"
+          git config user.email "pally@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock CHANGELOG.md README.md
+          git commit -m "v0.42.1: Cargo/CHANGELOG/README 0.42.1"
+          git push
+      - name: Remove temp files
+        run: |
+          git rm -q .qver421.py .qpatch421.b64 .github/workflows/qpatch421-tmp.yml .github/workflows/qver421-tmp.yml
+          git rm -q -f --ignore-unmatch .qpatch421.py
+          git commit -m "v0.42.1: remove temporary patch files"
+          git push
