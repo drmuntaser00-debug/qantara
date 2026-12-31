@@ -1,0 +1,53 @@
+name: qcheck421
+
+on:
+  workflow_dispatch:
+
+jobs:
+  thealgorithms:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build qantara
+        run: cargo build --release
+      - name: Convert and check TheAlgorithms
+        run: |
+          curl -sL https://codeload.github.com/TheAlgorithms/Python/tar.gz/refs/heads/master -o /tmp/algo.tgz
+          mkdir -p /tmp/algo && tar xzf /tmp/algo.tgz -C /tmp/algo --strip-components=1
+          ./target/release/qantara build /tmp/algo -o /tmp/algo-out --lenient --quiet 2>/tmp/algo-conv.log || echo "CONV_EXIT=$?"
+          python3 - <<'PY'
+          import json
+          r = json.load(open('/tmp/algo-out/report.json'))
+          print('SUMMARY', r['summary'])
+          PY
+          cd /tmp/algo-out
+          cargo check 2>/tmp/algo-check.log; echo "CHECK_EXIT=$?"
+          echo "ERRORCOUNT=$(grep -c '^error' /tmp/algo-check.log)"
+          grep -m6 -A4 '^error' /tmp/algo-check.log || true
+          grep -n 'factorial_recursive' src/py/maths_factorial.rs | head -5 || true
+          grep -c 'NotImplementedError' src/py/maths_factorial.rs || true
+
+  httpie:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build qantara
+        run: cargo build --release
+      - name: Convert, build and run HTTPie
+        run: |
+          curl -sL https://codeload.github.com/httpie/cli/tar.gz/refs/heads/master -o /tmp/httpie.tgz
+          mkdir -p /tmp/httpie && tar xzf /tmp/httpie.tgz -C /tmp/httpie --strip-components=1
+          ./target/release/qantara build /tmp/httpie -o /tmp/httpie-out --lenient --quiet 2>/tmp/httpie-conv.log || echo "CONV_EXIT=$?"
+          python3 - <<'PY'
+          import json
+          r = json.load(open('/tmp/httpie-out/report.json'))
+          print('SUMMARY', r['summary'])
+          print('ENTRY', r.get('entry'))
+          PY
+          cd /tmp/httpie-out
+          cargo build 2>/tmp/httpie-build.log; echo "BUILD_EXIT=$?"
+          grep -m8 -A4 '^error' /tmp/httpie-build.log || true
+          ls target/debug | head -20
+          if [ -x target/debug/httpie ]; then target/debug/httpie --help >/tmp/help.txt 2>/tmp/help.err; echo "HELP_EXIT=$?"; head -5 /tmp/help.txt; else echo "NO_BINARY"; fi
