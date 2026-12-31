@@ -90,16 +90,20 @@ jobs:
           python3 /tmp/qt/app.py > /tmp/qt/py1.txt
           python3 /tmp/qt/app2.py > /tmp/qt/py2.txt
           ./target/release/qantara build /tmp/qt -o /tmp/qt-out --lenient
+          set +e
           (cd /tmp/qt-out && cargo run --quiet) > /tmp/qt/rs.txt 2>/tmp/qt/rs.err
+          rc=$?
           cat /tmp/qt/py1.txt /tmp/qt/py2.txt > /tmp/qt/py.txt
           echo '--- py'; cat /tmp/qt/py.txt
           echo '--- rs'; cat /tmp/qt/rs.txt
           echo '--- rs err'; cat /tmp/qt/rs.err
+          [ $rc -eq 0 ] || exit $rc
           diff /tmp/qt/py.txt /tmp/qt/rs.txt
           ./target/release/qantara verify /tmp/qt/calc.py --call add --args '1,2' > /tmp/qt/verify.json
           cat /tmp/qt/verify.json
           grep -q '"output_match":true' /tmp/qt/verify.json
       - name: Commit
+        if: success()
         run: |
           git config user.name "qantara-bot"
           git config user.email "actions@users.noreply.github.com"
