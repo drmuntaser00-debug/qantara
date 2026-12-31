@@ -107,7 +107,7 @@ impl Gen {
             let parts = self.gen_bound(&info.init_args, &bound)?;
             return Ok(format!(
                 "Rc::new(RefCell::new({}::new({})))",
-                name,
+                member_ident(name),
                 parts.join(", ")
             ));
         }

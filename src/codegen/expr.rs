@@ -1327,14 +1327,14 @@ impl Gen {
                                 return Err("namedtuple index out of range".to_string());
                             }
                             let f = &fields[idx2 as usize];
-                            Ok(format!("({}).borrow().{}.clone()", o, f))
+                            Ok(format!("({}).borrow().{}.clone()", o, member_ident(f)))
                         } else {
                             let iv = self.gen_expr(idx)?;
                             let mut arms = Vec::new();
                             for (i, f) in fields.iter().enumerate() {
                                 arms.push(format!(
                                     "{}usize => ({}).borrow().{}.clone()",
-                                    i, o, f
+                                    i, o, member_ident(f)
                                 ));
                             }
                             Ok(format!(
@@ -1464,7 +1464,7 @@ impl Gen {
                         }
                         if let Some(m) = info.methods.get(name) {
                             if m.is_property {
-                                return Ok(format!("self.{}()", name));
+                                return Ok(format!("self.{}()", member_ident(name)));
                             }
                             return Err(format!("'{}' is a method; call it with ()", name));
                         }
@@ -1474,7 +1474,7 @@ impl Gen {
                                 cname, name
                             ));
                         }
-                        return Ok(format!("self.{}.clone()", name));
+                        return Ok(format!("self.{}.clone()", member_ident(name)));
                     }
                 }
                 let ot = self.expr_ty(obj)?;
@@ -1494,7 +1494,7 @@ impl Gen {
                         if let Some(m) = info.methods.get(name) {
                             if m.is_property {
                                 let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
-                                return Ok(format!("({}).{}().{}()", o, borrow, name));
+                                return Ok(format!("({}).{}().{}()", o, borrow, member_ident(name)));
                             }
                             return Err(format!("'{}' is a method; call it with ()", name));
                         }
@@ -1504,7 +1504,7 @@ impl Gen {
                                 cname, name
                             ));
                         }
-                        Ok(format!("({}).borrow().{}.clone()", o, name))
+                        Ok(format!("({}).borrow().{}.clone()", o, member_ident(name)))
                     }
                     Ty::Args(info) => {
                         if let Some(sp) = info.specs.iter().find(|sp| sp.name.as_str() == name) {
@@ -1875,7 +1875,12 @@ impl Gen {
                             &self.modules,
                         )?;
                         let parts = self.gen_bound(&m.params, &bound)?;
-                        return Ok(format!("{}::{}({})", cn, name, parts.join(", ")));
+                        return Ok(format!(
+                            "{}::{}({})",
+                            member_ident(cn),
+                            member_ident(name),
+                            parts.join(", ")
+                        ));
                     }
                 }
             }
@@ -1926,7 +1931,7 @@ impl Gen {
                             .find(|(n, _)| n == f)
                             .map(|(_, t)| t.clone())
                             .unwrap_or(Ty::QVal);
-                        let raw = format!("__nt.borrow().{}.clone()", f);
+                        let raw = format!("__nt.borrow().{}.clone()", member_ident(f));
                         let wrapped = self.qval_wrap_value(f, &fty, raw)?;
                         body.push_str(&format!(
                             " __d.insert(\"{}\".to_string(), {});",
@@ -1963,10 +1968,19 @@ impl Gen {
                 )?;
                 let parts = self.gen_bound(&m.params, &bound)?;
                 if m.is_static {
-                    return Ok(format!("{}::{}({})", cname, name, parts.join(", ")));
+                    return Ok(format!(
+                        "{}::{}({})",
+                        member_ident(&cname),
+                        member_ident(name),
+                        parts.join(", ")
+                    ));
                 }
                 if matches!(obj, Expr::Name(n) if n == "self") {
-                    return Ok(format!("self.{}({})", name, parts.join(", ")));
+                    return Ok(format!(
+                        "self.{}({})",
+                        member_ident(name),
+                        parts.join(", ")
+                    ));
                 }
                 let o = self.gen_expr(obj)?;
                 let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
@@ -1974,7 +1988,7 @@ impl Gen {
                     "({}).{}().{}({})",
                     o,
                     borrow,
-                    name,
+                    member_ident(name),
                     parts.join(", ")
                 ))
             }

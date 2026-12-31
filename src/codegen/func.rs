@@ -74,12 +74,12 @@ impl Gen {
         }
         let mut fl = Vec::new();
         for (fname, fty) in &info.fields {
-            fl.push(format!("{}: {}", fname, self.sig_rust(fty)));
+            fl.push(format!("{}: {}", member_ident(fname), self.sig_rust(fty)));
         }
         if fl.is_empty() {
-            self.line(&format!("struct {} {{}}", info.name));
+            self.line(&format!("struct {} {{}}", member_ident(&info.name)));
         } else {
-            self.line(&format!("struct {} {{ {} }}", info.name, fl.join(", ")));
+            self.line(&format!("struct {} {{ {} }}", member_ident(&info.name), fl.join(", ")));
         }
         self.indent += 1;
         // constructor
@@ -98,7 +98,7 @@ impl Gen {
                 }
             })
             .collect();
-        self.line(&format!("impl {} {{", info.name));
+        self.line(&format!("impl {} {{", member_ident(&info.name)));
         self.indent += 1;
         self.line(&format!(
             "fn new({}) -> Self {{",
@@ -152,7 +152,7 @@ impl Gen {
             }
             let init_text: Vec<String> = inits
                 .iter()
-                .map(|(n, v)| format!("{}: {}", n, v))
+                .map(|(n, v)| format!("{}: {}", member_ident(n), v))
                 .collect();
             self.line(&format!(
                 "let mut __qself: Self = Self {{ {} }};",
@@ -247,7 +247,7 @@ impl Gen {
             .collect();
         let init_text: Vec<String> = ordered
             .iter()
-            .map(|(n, v)| format!("{}: {}", n, v))
+            .map(|(n, v)| format!("{}: {}", member_ident(n), v))
             .collect();
         if info.methods.contains_key("__post_init__") {
             self.line(&format!(
@@ -257,7 +257,7 @@ impl Gen {
             self.line("__qself.__post_init__();");
             self.line("__qself");
         } else {
-            self.line(&format!("{} {{ {} }}", info.name, init_text.join(", ")));
+            self.line(&format!("{} {{ {} }}", member_ident(&info.name), init_text.join(", ")));
         }
         self.indent -= 1;
         self.line("}");
@@ -346,12 +346,12 @@ impl Gen {
         }
         let mut fl = Vec::new();
         for (fname, fty) in &info.fields {
-            fl.push(format!("{}: {}", fname, self.sig_rust(fty)));
+            fl.push(format!("{}: {}", member_ident(fname), self.sig_rust(fty)));
         }
         if fl.is_empty() {
-            self.line(&format!("struct {} {{}}", info.name));
+            self.line(&format!("struct {} {{}}", member_ident(&info.name)));
         } else {
-            self.line(&format!("struct {} {{ {} }}", info.name, fl.join(", ")));
+            self.line(&format!("struct {} {{ {} }}", member_ident(&info.name), fl.join(", ")));
         }
         self.indent += 1;
         // constructor
@@ -370,7 +370,7 @@ impl Gen {
                 }
             })
             .collect();
-        self.line(&format!("impl {} {{", info.name));
+        self.line(&format!("impl {} {{", member_ident(&info.name)));
         self.indent += 1;
         self.line(&format!(
             "fn new({}) -> Self {{",
@@ -443,9 +443,9 @@ impl Gen {
             .collect();
         let init_text: Vec<String> = ordered
             .iter()
-            .map(|(n, v)| format!("{}: {}", n, v))
+            .map(|(n, v)| format!("{}: {}", member_ident(n), v))
             .collect();
-        self.line(&format!("{} {{ {} }}", info.name, init_text.join(", ")));
+        self.line(&format!("{} {{ {} }}", member_ident(&info.name), init_text.join(", ")));
         self.indent -= 1;
         self.line("}");
         self.env = saved_env;
@@ -560,7 +560,7 @@ impl Gen {
                 ps.push(format!("mut {}: {}", pn, self.sig_rust(t)));
             }
         }
-        self.line(&format!("fn {}({}) -> {} {{", rust_ident(emit_name), ps.join(", "), self.sig_rust(&mi.ret)));
+        self.line(&format!("fn {}({}) -> {} {{", member_ident(emit_name), ps.join(", "), self.sig_rust(&mi.ret)));
         self.indent += 1;
         let saved_env = std::mem::take(&mut self.env);
         let saved_decl = std::mem::take(&mut self.declared);
@@ -707,17 +707,18 @@ impl Gen {
     /// stubs) for a class whose full translation failed, so references to the
     /// class name and its methods still compile.
     pub(crate) fn emit_stub_class(&mut self, name: &str, info: &ClassInfo) {
+        let rname = member_ident(name);
         let mut fl = Vec::new();
         for (fname, fty) in &info.fields {
-            fl.push(format!("{}: {}", fname, self.sig_rust(fty)));
+            fl.push(format!("{}: {}", member_ident(fname), self.sig_rust(fty)));
         }
         if fl.is_empty() {
-            self.line(&format!("struct {} {{}}", name));
+            self.line(&format!("struct {} {{}}", rname));
         } else {
-            self.line(&format!("struct {} {{ {} }}", name, fl.join(", ")));
+            self.line(&format!("struct {} {{ {} }}", rname, fl.join(", ")));
         }
         self.indent += 1;
-        self.line(&format!("impl {} {{", name));
+        self.line(&format!("impl {} {{", rname));
         self.indent += 1;
         let params: Vec<String> = info
             .init_params
@@ -768,7 +769,7 @@ impl Gen {
                 }
             }
             let ret = self.sig_rust(&mi.ret);
-            self.line(&format!("fn {}({}) -> {} {{", rust_ident(&mname), ps.join(", "), ret));
+            self.line(&format!("fn {}({}) -> {} {{", member_ident(&mname), ps.join(", "), ret));
             self.indent += 1;
             self.line(&format!(
                 "panic!(\"{{}}\", \"NotImplementedError: qantara skipped class {}\");",
@@ -968,7 +969,7 @@ impl Gen {
         );
         self.line(&format!(
             "fn {}({}) -> {} {{",
-            rust_ident(emit_name),
+            member_ident(emit_name),
             ps.join(", "),
             self.sig_rust(&mi.ret)
         ));

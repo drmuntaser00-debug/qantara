@@ -50,6 +50,17 @@ pub(crate) fn rust_ident(n: &str) -> String {
 }
 
 
+/// Identifier for a generated class, field, method or enum variant. Rust
+/// keywords become raw identifiers (`r#fn`); words that cannot be raw
+/// identifiers get a `_q` suffix instead.
+pub(crate) fn member_ident(n: &str) -> String {
+    if matches!(n, "self" | "Self" | "super" | "crate" | "true" | "false") {
+        format!("{}_q", n)
+    } else {
+        rust_ident(n)
+    }
+}
+
 fn kw_rename(n: &str) -> String {
     if is_rust_keyword_ident(n)
         && !matches!(n, "self" | "Self" | "super" | "crate" | "true" | "false")
@@ -1417,7 +1428,7 @@ impl Gen {
                         let (c, b) = self.gen_pattern(
                             p2,
                             &fty,
-                            &format!("({}).borrow().{}.clone()", acc, fname),
+                            &format!("({}).borrow().{}.clone()", acc, member_ident(fname)),
                         )?;
                         conds.push(c);
                         binds.extend(b);

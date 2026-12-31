@@ -944,6 +944,38 @@ pub(crate) fn first_yield_ty(
     None
 }
 
+/// Infer a function's return type. When the body returns nothing because its
+/// only return expression calls the function itself (e.g.
+/// `return 1 if n in {0, 1} else n * fact(n - 1)`), retry with each primitive
+/// type assumed as this function's own return type; the assumption only
+/// affects recursive self-calls, so the first candidate that type-checks the
+/// body is the function's real return type.
+pub(crate) fn infer_return_recursive(
+    name: &str,
+    body: &[Stmt],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Ty {
+    let first = infer_return(body, env, funcs, classes, modules);
+    if first != Ty::Unit {
+        return first;
+    }
+    for cand in [Ty::Int, Ty::Float, Ty::Str, Ty::Bool] {
+        let mut f2 = funcs.clone();
+        match f2.get_mut(name) {
+            Some(sig) => sig.ret = cand,
+            None => continue,
+        }
+        let r = infer_return(body, env, &f2, classes, modules);
+        if r != Ty::Unit {
+            return r;
+        }
+    }
+    first
+}
+
 pub(crate) fn infer_return(
     body: &[Stmt],
     env: &HashMap<String, Ty>,
@@ -1952,7 +1984,14 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 };
                 env.insert(p.name.clone(), pt);
             }
-            let ret = infer_return(body, &env, &funcs_prev, &classes_prev, &modules);
+            let ret = infer_return_recursive(
+                name,
+                body,
+                &env,
+                &funcs_prev,
+                &classes_prev,
+                &modules,
+            );
             sig.ret = ret;
             funcs.insert(name.clone(), sig);
         }

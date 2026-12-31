@@ -212,7 +212,7 @@ impl Gen {
                             attr, fty, vty
                         ));
                     }
-                    self.line(&format!("self.{} = {};", attr, val));
+                    self.line(&format!("self.{} = {};", member_ident(attr), val));
                     return Ok(());
                 }
                 let oty = self.expr_ty(obj)?;
@@ -241,7 +241,12 @@ impl Gen {
                     ));
                 }
                 let ocode = self.gen_expr(obj)?;
-                let l = format!("({}).borrow_mut().{} = {};", ocode, attr, val);
+                let l = format!(
+                    "({}).borrow_mut().{} = {};",
+                    ocode,
+                    member_ident(attr),
+                    val
+                );
                 self.line(&l);
                 Ok(())
             }
@@ -1277,9 +1282,9 @@ impl Gen {
                             attr, fty, vty
                         ));
                     }
-                    let cur_code = format!("self.{}", attr);
+                    let cur_code = format!("self.{}", member_ident(attr));
                     let combined = self.aug_combine(op, &fty, &cur_code, value, &vty, &raw_rhs)?;
-                    self.line(&format!("self.{} = {};", attr, combined));
+                    self.line(&format!("self.{} = {};", member_ident(attr), combined));
                     return Ok(());
                 }
                 let oty = self.expr_ty(obj)?;
@@ -1309,7 +1314,7 @@ impl Gen {
                 let l = format!(
                     "{{ let __cur = ({o}).borrow().{a}.clone(); ({o}).borrow_mut().{a} = {v}; }}",
                     o = ocode,
-                    a = attr,
+                    a = member_ident(attr),
                     v = combined
                 );
                 self.line(&l);

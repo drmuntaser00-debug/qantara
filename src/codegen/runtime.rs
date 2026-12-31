@@ -1783,6 +1783,8 @@ fn __qfactorial(n: i64) -> i64 {
 fn __qenviron_get(key: &str, def: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| def.to_string())
 }
+#[derive(Clone, Copy)]
+struct QStderr;
 fn __qstderr_write(s: &str) {
     let _ = std::io::stderr().write_all(s.as_bytes());
 }

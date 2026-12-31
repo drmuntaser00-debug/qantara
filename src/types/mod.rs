@@ -109,7 +109,9 @@ impl Ty {
             Ty::Deque(t) => format!("VecDeque<{}>", t.rust()),
             Ty::DefaultDict(k, v) => format!("HashMap<{}, {}>", k.rust(), v.rust()),
             Ty::Counter(t) => format!("HashMap<{}, i64>", t.rust()),
-            Ty::Class(name) => format!("Rc<RefCell<{}>>", name),
+            Ty::Class(name) => {
+                format!("Rc<RefCell<{}>>", crate::codegen::member_ident(name))
+            }
             Ty::File => "QFile".to_string(),
             Ty::Json => "QJson".to_string(),
             Ty::Date => "QDate".to_string(),
