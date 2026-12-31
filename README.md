@@ -1,5 +1,12 @@
 # قنطرة (Qantara)
 
+## ما الجديد في v0.47.0
+
+- **backend مباشر: ARM64 (AArch64) asm** — `qantara emit-asm file.py -o out.s --arch arm64` و`qantara file.py --target asm --arch arm64 -o out.s`: مولّد تعليمات AArch64 (GNU as) لينكس مباشرة من شجرة Python المحلّلة، مكمّل لـbackend الـx86-64 ومن غير Rust ولا rustc ولا libc؛ الملف الناتج يتجمّع بـ`aarch64-linux-gnu-gcc -nostdlib -static` ويتشغّل على ARM64 (أو بـ`qemu-aarch64`).
+- **نفس التمثيل والـruntime**: نفس تمثيل القيم الموسوم (i64: int بعمق 61 بت، bool، None، float كمؤشر f64، str [طول+بايتات]، list [طول/سعة/بيانات]) ونفس مصدر الـruntime (`src/wasm/runtime.rs` + `SHIFT_RT`)؛ `src/asm/arm64.rs` بيولّد تعليمات AArch64 للـintrinsics (تحميل/تخزين 8/32/64، `mmap` بنداء `svc #0` رقم 222، `write` 64، `exit_group` 94، وعمليات الـfloat بـ`fadd/fsub/fmul/fdiv/fcmp/fcvt/frint`)، مع نفس طباعة الأعداد العشرية والعائمة المطابقة لـ`repr` في بايثون ونفس trap القسمة على صفر (خروج بكود 1).
+- **الاختبارات**: `tests/asm_arm64.rs` (9 اختبارات) يتجمّع بـ`aarch64-linux-gnu-gcc -nostdlib -static` ويتشغّل تحت `qemu-aarch64` ويقارن stdout بالبايت مع `python3` لنفس الـ9 fixtures في `fixtures_wasm/` + trap القسمة على صفر + رفض الميزات غير المدعومة + CLI (`emit-asm --arch arm64`، `--target asm --arch arm64`، `--arch aarch64`، رفض arch غير مدعوم)؛ CI بينزّل `gcc-aarch64-linux-gnu` و`qemu-user` في خطوة الاختبار، والاختبارات تتخطّى بلطف لو الأدوات مش موجودة.
+- **الحدود**: نفس نطاق x86-64/WASM بالظبط (Python فقط، نفس المرفوض: import/classes/try/with/match/comprehensions/dicts/tuples/sets/slices/f-string specs/…، أعداد خارج ±2^60)؛ المخرج لينكس ARM64 (AArch64) فقط.
+
 ## ما الجديد في v0.46.0
 
 - **backend مباشر: x86-64 asm** — `qantara emit-asm file.py -o out.s` و`qantara file.py --target asm -o out.s`: مولّد تعليمات x86-64 (GNU as، صيغة AT&T) مباشرة من شجرة Python المحلّلة، من غير Rust ولا rustc؛ الملف الناتج يتجمّع ويتوصّل بـ`cc -nostdlib -static` (من غير libc) ويتشغّل على لينكس x86-64.
@@ -726,3 +733,38 @@ qantara emit-asm fixtures_wasm/01_arith.py --arch x86_64 -o arith.s
 **الاختبارات**: `tests/asm.rs` يولّد `.s` لكل برنامج في `fixtures_wasm/` (نفس الـ9 fixtures: حساب، فيبوناتشي، حلقات، fizzbuzz، نصوص، منطق بولي، تنسيق طباعة، أعداد أولية، قوائم) ويتجمّع بـ`cc -nostdlib -static` ويتشغّل native على ubuntu runner ويقارن الناتج بالبايت مع `python3`، زائد اختبار trap القسمة على صفر (خروج غير صفري)، ورفض الميزات غير المدعومة، واختبارات CLI (`emit-asm`، `--target asm`، `--arch x86_64`).
 
 **ما بعده**: ARM64 asm (اختبار بـqemu على CI) وتوسيع تغطية الـbackends (نصوص أكثر، dicts، استثناءات).
+
+
+## backend مباشر: ARM64 (v0.47.0)
+
+`qantara emit-asm <file.py> -o out.s --arch arm64` يبني ملف تجميع AArch64 (GNU as) لينكس مباشرة من شجرة Python المحلّلة — من غير مصدر Rust ولا rustc ولا libc. ونفس الشيء من الأمر الرئيسي:
+
+```bash
+qantara emit-asm fixtures_wasm/02_fib.py --arch arm64 -o fib.s
+aarch64-linux-gnu-gcc -nostdlib -static -o fib fib.s && qemu-aarch64 fib
+qantara fixtures_wasm/01_arith.py --target asm --arch arm64 -o arith.s
+qantara emit-asm fixtures_wasm/01_arith.py --arch aarch64 -o arith.s   # نفس الشيء (alias)
+```
+
+**التمثيل والـruntime**: نفس تمثيل WASM/x86-64 بالظبط — كل قيمة i64 موسومة: int بعمق 61 بت (`n << 3`، المدى ±2^60)، bool، None، float (مؤشر لـ f64)، str (مؤشر لـ [طول u32 + بايتات])، list (مؤشر لـ [طول، سعة، بيانات]). الـruntime هو نفس مصدر `src/wasm/runtime.rs` (raw-int) وبيتجمّع مع البرنامج كدوال AArch64؛ الـintrinsics (`wasm_load8/store8/load32/load32s/store32/load64/store64/memsize/memgrow/fd_write` وعمليات الـfloat بما فيها `f_bits_hi/lo`) بتتولّد تعليمات AArch64 أصلية: ذاكرة 256 ميجا بـ`mmap` (رقم syscall 222، القاعدة في `x21`)، `print()` عبر `write` (64) والخروج عبر `exit_group` (94) بـ`svc #0`، وbump allocator، وطباعة float المطابقة لـ`repr` بنفس الخوارزمية.
+
+**اصطلاح الاستدعاء والـregisters**: الوسائط بتتضغط على الـstack بـ16 بايت لكل وسيط (الأول أعمق)، النتيجة في `x0`، إطار الدالة `x29/x30` وخانات المتغيرات من `x19`، وقاعدة الذاكرة `x21` (لا تُكتب خارج `_start`)؛ الأقفاص والـlabels فريدة، وكل الدوال بتحافظ على السجلات المحفوظة.
+
+**المدعوم**: نفس نطاق backend الـx86-64/WASM بالظبط:
+- حرفيات int/float/str/bool/None، المتغيرات والعوامات العلوية، الدوال والاستدعاء الذاتي (recursion).
+- الحساب: `+ - * / // % **` بدلالات بايثون (// و% نحو الأرضية)، المقارنات، و`and/or/not` بقيمة الطرف مع short-circuit.
+- الجمل: if/elif/else، while، for range بخطوة، for على القوائم، break/continue، return.
+- الدوال المدمجة: `print()`، `str()`، `int()`، `float()`، `len()`، `abs()`، `bool()`.
+- نصوص: `+`، `==`/`<`/مقارنات، `len`، f-strings بدون مواصفات تنسيق.
+- قوائم: حرفية، `append`، فهرسة (بالسالب)، إسناد عنصر، `len`، `for v in xs`، طباعة.
+
+**الحدود (كلها برسالة رفض واضحة)**:
+- Python فقط حاليًا؛ JS/TS/Go مرفوضة، و`--arch` غير `x86_64`/`arm64` مرفوض.
+- غير مدعوم بعد: import/المكتبات القياسية، الكلاسات، try/except، with، match، yield/generators، lambda، comprehensions، dict/tuple/set، الشرائح، مواصفات f-string (`{x:.2f}`)، الطرق غير `list.append`، الوسائط الافتراضية و`*args`/`**kwargs`، تعريف الدوال المتداخلة.
+- الأعداد خارج ±2^60 مرفوضة وقت الترجمة، والحساب يلتف عند التجاوز (مش bigint).
+- القسمة على صفر trap (خروج بكود غير صفري) مش استثناء قابل للصيد، ومفيش `input()`/ملفات/شبكة.
+- المخرج لينكس ARM64 (AArch64) فقط؛ التجميع بـ`aarch64-linux-gnu-gcc -nostdlib -static` أو `as`+`ld` من binutils AArch64، والتشغيل على ARM64 أو `qemu-aarch64`.
+
+**الاختبارات**: `tests/asm_arm64.rs` (9 اختبارات) يولّد `.s` لكل برنامج في `fixtures_wasm/` (نفس الـ9 fixtures: حساب، فيبوناتشي، حلقات، fizzbuzz، نصوص، منطق بولي، تنسيق طباعة، أعداد أولية، قوائم)، يتجمّع بـ`aarch64-linux-gnu-gcc -nostdlib -static`، ويتشغّل تحت `qemu-aarch64`، ويقارن الناتج بالبايت مع `python3`؛ زائد اختبار trap القسمة على صفر (خروج غير صفري)، ورفض الميزات غير المدعومة، ونصوص/قوائم، واختبارات CLI (`emit-asm --arch arm64`، `--target asm --arch arm64`، `--arch aarch64`، رفض arch غير مدعوم). الاختبارات تتخطّى بلطف لو `aarch64-linux-gnu-gcc` أو `qemu-aarch64` مش موجودين، وCI (`.github/workflows/ci.yml`) بينزّل `gcc-aarch64-linux-gnu qemu-user` في خطوة الاختبار.
+
+**ما بعده**: توسيع تغطية الـbackends المباشرة (dicts/tuples/exceptions)، أو أدوات MCP لـWASM/asm.

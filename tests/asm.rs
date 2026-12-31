@@ -293,13 +293,34 @@ fn cli_emit_asm_and_target_alias() {
     let _ = std::fs::remove_file(&out2);
     let _ = std::fs::remove_file(&out3);
 
-    let bad_arch = Command::new(bin)
+    let arm_out = dir.join(format!("qantara_cli_{}_arm64.s", std::process::id()));
+    let arm = Command::new(bin)
         .arg("emit-asm")
         .arg(&src)
         .arg("--arch")
         .arg("arm64")
+        .arg("-o")
+        .arg(&arm_out)
         .output()
         .expect("run emit-asm --arch arm64");
+    assert!(
+        arm.status.success(),
+        "--arch arm64 failed: {}",
+        String::from_utf8_lossy(&arm.stderr)
+    );
+    let a_arm = std::fs::read_to_string(&arm_out).expect("read arm64 asm");
+    assert!(a_arm.contains(".globl _start"));
+    assert!(a_arm.contains("svc #0"), "arm64 asm should use svc #0");
+    assert!(!a_arm.contains("%rax"), "arm64 asm must not contain x86 registers");
+    let _ = std::fs::remove_file(&arm_out);
+
+    let bad_arch = Command::new(bin)
+        .arg("emit-asm")
+        .arg(&src)
+        .arg("--arch")
+        .arg("mips64")
+        .output()
+        .expect("run emit-asm --arch mips64");
     assert!(!bad_arch.status.success(), "unsupported arch should fail");
 
     let js = root().join("fixtures_js").join("01_hello.js");

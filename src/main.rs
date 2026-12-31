@@ -26,7 +26,7 @@ fn print_help() {
     println!("    qantara new <goal...> [-o <dir>]    generate a full Rust project from a goal description");
     println!("    qantara plan \"<goal>\" [--json]      show planner decisions without writing files");
     println!("    qantara emit-wasm <file.py> [-o out.wasm]  compile a Python subset to a standalone WebAssembly (WASI) module");
-    println!("    qantara emit-asm <file.py> [-o out.s]      compile a Python subset to x86-64 Linux assembly (GNU as, AT&T)");
+    println!("    qantara emit-asm <file.py> [-o out.s] [--arch x86_64|arm64]  compile a Python subset to Linux assembly (GNU as)");
     println!();
     println!("OPTIONS:");
     println!("    -o <file.rs>   write generated Rust to this file instead of stdout (a directory is not supported)");
@@ -46,8 +46,8 @@ fn print_help() {
     println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or QANTARA_CACHE)");
     println!("    --cache-stats  print cache hit/miss counts to stderr");
     println!("    --lang <py|js|ts|go> choose the source language (default: auto from the file extension)");
-    println!("    --target <rust|wasm|asm>  output backend (default: rust; wasm = direct WebAssembly, asm = direct x86-64 assembly, Python only)");
-    println!("    --arch <x86_64>  target arch for --target asm / emit-asm (x86_64 only for now)");
+    println!("    --target <rust|wasm|asm>  output backend (default: rust; wasm = direct WebAssembly, asm = direct x86-64/ARM64 assembly, Python only)");
+    println!("    --arch <x86_64|arm64>  target arch for --target asm / emit-asm (default: x86_64)");
     println!("    -h, --help     show this help");
     println!("    -V, --version  show the version");
 }
@@ -322,13 +322,15 @@ fn default_asm_out(path: &str) -> String {
 }
 
 fn print_asm_help() {
-    println!("qantara emit-asm <file.py> [-o out.s] [--arch x86_64]");
-    println!("Compile a Python subset directly into GNU as x86-64 Linux assembly (AT&T syntax).");
+    println!("qantara emit-asm <file.py> [-o out.s] [--arch x86_64|arm64]");
+    println!("Compile a Python subset directly into GNU as Linux assembly (x86-64 AT&T syntax, or AArch64).");
     println!();
     println!("USAGE:");
     println!("    qantara emit-asm <file.py> [-o out.s]   emit x86-64 assembly (Python only for now)");
-    println!("    qantara <file.py> --target asm [-o out.s]   same thing from the main command");
-    println!("    cc -nostdlib -static -o app out.s && ./app    assemble and run natively on x86-64 Linux");
+    println!("    qantara emit-asm <file.py> --arch arm64 [-o out.s]   emit ARM64 (AArch64) assembly");
+    println!("    qantara <file.py> --target asm [-o out.s] [--arch arm64]   same thing from the main command");
+    println!("    cc -nostdlib -static -o app out.s && ./app    assemble and run natively (x86-64)");
+    println!("    aarch64-linux-gnu-gcc -nostdlib -static -o app out.s && qemu-aarch64 app");
     println!();
     println!("The emitted program is standalone (no libc): values are tagged i64, print() uses");
     println!("the write syscall and exit uses exit_group. Supported subset:");
@@ -341,9 +343,21 @@ fn print_asm_help() {
     println!();
     println!("OPTIONS:");
     println!("    -o, --out <file>   output .s path (default: <input>.s)");
-    println!("    --arch <x86_64>    target architecture (x86_64 only for now)");
+    println!("    --arch <arch>      target architecture: x86_64 (default) or arm64 (alias: aarch64)");
     println!("    --lang <py>        source language (Python only for the asm backend)");
     println!("    -h, --help         show this help");
+}
+
+fn is_supported_asm_arch(arch: &str) -> bool {
+    matches!(arch, "x86_64" | "x86-64" | "arm64" | "aarch64" | "arm64-v8a" | "armv8")
+}
+
+fn emit_asm_for(src: &str, arch: &str) -> Result<String, String> {
+    if matches!(arch, "arm64" | "aarch64" | "arm64-v8a" | "armv8") {
+        qantara::emit_asm_arm64(src)
+    } else {
+        qantara::emit_asm(src)
+    }
 }
 
 fn run_asm_cli(args: &[String]) -> i32 {
@@ -426,9 +440,9 @@ fn run_asm_cli(args: &[String]) -> i32 {
             return 2;
         }
     }
-    if arch != "x86_64" && arch != "x86-64" {
+    if !is_supported_asm_arch(&arch) {
         eprintln!(
-            "error: the asm backend only supports --arch x86_64 for now (got '{}'; ARM64 is planned)",
+            "error: the asm backend supports --arch x86_64 and arm64 (got '{}')",
             arch
         );
         return 2;
@@ -457,7 +471,7 @@ fn run_asm_cli(args: &[String]) -> i32 {
     };
     if detected != "py" {
         eprintln!(
-            "error: the x86-64 asm backend only supports Python for now ('{}' is not supported yet; direct JS/TS/Go assembly backends are planned)",
+            "error: the asm backend only supports Python for now ('{}' is not supported yet; direct JS/TS/Go assembly backends are planned)",
             detected
         );
         return 2;
@@ -478,7 +492,7 @@ fn run_asm_cli(args: &[String]) -> i32 {
             }
         }
     };
-    match qantara::emit_asm(&src) {
+    match emit_asm_for(&src, &arch) {
         Ok(text) => {
             let out = out.unwrap_or_else(|| default_asm_out(&path));
             if let Err(e) = fs::write(&out, &text) {
@@ -1019,14 +1033,14 @@ fn main() {
             );
             process::exit(2);
         }
-        if arch != "x86_64" && arch != "x86-64" {
+        if !is_supported_asm_arch(&arch) {
             eprintln!(
-                "error: the asm backend only supports --arch x86_64 for now (got '{}')",
+                "error: the asm backend supports --arch x86_64 and arm64 (got '{}')",
                 arch
             );
             process::exit(2);
         }
-        match qantara::emit_asm(&src) {
+        match emit_asm_for(&src, &arch) {
             Ok(text) => {
                 let out = out_path.unwrap_or_else(|| default_asm_out(&path));
                 if let Err(e) = fs::write(&out, &text) {

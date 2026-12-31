@@ -130,6 +130,11 @@ pub fn emit_asm(source: &str) -> Result<String, String> {
     asm::emit_asm(source)
 }
 
+/// Emit standalone GNU as AArch64 Linux assembly for a Python-subset source file.
+pub fn emit_asm_arm64(source: &str) -> Result<String, String> {
+    asm::emit_asm_arm64(source)
+}
+
 /// Validate syntax only (lexer + parser); nothing is generated.
 pub fn check(source: &str) -> Result<(), String> {
     let rewritten = click_support::rewrite_source(source, false)?;
