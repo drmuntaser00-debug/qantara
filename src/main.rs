@@ -26,6 +26,7 @@ fn print_help() {
     println!("    qantara new <goal...> [-o <dir>]    generate a full Rust project from a goal description");
     println!("    qantara plan \"<goal>\" [--json]      show planner decisions without writing files");
     println!("    qantara emit-wasm <file.py> [-o out.wasm]  compile a Python subset to a standalone WebAssembly (WASI) module");
+    println!("    qantara emit-asm <file.py> [-o out.s]      compile a Python subset to x86-64 Linux assembly (GNU as, AT&T)");
     println!();
     println!("OPTIONS:");
     println!("    -o <file.rs>   write generated Rust to this file instead of stdout (a directory is not supported)");
@@ -45,7 +46,8 @@ fn print_help() {
     println!("    --cache-dir <dir>  enable the content-hash module cache in <dir> (or QANTARA_CACHE)");
     println!("    --cache-stats  print cache hit/miss counts to stderr");
     println!("    --lang <py|js|ts|go> choose the source language (default: auto from the file extension)");
-    println!("    --target <rust|wasm>  output backend (default: rust; wasm = direct WebAssembly module, Python only)");
+    println!("    --target <rust|wasm|asm>  output backend (default: rust; wasm = direct WebAssembly, asm = direct x86-64 assembly, Python only)");
+    println!("    --arch <x86_64>  target arch for --target asm / emit-asm (x86_64 only for now)");
     println!("    -h, --help     show this help");
     println!("    -V, --version  show the version");
 }
@@ -310,6 +312,190 @@ fn default_wasm_out(path: &str) -> String {
     }
 }
 
+
+fn default_asm_out(path: &str) -> String {
+    if path == "-" {
+        "out.s".to_string()
+    } else {
+        Path::new(path).with_extension("s").display().to_string()
+    }
+}
+
+fn print_asm_help() {
+    println!("qantara emit-asm <file.py> [-o out.s] [--arch x86_64]");
+    println!("Compile a Python subset directly into GNU as x86-64 Linux assembly (AT&T syntax).");
+    println!();
+    println!("USAGE:");
+    println!("    qantara emit-asm <file.py> [-o out.s]   emit x86-64 assembly (Python only for now)");
+    println!("    qantara <file.py> --target asm [-o out.s]   same thing from the main command");
+    println!("    cc -nostdlib -static -o app out.s && ./app    assemble and run natively on x86-64 Linux");
+    println!();
+    println!("The emitted program is standalone (no libc): values are tagged i64, print() uses");
+    println!("the write syscall and exit uses exit_group. Supported subset:");
+    println!("  int/float/str/bool/None literals, variables, functions (recursion),");
+    println!("  + - * / // % **, comparisons, and/or/not, if/elif/else, while,");
+    println!("  for-range, break/continue, print(), str()/int()/float()/len()/abs()/bool(),");
+    println!("  f-strings without format specs, lists (append/index/iteration/len).");
+    println!("Not supported yet (clear error): imports/stdlib, classes, try/except, with,");
+    println!("match, generators/lambda/comprehensions/dicts/tuples/sets, ints outside ±2^60.");
+    println!();
+    println!("OPTIONS:");
+    println!("    -o, --out <file>   output .s path (default: <input>.s)");
+    println!("    --arch <x86_64>    target architecture (x86_64 only for now)");
+    println!("    --lang <py>        source language (Python only for the asm backend)");
+    println!("    -h, --help         show this help");
+}
+
+fn run_asm_cli(args: &[String]) -> i32 {
+    let mut input: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut lang: Option<String> = None;
+    let mut arch = String::from("x86_64");
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-h" || a == "--help" {
+            print_asm_help();
+            return 0;
+        } else if a == "-o" || a == "--out" {
+            match args.get(i + 1) {
+                Some(v) => {
+                    out = Some(v.clone());
+                    i += 2;
+                }
+                None => {
+                    eprintln!("error: -o needs an output file");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--out=") {
+            out = Some(v.to_string());
+            i += 1;
+        } else if a == "--lang" {
+            match args.get(i + 1) {
+                Some(v) => {
+                    lang = Some(v.clone());
+                    i += 2;
+                }
+                None => {
+                    eprintln!("error: --lang needs a language");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--lang=") {
+            lang = Some(v.to_string());
+            i += 1;
+        } else if a == "--arch" {
+            match args.get(i + 1) {
+                Some(v) => {
+                    arch = v.clone();
+                    i += 2;
+                }
+                None => {
+                    eprintln!("error: --arch needs an architecture");
+                    return 2;
+                }
+            }
+        } else if let Some(v) = a.strip_prefix("--arch=") {
+            arch = v.to_string();
+            i += 1;
+        } else if a == "--target" {
+            match args.get(i + 1) {
+                Some(v) if v == "asm" => {
+                    i += 2;
+                }
+                Some(v) => {
+                    eprintln!("error: emit-asm only supports --target asm (got '{}')", v);
+                    return 2;
+                }
+                None => {
+                    eprintln!("error: --target needs a value");
+                    return 2;
+                }
+            }
+        } else if a == "--target=asm" {
+            i += 1;
+        } else if a.starts_with('-') && a != "-" {
+            eprintln!("error: unknown option '{}' for emit-asm", a);
+            return 2;
+        } else if input.is_none() {
+            input = Some(a.clone());
+            i += 1;
+        } else {
+            eprintln!("error: unexpected argument '{}'", a);
+            return 2;
+        }
+    }
+    if arch != "x86_64" && arch != "x86-64" {
+        eprintln!(
+            "error: the asm backend only supports --arch x86_64 for now (got '{}'; ARM64 is planned)",
+            arch
+        );
+        return 2;
+    }
+    let path = match input {
+        Some(p) => p,
+        None => {
+            eprintln!("usage: qantara emit-asm <file.py> -o out.s");
+            return 2;
+        }
+    };
+    let detected = match lang.as_deref() {
+        Some("py") | Some("python") => "py",
+        Some(other) => other,
+        None => {
+            if path != "-" && qantara::go::is_go_path(Path::new(&path)) {
+                "go"
+            } else if path != "-" && qantara::js::is_ts_path(Path::new(&path)) {
+                "ts"
+            } else if path != "-" && qantara::js::is_js_path(Path::new(&path)) {
+                "js"
+            } else {
+                "py"
+            }
+        }
+    };
+    if detected != "py" {
+        eprintln!(
+            "error: the x86-64 asm backend only supports Python for now ('{}' is not supported yet; direct JS/TS/Go assembly backends are planned)",
+            detected
+        );
+        return 2;
+    }
+    let src = if path == "-" {
+        let mut s = String::new();
+        if let Err(e) = io::stdin().read_to_string(&mut s) {
+            eprintln!("cannot read stdin: {}", e);
+            return 1;
+        }
+        s
+    } else {
+        match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cannot read {}: {}", path, e);
+                return 1;
+            }
+        }
+    };
+    match qantara::emit_asm(&src) {
+        Ok(text) => {
+            let out = out.unwrap_or_else(|| default_asm_out(&path));
+            if let Err(e) = fs::write(&out, &text) {
+                eprintln!("cannot write {}: {}", out, e);
+                return 1;
+            }
+            println!("wrote {} ({} bytes)", out, text.len());
+            0
+        }
+        Err(e) => {
+            eprintln!("error: {}", e);
+            1
+        }
+    }
+}
+
+
 fn print_wasm_help() {
     println!("qantara emit-wasm <file.py> [-o out.wasm]");
     println!("Compile a Python subset directly into a standalone WebAssembly (WASI) module.");
@@ -479,6 +665,10 @@ fn main() {
         let code = run_wasm_cli(&args[2..]);
         process::exit(code);
     }
+    if args.len() >= 2 && args[1] == "emit-asm" {
+        let code = run_asm_cli(&args[2..]);
+        process::exit(code);
+    }
     let mut input: Option<String> = None;
     let mut out_path: Option<String> = None;
     let mut check_only = false;
@@ -494,6 +684,7 @@ fn main() {
     let mut lenient = false;
     let mut lang_opt: Option<String> = None;
     let mut target = String::from("rust");
+    let mut arch = String::from("x86_64");
     let mut repair_cmd: Option<String> = env::var("QANTARA_REPAIR_CMD")
         .ok()
         .map(|v| v.trim().to_string())
@@ -604,16 +795,26 @@ fn main() {
             },
             "--target" => match next {
                 Some(v) => {
-                    if v == "rust" || v == "wasm" {
+                    if v == "rust" || v == "wasm" || v == "asm" {
                         target = v;
                         i += 2;
                     } else {
-                        eprintln!("error: unknown target '{}' (use rust or wasm)", v);
+                        eprintln!("error: unknown target '{}' (use rust, wasm or asm)", v);
                         process::exit(2);
                     }
                 }
                 None => {
-                    eprintln!("error: --target needs 'rust' or 'wasm'");
+                    eprintln!("error: --target needs 'rust', 'wasm' or 'asm'");
+                    process::exit(2);
+                }
+            },
+            "--arch" => match next {
+                Some(v) => {
+                    arch = v;
+                    i += 2;
+                }
+                None => {
+                    eprintln!("error: --arch needs an architecture");
                     process::exit(2);
                 }
             },
@@ -713,13 +914,16 @@ fn main() {
                     cache_dir = Some(PathBuf::from(v));
                     i += 1;
                 } else if let Some(v) = other.strip_prefix("--target=") {
-                    if v == "rust" || v == "wasm" {
+                    if v == "rust" || v == "wasm" || v == "asm" {
                         target = v.to_string();
                         i += 1;
                     } else {
-                        eprintln!("error: unknown target '{}' (use rust or wasm)", v);
+                        eprintln!("error: unknown target '{}' (use rust, wasm or asm)", v);
                         process::exit(2);
                     }
+                } else if let Some(v) = other.strip_prefix("--arch=") {
+                    arch = v.to_string();
+                    i += 1;
                 } else if let Some(v) = other.strip_prefix("--lang=") {
                     lang_opt = Some(v.to_string());
                     i += 1;
@@ -807,6 +1011,37 @@ fn main() {
     } else {
         path.clone()
     };
+    if target == "asm" {
+        if lang != "py" {
+            eprintln!(
+                "error: --target asm only supports Python for now ('{}' is not supported yet)",
+                lang
+            );
+            process::exit(2);
+        }
+        if arch != "x86_64" && arch != "x86-64" {
+            eprintln!(
+                "error: the asm backend only supports --arch x86_64 for now (got '{}')",
+                arch
+            );
+            process::exit(2);
+        }
+        match qantara::emit_asm(&src) {
+            Ok(text) => {
+                let out = out_path.unwrap_or_else(|| default_asm_out(&path));
+                if let Err(e) = fs::write(&out, &text) {
+                    eprintln!("cannot write {}: {}", out, e);
+                    process::exit(1);
+                }
+                println!("wrote {} ({} bytes)", out, text.len());
+                return;
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                process::exit(1);
+            }
+        }
+    }
     if target == "wasm" {
         if lang != "py" {
             eprintln!(

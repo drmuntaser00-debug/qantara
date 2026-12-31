@@ -1,3 +1,4 @@
+pub mod asm;
 pub mod ast;
 pub mod cache;
 pub mod click_support;
@@ -122,6 +123,11 @@ pub fn check_go(source: &str) -> Result<(), String> {
 /// Emit a standalone WebAssembly (WASI) module for the supported Python subset.
 pub fn emit_wasm(source: &str) -> Result<Vec<u8>, String> {
     wasm::emit_wasm(source)
+}
+
+/// Emit standalone GNU as (AT&T) x86-64 Linux assembly for the supported Python subset.
+pub fn emit_asm(source: &str) -> Result<String, String> {
+    asm::emit_asm(source)
 }
 
 /// Validate syntax only (lexer + parser); nothing is generated.

@@ -17,7 +17,7 @@ use crate::parser;
 /// `__qantara_shr`. The compiler runtime is written in the raw-int subset where
 /// these helpers are just doubling/halving loops (the parser always rewrites
 /// shift tokens into calls, so the helpers themselves avoid shift operators).
-const SHIFT_RT: &str = r#"
+pub(crate) const SHIFT_RT: &str = r#"
 def __qantara_shl(a, b):
     r = a
     i = 0

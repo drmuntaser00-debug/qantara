@@ -1,5 +1,13 @@
 # قنطرة (Qantara)
 
+## ما الجديد في v0.46.0
+
+- **backend مباشر: x86-64 asm** — `qantara emit-asm file.py -o out.s` و`qantara file.py --target asm -o out.s`: مولّد تعليمات x86-64 (GNU as، صيغة AT&T) مباشرة من شجرة Python المحلّلة، من غير Rust ولا rustc؛ الملف الناتج يتجمّع ويتوصّل بـ`cc -nostdlib -static` (من غير libc) ويتشغّل على لينكس x86-64.
+- نفس تمثيل القيم الموسوم (i64: int بعمق 61 بت، bool، None، float كمؤشر f64، str [طول+بايتات]، list [طول/سعة/بيانات]) ونفس الـruntime المكتوب بلغة Python الفرعية الدنيا المستخدم في WASM (`src/asm/x64.rs` يولّد تعليمات الذاكرة/الـfloat لكل intrinsic)، وطباعة الأعداد العشرية والعائمة بنفس دقة `repr` في بايثون، والطباعة عبر syscall `write` والخروج عبر `exit_group`، ومنطقة ذاكرة 256 ميجا بـ`mmap`.
+- **المدعوم**: نفس نطاق WASM (حساب بدلالات بايثون بما فيها `//` و`%` على الأرضية، مقارنات، and/or/not، if/while/for-range/for-list، break/continue، دوال واستدعاء ذاتي، print/str/int/float/len/abs/bool، f-strings بدون spec، قوائم append/فهرسة/إسناد/len/تكرار).
+- **الرفض الواضح**: JS/TS/Go (Python فقط حاليًا)، import، classes، try، with، match، generators/lambda/comprehensions/dicts/tuples/sets، slices، f-string spec، غير list.append، defaults/*args/**kwargs، nested defs، وأعداد خارج ±2^60.
+- **اختبارات**: `tests/asm.rs` يتجمّع ويشغّل native على ubuntu runner ويقارن stdout مع `python3` لنفس 9 fixtures في `fixtures_wasm/` + القسمة على صفر (خروج غير صفري) + رفض الميزات غير المدعومة + CLI (`emit-asm`، `--target asm`، `--arch x86_64`).
+
 ## ما الجديد في v0.43.0
 
 - **ربط الموديولات**: استيراد نسبي/مطلق عبر المجلدات ومجلدات namespace بدون __init__.py، وfrom pkg import submodule، وfallback للـstem الفريد؛ 76 linked / 55 stub من 131 لينك في TheAlgorithms.
@@ -684,3 +692,37 @@ qantara fixtures_wasm/01_arith.py --target wasm -o arith.wasm
 **الاختبارات**: `tests/wasm.rs` يولّد `.wasm` لكل برنامج في `fixtures_wasm/` (9 fixtures: حساب، فيبوناتشي، حلقات، fizzbuzz، نصوص، منطق بولي، تنسيق طباعة، أعداد أولية، قوائم) ويشغّله بـ node عبر `scripts/wasm_run.js` ويقارن الناتج بسطر مع `python3`.
 
 **ما بعده**: backend لـ x86-64 asm ثم ARM64 asm مباشرة من نفس IR، وتوسيع تغطية WASM (نصوص أكثر، dicts، استثناءات).
+
+
+## backend مباشر: x86-64 (v0.46.0)
+
+`qantara emit-asm <file.py> -o out.s` يبني ملف تجميع x86-64 (GNU as، صيغة AT&T) لينكس مباشرة من شجرة Python المحلّلة — من غير مصدر Rust ولا rustc ولا libc. ونفس الشيء من الأمر الرئيسي:
+
+```bash
+qantara emit-asm fixtures_wasm/02_fib.py -o fib.s
+cc -nostdlib -static -o fib fib.s && ./fib
+qantara fixtures_wasm/01_arith.py --target asm -o arith.s
+qantara emit-asm fixtures_wasm/01_arith.py --arch x86_64 -o arith.s
+```
+
+**التمثيل والـruntime**: نفس تمثيل WASM بالظبط — كل قيمة i64 موسومة: int بعمق 61 بت (`n << 3`، المدى ±2^60)، bool، None، float (مؤشر لـ f64)، str (مؤشر لـ [طول u32 + بايتات])، list (مؤشر لـ [طول، سعة، بيانات]). الـruntime هو نفس مصدر `src/wasm/runtime.rs` المكتوب بلغة Python الفرعية الدنيا (raw-int) وبيتجمّع مع البرنامج؛ الـintrinsics (`wasm_load8/store8/load32/store32/load64/store64/memsize/memgrow/fd_write` وعمليات الـfloat) بتتولّد كتعليمات x86-64 أصلية. منطقة ذاكرة 256 ميجا بتتحجز بـ`mmap` (bump allocator)، و`print()` بيستخدم syscall `write` على fd 1 والخروج بـ`exit_group` (trap القسمة على صفر يخرج بكود 1).
+
+**المدعوم**: نفس نطاق backend الـWASM:
+- حرفيات int/float/str/bool/None، المتغيرات والعوامات العلوية، الدوال والاستدعاء الذاتي (recursion).
+- الحساب: `+ - * / // % **` بدلالات بايثون (// و% نحو الأرضية)، المقارنات، و`and/or/not` بقيمة الطرف مع short-circuit.
+- الجمل: if/elif/else، while، for range بخطوة، for على القوائم، break/continue، return.
+- الدوال المدمجة: `print()` (مسافات وسطر جديد)، `str()`، `int()`، `float()`، `len()`، `abs()`، `bool()`.
+- نصوص: `+` و`==`/`<` ومقارنة و`len` وf-strings (بدون مواصفات تنسيق).
+- قوائم: حرفية، `append`، فهرسة (بالسالب)، إسناد عنصر، `len`، `for v in xs`، طباعة.
+- طباعة float مطابقة لـ`repr` في بايثون (نفس خوارزمية أقصر تمثيل round-trip: `0.1 + 0.2` ← `0.30000000000000004`).
+
+**الحدود (كلها برسالة رفض واضحة)**:
+- Python فقط حاليًا؛ JS/TS/Go مرفوضة، و`--arch` غير `x86_64` مرفوض (`ARM64` جاي).
+- غير مدعوم بعد: import/المكتبات القياسية، الكلاسات، try/except، with، match، yield/generators، lambda، comprehensions، dict/tuple/set، الشرائح، مواصفات f-string (`{x:.2f}`)، الطرق غير `list.append`، الوسائط الافتراضية و`*args`/`**kwargs`، تعريف الدوال المتداخلة.
+- الأعداد خارج ±2^60 مرفوضة وقت الترجمة، والحساب يلتف عند التجاوز (مش bigint).
+- القسمة على صفر trap (خروج بكود غير صفري) مش استثناء قابل للصيد، ومفيش `input()`/ملفات/شبكة.
+- المخرج لينكس x86-64 فقط (System V، بدون libc)؛ التجميع بـ`cc -nostdlib -static` أو `as`+`ld`.
+
+**الاختبارات**: `tests/asm.rs` يولّد `.s` لكل برنامج في `fixtures_wasm/` (نفس الـ9 fixtures: حساب، فيبوناتشي، حلقات، fizzbuzz، نصوص، منطق بولي، تنسيق طباعة، أعداد أولية، قوائم) ويتجمّع بـ`cc -nostdlib -static` ويتشغّل native على ubuntu runner ويقارن الناتج بالبايت مع `python3`، زائد اختبار trap القسمة على صفر (خروج غير صفري)، ورفض الميزات غير المدعومة، واختبارات CLI (`emit-asm`، `--target asm`، `--arch x86_64`).
+
+**ما بعده**: ARM64 asm (اختبار بـqemu على CI) وتوسيع تغطية الـbackends (نصوص أكثر، dicts، استثناءات).
