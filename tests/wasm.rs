@@ -54,7 +54,9 @@ fn wasm_header_and_basic_output() {
     let bytes = qantara::emit_wasm("print(\"hello wasm\")\n").expect("emit");
     assert_eq!(&bytes[..4], b"\0asm");
     assert_eq!(&bytes[4..8], &[1, 0, 0, 0]);
-    assert!(bytes.windows(21).any(|w| w == b"wasi_snapshot_preview1"));
+    assert!(bytes
+        .windows(22)
+        .any(|w| w == b"wasi_snapshot_preview1"));
     if !have_tool("node") {
         eprintln!("note: node not found, skipping wasm runtime check");
         return;
