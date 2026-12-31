@@ -1,0 +1,81 @@
+name: v43f-tmp
+on: workflow_dispatch
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Apply patch
+        run: |
+          curl -fsSL '[[file-download-link-7S48]]' -o /tmp/v43.diff
+          echo "e5e46c1def333c4bfb27304732255675d3952353d993469ac9205c9e04499544  /tmp/v43.diff" | sha256sum -c -
+          git apply -p1 /tmp/v43.diff
+      - name: Build and unit tests
+        run: |
+          cargo build --release
+          cargo test --test v043
+      - name: Runtime shim test (sqlite3 + urllib.request + verify --call)
+        run: |
+          mkdir -p /tmp/qt/www
+          printf 'hello from server\n' > /tmp/qt/www/index.html
+          cat > /tmp/qt/app.py <<'PY'
+          import sqlite3
+          def run(path: str) -> None:
+              conn = sqlite3.connect(path)
+              conn.execute("DROP TABLE IF EXISTS items")
+              conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL)")
+              conn.execute("INSERT INTO items (name, price) VALUES (?, ?)", ["apple", 1.5])
+              conn.execute("INSERT INTO items (name, price) VALUES (?, ?)", ("banana", 0.75))
+              conn.commit()
+              cur = conn.execute("SELECT id, name, price FROM items ORDER BY id")
+              rows = cur.fetchall()
+              for row in rows:
+                  print(row[0], row[1], row[2])
+              one = conn.execute("SELECT name FROM items WHERE id = ?", (2,)).fetchone()
+              print(one[0])
+              conn.close()
+          if __name__ == "__main__":
+              run("/tmp/qt/test.db")
+          PY
+          cat > /tmp/qt/app2.py <<'PY'
+          import urllib.request
+          def fetch(url: str) -> None:
+              resp = urllib.request.urlopen(url, timeout=5)
+              print(resp.status)
+              data = resp.read()
+              print(len(data))
+          if __name__ == "__main__":
+              fetch("http://127.0.0.1:8765/index.html")
+          PY
+          cat > /tmp/qt/calc.py <<'PY'
+          def add(a: int, b: int) -> int:
+              print("sum", a + b)
+              return a + b
+          PY
+          python3 -m http.server 8765 --directory /tmp/qt/www >/dev/null 2>&1 &
+          sleep 1
+          python3 /tmp/qt/app.py > /tmp/qt/py1.txt
+          python3 /tmp/qt/app2.py > /tmp/qt/py2.txt
+          ./target/release/qantara build /tmp/qt -o /tmp/qt-out --lenient
+          (cd /tmp/qt-out && cargo run --quiet) > /tmp/qt/rs.txt 2>/tmp/qt/rs.err
+          cat /tmp/qt/py1.txt /tmp/qt/py2.txt > /tmp/qt/py.txt
+          echo '--- py'; cat /tmp/qt/py.txt
+          echo '--- rs'; cat /tmp/qt/rs.txt
+          echo '--- rs err'; cat /tmp/qt/rs.err
+          diff /tmp/qt/py.txt /tmp/qt/rs.txt
+          ./target/release/qantara verify /tmp/qt/calc.py --call add --args '1,2' > /tmp/qt/verify.json
+          cat /tmp/qt/verify.json
+          grep -q '"output_match":true' /tmp/qt/verify.json
+      - name: Commit
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A src
+          git commit -m "v0.43: stdlib shims (urllib.parse, urllib.request, sqlite3, threading), http.server refusal, verify --call/--args"
+          git rm .github/workflows/v43f-tmp.yml
+          git commit -m "remove temp workflow"
+          git push origin HEAD:main
