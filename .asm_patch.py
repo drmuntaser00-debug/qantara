@@ -23,23 +23,28 @@ def patch_file(rel, fn):
     else:
         print("unchanged", rel)
 
-# lib.rs
 def lib_patch(s):
     if "pub mod asm;" not in s:
         s = rep_once(s, "pub mod ast;\n", "pub mod asm;\npub mod ast;\n", "lib mod")
     if "pub fn emit_asm" not in s:
-        anchor = "pub fn emit_wasm(source: &str) -> Result<Vec<u8>, String> {\n    wasm::emit_wasm(source)\n}"
-        add = anchor + "\n\n/// Emit standalone GNU as (AT&T) x86-64 Linux assembly for the supported Python subset.\npub fn emit_asm(source: &str) -> Result<String, String> {\n    asm::emit_asm(source)\n}"
+        anchor = """pub fn emit_wasm(source: &str) -> Result<Vec<u8>, String> {
+    wasm::emit_wasm(source)
+}"""
+        add = anchor + """
+
+/// Emit standalone GNU as (AT&T) x86-64 Linux assembly for the supported Python subset.
+pub fn emit_asm(source: &str) -> Result<String, String> {
+    asm::emit_asm(source)
+}"""
         s = rep_once(s, anchor, add, "lib emit_asm")
     return s
 
-# wasm/mod.rs
 def wasm_mod_patch(s):
     if "pub(crate) const SHIFT_RT" in s:
         return s
     return rep_once(s, "const SHIFT_RT: &str", "pub(crate) const SHIFT_RT: &str", "wasm SHIFT_RT")
 
-ASM_CLI = r'''
+ASM_CLI = """
 fn default_asm_out(path: &str) -> String {
     if path == "-" {
         "out.s".to_string()
@@ -222,9 +227,9 @@ fn run_asm_cli(args: &[String]) -> i32 {
     }
 }
 
-'''
+"""
 
-TARGET_ASM_MAIN = r'''    if target == "asm" {
+TARGET_ASM_MAIN = """    if target == "asm" {
         if lang != "py" {
             eprintln!(
                 "error: --target asm only supports Python for now ('{}' is not supported yet)",
@@ -255,40 +260,132 @@ TARGET_ASM_MAIN = r'''    if target == "asm" {
             }
         }
     }
-'''
+"""
+
+OLD_HELP_WASM = """    println!("    qantara emit-wasm <file.py> [-o out.wasm]  compile a Python subset to a standalone WebAssembly (WASI) module");
+"""
+NEW_HELP_WASM = OLD_HELP_WASM + """    println!("    qantara emit-asm <file.py> [-o out.s]      compile a Python subset to x86-64 Linux assembly (GNU as, AT&T)");
+"""
+
+OLD_HELP_TARGET = """    println!("    --target <rust|wasm>  output backend (default: rust; wasm = direct WebAssembly module, Python only)");
+"""
+NEW_HELP_TARGET = """    println!("    --target <rust|wasm|asm>  output backend (default: rust; wasm = direct WebAssembly, asm = direct x86-64 assembly, Python only)");
+    println!("    --arch <x86_64>  target arch for --target asm / emit-asm (x86_64 only for now)");
+"""
+
+OLD_DEFAULT_WASM = """fn default_wasm_out(path: &str) -> String {
+    if path == "-" {
+        "out.wasm".to_string()
+    } else {
+        Path::new(path).with_extension("wasm").display().to_string()
+    }
+}
+"""
+
+OLD_DISPATCH = """    if args.len() >= 2 && args[1] == "emit-wasm" {
+        let code = run_wasm_cli(&args[2..]);
+        process::exit(code);
+    }
+"""
+NEW_DISPATCH = OLD_DISPATCH + """    if args.len() >= 2 && args[1] == "emit-asm" {
+        let code = run_asm_cli(&args[2..]);
+        process::exit(code);
+    }
+"""
+
+OLD_LANG_TARGET = """    let mut lang_opt: Option<String> = None;
+    let mut target = String::from("rust");
+"""
+NEW_LANG_TARGET = OLD_LANG_TARGET + """    let mut arch = String::from("x86_64");
+"""
+
+OLD_TARGET_ARM = """            "--target" => match next {
+                Some(v) => {
+                    if v == "rust" || v == "wasm" {
+                        target = v;
+                        i += 2;
+                    } else {
+                        eprintln!("error: unknown target '{}' (use rust or wasm)", v);
+                        process::exit(2);
+                    }
+                }
+                None => {
+                    eprintln!("error: --target needs 'rust' or 'wasm'");
+                    process::exit(2);
+                }
+            },
+"""
+NEW_TARGET_ARM = """            "--target" => match next {
+                Some(v) => {
+                    if v == "rust" || v == "wasm" || v == "asm" {
+                        target = v;
+                        i += 2;
+                    } else {
+                        eprintln!("error: unknown target '{}' (use rust, wasm or asm)", v);
+                        process::exit(2);
+                    }
+                }
+                None => {
+                    eprintln!("error: --target needs 'rust', 'wasm' or 'asm'");
+                    process::exit(2);
+                }
+            },
+            "--arch" => match next {
+                Some(v) => {
+                    arch = v;
+                    i += 2;
+                }
+                None => {
+                    eprintln!("error: --arch needs an architecture");
+                    process::exit(2);
+                }
+            },
+"""
+
+OLD_TARGET_EQ = """                } else if let Some(v) = other.strip_prefix("--target=") {
+                    if v == "rust" || v == "wasm" {
+                        target = v.to_string();
+                        i += 1;
+                    } else {
+                        eprintln!("error: unknown target '{}' (use rust or wasm)", v);
+                        process::exit(2);
+                    }
+"""
+NEW_TARGET_EQ = """                } else if let Some(v) = other.strip_prefix("--target=") {
+                    if v == "rust" || v == "wasm" || v == "asm" {
+                        target = v.to_string();
+                        i += 1;
+                    } else {
+                        eprintln!("error: unknown target '{}' (use rust, wasm or asm)", v);
+                        process::exit(2);
+                    }
+                } else if let Some(v) = other.strip_prefix("--arch=") {
+                    arch = v.to_string();
+                    i += 1;
+"""
 
 def main_rs_patch(s):
-    s = rep_once(s,
-        '    println!("    qantara emit-wasm <file.py> [-o out.wasm]  compile a Python subset to a standalone WebAssembly (WASI) module");\n',
-        '    println!("    qantara emit-wasm <file.py> [-o out.wasm]  compile a Python subset to a standalone WebAssembly (WASI) module");\n    println!("    qantara emit-asm <file.py> [-o out.s]      compile a Python subset to x86-64 Linux assembly (GNU as, AT&T)");\n',
-        "main help emit-asm")
-    s = rep_once(s,
-        '    println!("    --target <rust|wasm>  output backend (default: rust; wasm = direct WebAssembly module, Python only)");\n',
-        '    println!("    --target <rust|wasm|asm>  output backend (default: rust; wasm = direct WebAssembly, asm = direct x86-64 assembly, Python only)");\n    println!("    --arch <x86_64>  target arch for --target asm / emit-asm (x86_64 only for now)");\n',
-        "main help target")
-    if "default_asm_out" not in s:
-        anchor = 'fn default_wasm_out(path: &str) -> String {\n    if path == "-" {\n        "out.wasm".to_string()\n    } else {\n        Path::new(path).with_extension("wasm").display().to_string()\n    }\n}\n'
-        s = rep_once(s, anchor, anchor + "\n" + ASM_CLI, "main asm cli funcs")
-    if 'args[1] == "emit-asm"' not in s:
-        anchor = '    if args.len() >= 2 && args[1] == "emit-wasm" {\n        let code = run_wasm_cli(&args[2..]);\n        process::exit(code);\n    }\n'
-        add = anchor + '    if args.len() >= 2 && args[1] == "emit-asm" {\n        let code = run_asm_cli(&args[2..]);\n        process::exit(code);\n    }\n'
-        s = rep_once(s, anchor, add, "main dispatch")
+    if "emit-asm <file.py>" not in s:
+        s = rep_once(s, OLD_HELP_WASM, NEW_HELP_WASM, "main help emit-asm")
+    if "--target <rust|wasm|asm>" not in s:
+        s = rep_once(s, OLD_HELP_TARGET, NEW_HELP_TARGET, "main help target")
+    if "fn default_asm_out" not in s:
+        s = rep_once(s, OLD_DEFAULT_WASM, OLD_DEFAULT_WASM + "\n" + ASM_CLI, "main asm cli funcs")
+    if "args[1] == \"emit-asm\"" not in s:
+        s = rep_once(s, OLD_DISPATCH, NEW_DISPATCH, "main dispatch")
     if "let mut arch = String::from(\"x86_64\");" not in s:
-        anchor = '    let mut lang_opt: Option<String> = None;\n    let mut target = String::from("rust");\n'
-        s = rep_once(s, anchor, anchor + '    let mut arch = String::from("x86_64");\n', "main arch var")
-    s = rep_once(s,
-        '            "--target" => match next {\n                Some(v) => {\n                    if v == "rust" || v == "wasm" {\n                        target = v;\n                        i += 2;\n                    } else {\n                        eprintln!("error: unknown target '{}' (use rust or wasm)", v);\n                        process::exit(2);\n                    }\n                }\n                None => {\n                    eprintln!("error: --target needs 'rust' or 'wasm'");\n                    process::exit(2);\n                }\n            },\n',
-        '            "--target" => match next {\n                Some(v) => {\n                    if v == "rust" || v == "wasm" || v == "asm" {\n                        target = v;\n                        i += 2;\n                    } else {\n                        eprintln!("error: unknown target '{}' (use rust, wasm or asm)", v);\n                        process::exit(2);\n                    }\n                }\n                None => {\n                    eprintln!("error: --target needs 'rust', 'wasm' or 'asm'");\n                    process::exit(2);\n                }\n            },\n            "--arch" => match next {\n                Some(v) => {\n                    arch = v;\n                    i += 2;\n                }\n                None => {\n                    eprintln!("error: --arch needs an architecture");\n                    process::exit(2);\n                }\n            },\n',
-        "main --target arm")
-    s = rep_once(s,
-        '                } else if let Some(v) = other.strip_prefix("--target=") {\n                    if v == "rust" || v == "wasm" {\n                        target = v.to_string();\n                        i += 1;\n                    } else {\n                        eprintln!("error: unknown target '{}' (use rust or wasm)", v);\n                        process::exit(2);\n                    }\n',
-        '                } else if let Some(v) = other.strip_prefix("--target=") {\n                    if v == "rust" || v == "wasm" || v == "asm" {\n                        target = v.to_string();\n                        i += 1;\n                    } else {\n                        eprintln!("error: unknown target '{}' (use rust, wasm or asm)", v);\n                        process::exit(2);\n                    }\n                } else if let Some(v) = other.strip_prefix("--arch=") {\n                    arch = v.to_string();\n                    i += 1;\n',
-        "main --target= arm")
-    if 'if target == "asm" {' not in s:
-        s = rep_once(s, '    if target == "wasm" {\n', TARGET_ASM_MAIN + '    if target == "wasm" {\n', "main target asm")
+        s = rep_once(s, OLD_LANG_TARGET, NEW_LANG_TARGET, "main arch var")
+    if "\"--arch\" => match next" not in s:
+        s = rep_once(s, OLD_TARGET_ARM, NEW_TARGET_ARM, "main --target arm")
+    if "strip_prefix(\"--arch=\")" not in s:
+        s = rep_once(s, OLD_TARGET_EQ, NEW_TARGET_EQ, "main --target= arm")
+    if "if target == \"asm\" {" not in s:
+        s = rep_once(s, "    if target == \"wasm\" {\n", TARGET_ASM_MAIN + "    if target == \"wasm\" {\n", "main target asm")
     return s
 
-README_TOP_OLD = "# قنطرة (Qantara)\n\n## ما الجديد في v0.43.0"
+README_TOP_OLD = """# قنطرة (Qantara)
+
+## ما الجديد في v0.43.0"""
 README_TOP_NEW = """# قنطرة (Qantara)
 
 ## ما الجديد في v0.46.0
