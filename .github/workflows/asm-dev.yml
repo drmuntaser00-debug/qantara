@@ -1,0 +1,31 @@
+name: asm-dev
+
+on: [push]
+
+permissions:
+  contents: write
+
+jobs:
+  asm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apply patch (idempotent)
+        run: python3 .asm_patch.py
+      - name: Build
+        run: cargo build --release
+      - name: Asm tests
+        run: cargo test --test asm -- --nocapture
+      - name: Commit patched files
+        if: success()
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "qantara-bot@users.noreply.github.com"
+          git add src/main.rs src/lib.rs src/wasm/mod.rs README.md CHANGELOG.md Cargo.toml Cargo.lock
+          if git diff --cached --quiet; then
+            echo "no patch changes to commit"
+          else
+            git commit -m "v0.46.0: wire x86-64 asm CLI, docs and version"
+            git push origin HEAD:main
+          fi
