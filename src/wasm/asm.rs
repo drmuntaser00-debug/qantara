@@ -231,6 +231,7 @@ impl Func {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Module {
     pub types: Vec<(Vec<u8>, Option<u8>)>,
     pub imports: Vec<(String, String, u32)>,
