@@ -162,11 +162,63 @@ fn py_file_dir(rel: &str) -> Vec<String> {
     parts.into_iter().map(|s| s.to_string()).collect()
 }
 
-fn resolve_py_module(rel: &str, module: &str, mods: &HashMap<String, PyModule>) -> Option<String> {
+fn py_stem_map(inputs: &[PyFileInput]) -> HashMap<String, Vec<String>> {
+    let mut m: HashMap<String, Vec<String>> = HashMap::new();
+    for inp in inputs {
+        let mname = py_module_name(&inp.rel);
+        if mname.is_empty() {
+            continue;
+        }
+        let base = inp.rel.rsplit('/').next().unwrap_or(&inp.rel);
+        let stem = if base == "__init__.py" {
+            mname.rsplit('.').next().unwrap_or(&mname).to_string()
+        } else {
+            base.strip_suffix(".py").unwrap_or(base).to_string()
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        let e = m.entry(stem).or_default();
+        if !e.contains(&mname) {
+            e.push(mname);
+        }
+    }
+    m
+}
+
+/// Directory prefixes of every Python file (namespace packages without
+/// `__init__.py` still work as importable packages).
+fn py_pkg_dirs(inputs: &[PyFileInput]) -> HashSet<String> {
+    let mut s = HashSet::new();
+    for inp in inputs {
+        let parts: Vec<&str> = inp.rel.split('/').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let mut acc = String::new();
+        for p in &parts[..parts.len() - 1] {
+            if !acc.is_empty() {
+                acc.push('.');
+            }
+            acc.push_str(p);
+            s.insert(acc.clone());
+        }
+    }
+    s
+}
+
+fn resolve_py_module(
+    rel: &str,
+    module: &str,
+    mods: &HashMap<String, PyModule>,
+    stems: &HashMap<String, Vec<String>>,
+    pkg_dirs: &HashSet<String>,
+) -> Option<String> {
     let module = module.trim();
     if module.is_empty() {
         return None;
     }
+    let known = |n: &str| mods.contains_key(n) || pkg_dirs.contains(n);
     if module.starts_with('.') {
         let dots = module.chars().take_while(|c| *c == '.').count();
         let rest = &module[dots..];
@@ -183,12 +235,12 @@ fn resolve_py_module(rel: &str, module: &str, mods: &HashMap<String, PyModule>) 
             }
         }
         let name = base.join(".");
-        if mods.contains_key(&name) {
+        if !name.is_empty() && known(&name) {
             return Some(name);
         }
         None
     } else {
-        if mods.contains_key(module) {
+        if known(module) {
             return Some(module.to_string());
         }
         let mut base = py_file_dir(rel);
@@ -197,8 +249,16 @@ fn resolve_py_module(rel: &str, module: &str, mods: &HashMap<String, PyModule>) 
                 base.push(p.to_string());
             }
             let name = base.join(".");
-            if mods.contains_key(&name) {
+            if known(&name) {
                 return Some(name);
+            }
+        }
+        // Fallback: a bare module name whose file stem is unique in the project.
+        if !module.contains('.') {
+            if let Some(v) = stems.get(module) {
+                if v.len() == 1 {
+                    return Some(v[0].clone());
+                }
             }
         }
         None
@@ -306,6 +366,7 @@ fn rust_ty_to_py_annot(ty: &str) -> Option<&'static str> {
         "Vec<f64>" => Some("list[float]"),
         "Vec<String>" => Some("list[str]"),
         "Vec<bool>" => Some("list[bool]"),
+        "Vec<QVal>" => Some("list[Any]"),
         "QVal" => None,
         _ => None,
     }
@@ -356,6 +417,7 @@ fn stub_body_for_ret(ret: &str) -> Option<&'static str> {
         "bool" => Some("return False"),
         "String" | "&str" | "&'static str" => Some("return \"\""),
         "()" => Some("pass"),
+        "Vec<i64>" | "Vec<f64>" | "Vec<String>" | "Vec<bool>" | "Vec<QVal>" => Some("return []"),
         _ => None,
     }
 }
@@ -1437,8 +1499,55 @@ fn stub_link(plan: &mut PyFilePlan, from: &str, to: &str, symbol: &str, why: &st
     });
 }
 
+fn emit_module_binding(
+    plan: &mut PyFilePlan,
+    stubs_src: &mut String,
+    from_rel: &str,
+    target: &PyModule,
+    binding: &str,
+    emit_links: bool,
+) -> bool {
+    let mut any = false;
+    for fname in &target.fn_order {
+        let f = match target.funcs.get(fname) {
+            Some(x) => x,
+            None => continue,
+        };
+        if f.linkable {
+            let body = match stub_body_for_ret(&f.ret) {
+                Some(b) => b,
+                None => continue,
+            };
+            if !any {
+                push_class_start(stubs_src, binding);
+                any = true;
+            }
+            push_static_method(stubs_src, &f.py_name, f, body);
+            let token = format!("{}::{}", rust_ident_for(binding), f.rust_name);
+            plan.call_rewrites.push((
+                token,
+                format!("crate::{}::{}", target.full, f.rust_name),
+            ));
+            if emit_links {
+                plan.links.push(LinkEntry {
+                    from_file: from_rel.to_string(),
+                    to_file: target.rel.clone(),
+                    symbol: format!("{}.{}", binding, f.py_name),
+                    status: "linked".to_string(),
+                    reason: None,
+                    from_lang: "py".to_string(),
+                    to_lang: "py".to_string(),
+                });
+            }
+        }
+    }
+    any
+}
+
 pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<PyFilePlan> {
     let mods = build_modules(inputs);
+    let stems = py_stem_map(inputs);
+    let pkg_dirs = py_pkg_dirs(inputs);
     let mut plans: Vec<PyFilePlan> = Vec::new();
     for inp in inputs {
         let mut plan = PyFilePlan {
@@ -1478,7 +1587,8 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                     if !module.starts_with('.') && is_std_module(module) {
                         continue;
                     }
-                    let py_resolution = resolve_py_module(&inp.rel, module, &mods);
+                    let py_resolution =
+                        resolve_py_module(&inp.rel, module, &mods, &stems, &pkg_dirs);
                     let js_target = find_js_target_for_py_import(js_targets, &inp.rel, module);
                     if py_resolution.is_some() && js_target.is_some() {
                         let jt = js_target.unwrap();
@@ -1561,13 +1671,9 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                                             to_lang: jt.lang.clone(),
                                         });
                                     } else {
-                                        let why = f
-                                            .why
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                "cross-language non-primitive signature"
-                                                    .to_string()
-                                            });
+                                        let why = f.why.clone().unwrap_or_else(|| {
+                                            "cross-language non-primitive signature".to_string()
+                                        });
                                         plan.warnings.push(format!(
                                             "{}: link {} -> {}: {} not linked ({})",
                                             inp.rel, inp.rel, jt.rel, n, why
@@ -1622,10 +1728,7 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                             if module.starts_with('.') {
                                 for (n, al) in names {
                                     let local = al.clone().unwrap_or_else(|| n.clone());
-                                    let why = format!(
-                                        "module '{}' not found in project",
-                                        module
-                                    );
+                                    let why = format!("module '{}' not found in project", module);
                                     stub_link(
                                         &mut plan,
                                         &inp.rel,
@@ -1639,13 +1742,122 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                         Some(tname) => {
                             let target = match mods.get(&tname) {
                                 Some(t) => t,
-                                None => continue,
+                                None => {
+                                    // Namespace package directory (no __init__.py): imported
+                                    // names that are submodules bind to those modules.
+                                    let mut handled_any = false;
+                                    for (n, al) in names {
+                                        let local = al.clone().unwrap_or_else(|| n.clone());
+                                        let sub_name = format!("{}.{}", tname, n);
+                                        if let Some(sub) = mods.get(&sub_name) {
+                                            handled_any = true;
+                                            if !plan.deps.contains(&sub.full) {
+                                                plan.deps.push(sub.full.clone());
+                                            }
+                                            if own.contains(&local)
+                                                || direct_done.contains(&local)
+                                            {
+                                                stub_link(
+                                                    &mut plan,
+                                                    &inp.rel,
+                                                    &sub.rel,
+                                                    n,
+                                                    "shadowed by a local definition",
+                                                );
+                                                continue;
+                                            }
+                                            if attr_done.contains(&local) {
+                                                continue;
+                                            }
+                                            let any = emit_module_binding(
+                                                &mut plan,
+                                                &mut stubs_src,
+                                                &inp.rel,
+                                                sub,
+                                                &local,
+                                                true,
+                                            );
+                                            if !any {
+                                                stub_link(
+                                                    &mut plan,
+                                                    &inp.rel,
+                                                    &sub.rel,
+                                                    &local,
+                                                    "no linkable functions in module",
+                                                );
+                                            }
+                                            attr_done.insert(local.clone());
+                                            direct_done.insert(local);
+                                        }
+                                    }
+                                    if !handled_any && module.starts_with('.') {
+                                        for (n, al) in names {
+                                            let local = al.clone().unwrap_or_else(|| n.clone());
+                                            let why = format!(
+                                                "module '{}' not found in project",
+                                                module
+                                            );
+                                            stub_link(
+                                                &mut plan,
+                                                &inp.rel,
+                                                module.trim_start_matches('.').to_string().as_str(),
+                                                &local,
+                                                &why,
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
                             };
                             if !plan.deps.contains(&target.full) {
                                 plan.deps.push(target.full.clone());
                             }
+                            let is_pkg = target.rel.ends_with("__init__.py");
                             for (n, al) in names {
                                 let local = al.clone().unwrap_or_else(|| n.clone());
+                                if is_pkg && local == *n {
+                                    let sub_name = format!("{}.{}", tname, n);
+                                    if let Some(sub) = mods.get(&sub_name) {
+                                        if !plan.deps.contains(&sub.full) {
+                                            plan.deps.push(sub.full.clone());
+                                        }
+                                        if own.contains(&local)
+                                            || direct_done.contains(&local)
+                                        {
+                                            stub_link(
+                                                &mut plan,
+                                                &inp.rel,
+                                                &sub.rel,
+                                                n,
+                                                "shadowed by a local definition",
+                                            );
+                                            continue;
+                                        }
+                                        if attr_done.contains(&local) {
+                                            continue;
+                                        }
+                                        let any = emit_module_binding(
+                                            &mut plan,
+                                            &mut stubs_src,
+                                            &inp.rel,
+                                            sub,
+                                            &local,
+                                            true,
+                                        );
+                                        if !any {
+                                            stub_link(
+                                                &mut plan,
+                                                &inp.rel,
+                                                &sub.rel,
+                                                &local,
+                                                "no linkable functions in module",
+                                            );
+                                        }
+                                        attr_done.insert(local.clone());
+                                        direct_done.insert(local);
+                                        continue;
+                                    }
+                                }
                                 if own.contains(&local) {
                                     stub_link(
                                         &mut plan,
@@ -1759,8 +1971,7 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                                         );
                                     }
                                 } else {
-                                    let why =
-                                        format!("symbol '{}' not found in module", n);
+                                    let why = format!("symbol '{}' not found in module", n);
                                     stub_link(
                                         &mut plan,
                                         &inp.rel,
@@ -1777,9 +1988,9 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                     if is_std_module(module) {
                         continue;
                     }
-                    match resolve_py_module(&inp.rel, module, &mods) {
+                    match resolve_py_module(&inp.rel, module, &mods, &stems, &pkg_dirs) {
                         None => {
-                            if module.starts_with('.') || !module.contains('.') {
+                            if module.starts_with('.') {
                                 stub_link(
                                     &mut plan,
                                     &inp.rel,
@@ -1831,45 +2042,14 @@ pub fn plan_python(inputs: &[PyFileInput], js_targets: &[JsCrossTarget]) -> Vec<
                             if attr_done.contains(&binding) {
                                 continue;
                             }
-                            let mut any = false;
-                            for fname in &target.fn_order {
-                                let f = match target.funcs.get(fname) {
-                                    Some(x) => x,
-                                    None => continue,
-                                };
-                                if f.linkable {
-                                    let body = match stub_body_for_ret(&f.ret) {
-                                        Some(b) => b,
-                                        None => continue,
-                                    };
-                                    if !any {
-                                        push_class_start(&mut stubs_src, &binding);
-                                        any = true;
-                                    }
-                                    push_static_method(&mut stubs_src, &f.py_name, f, body);
-                                    let token = format!(
-                                        "{}::{}",
-                                        rust_ident_for(&binding),
-                                        f.rust_name
-                                    );
-                                    plan.call_rewrites.push((
-                                        token,
-                                        format!(
-                                            "crate::{}::{}",
-                                            target.full, f.rust_name
-                                        ),
-                                    ));
-                                    plan.links.push(LinkEntry {
-                                        from_file: inp.rel.clone(),
-                                        to_file: target.rel.clone(),
-                                        symbol: format!("{}.{}", binding, f.py_name),
-                                        status: "linked".to_string(),
-                                        reason: None,
-                                        from_lang: "py".to_string(),
-                                        to_lang: "py".to_string(),
-                                    });
-                                }
-                            }
+                            let any = emit_module_binding(
+                                &mut plan,
+                                &mut stubs_src,
+                                &inp.rel,
+                                target,
+                                &binding,
+                                true,
+                            );
                             if !any {
                                 stub_link(
                                     &mut plan,

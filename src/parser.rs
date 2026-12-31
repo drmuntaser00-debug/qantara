@@ -120,6 +120,12 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        if !self.at(&Token::Newline) {
+            // Inline body: `if x: return 1`, `def f(): ...`, `class A: pass`.
+            let mut stmts = Vec::new();
+            stmts.push(self.parse_stmt()?);
+            return Ok(stmts);
+        }
         self.expect(&Token::Newline)?;
         self.expect(&Token::Indent)?;
         let mut stmts = Vec::new();
@@ -723,6 +729,19 @@ impl Parser {
             Token::KwDef => {
                 self.next();
                 let name = self.expect_name()?;
+                if self.at(&Token::LBracket) {
+                    // PEP 695 type parameters: def f[T: Bound](...)
+                    self.next();
+                    let mut d = 1usize;
+                    while d > 0 && !self.at(&Token::Eof) {
+                        match self.peek() {
+                            Token::LBracket => d += 1,
+                            Token::RBracket => d -= 1,
+                            _ => {}
+                        }
+                        self.next();
+                    }
+                }
                 self.expect(&Token::LParen)?;
                 let params = self.parse_params()?;
                 self.expect(&Token::RParen)?;
@@ -783,6 +802,19 @@ impl Parser {
             Token::KwClass => {
                 self.next();
                 let name = self.expect_name()?;
+                if self.at(&Token::LBracket) {
+                    // PEP 695 type parameters: class Stack[T]:
+                    self.next();
+                    let mut d = 1usize;
+                    while d > 0 && !self.at(&Token::Eof) {
+                        match self.peek() {
+                            Token::LBracket => d += 1,
+                            Token::RBracket => d -= 1,
+                            _ => {}
+                        }
+                        self.next();
+                    }
+                }
                 let mut base = None;
                 if self.at(&Token::LParen) {
                     self.next();
