@@ -1,0 +1,58 @@
+name: v43g-tmp
+on: workflow_dispatch
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Docs and version
+        run: |
+          python3 - <<'EOF'
+          p = 'Cargo.toml'
+          s = open(p).read()
+          s = s.replace('version = "0.42.1"', 'version = "0.43.0"', 1)
+          open(p, 'w').write(s)
+          p = 'CHANGELOG.md'
+          s = open(p).read()
+          entry = '''## v0.43.0 — ربط الموديولات، شيمات stdlib للسيرفرات، وverify --call (2026-12-31)
+
+- **ربط موديولات Python**: حل الاستيراد النسبي والمطلق عبر مجلدات بدون `__init__.py`، و`from pkg import submodule` بالـalias، وfallback للـstem الفريد؛ TheAlgorithms بقى 76 linked / 55 stub من 131 لينك (قبلها 16/220 من 236).
+- **شيمات stdlib**: `sqlite3` (rusqlite bundled في الكرَيت المولّد)، `urllib.request` (ureq)، `urllib.parse`، `threading` تتابعي بتحذير على stderr، و`http.server` مرفوض برسالة واضحة. قنطرة نفسها تفضل std-only.
+- **`qantara verify f.py --call func --args '1,2'`**: يقارن stdout وقيمة الرجوع بين Python وRust، ويفشل عند مخرج فاضي أو دالة غير موجودة أو عدد وسائط غلط.
+- **اختبارات**: `tests/v043.rs` (6 اختبارات) و`fixtures/98_v043_shims.py` مع golden، وتشغيل فعلي لـsqlite3 وurllib.request على CI.
+
+'''
+          marker = '## v0.42.1 '
+          i = s.find(marker)
+          assert i > 0
+          s = s[:i] + entry + s[i:]
+          open(p, 'w').write(s)
+          p = 'README.md'
+          s = open(p).read()
+          sec = '''## ما الجديد في v0.43.0
+
+- **ربط الموديولات**: استيراد نسبي/مطلق عبر المجلدات ومجلدات namespace بدون `__init__.py`، و`from pkg import submodule`، وfallback للـstem الفريد؛ 76 linked / 55 stub من 131 لينك في TheAlgorithms.
+- **شيمات stdlib**: `sqlite3` (rusqlite)، `urllib.request` (ureq)، `urllib.parse`، `threading` التتابعي بتحذير، ورفض واضح لـ`http.server`.
+- **`qantara verify f.py --call func --args '1,2'`**: يقارن نتيجة الدالة في Python وRust (stdout + return)، ويفشل لو المخرج فاضي أو الدالة مش موجودة أو عدد الوسائط غلط.
+
+'''
+          marker = '## ما الجديد في v0.42.1'
+          i = s.find(marker)
+          assert i > 0
+          s = s[:i] + sec + s[i:]
+          open(p, 'w').write(s)
+          EOF
+          cargo build --release
+      - name: Commit
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock CHANGELOG.md README.md 2>/dev/null || git add Cargo.toml CHANGELOG.md README.md
+          git commit -m "v0.43.0: version bump, CHANGELOG and README"
+          git rm .github/workflows/v43g-tmp.yml
+          git commit -m "remove temp docs workflow"
+          git push origin HEAD:main
