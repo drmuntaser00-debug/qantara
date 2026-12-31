@@ -1,5 +1,9 @@
 name: wasm-upload-tmp
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.wasm-up-tmp/go'
 permissions:
   contents: write
 jobs:
@@ -13,13 +17,13 @@ jobs:
           mkdir -p /tmp/pc /tmp/upd
           for i in 0 1 2 3 4; do tail -n +2 .wasm-up-tmp/c$i > /tmp/pc/c$i; done
           cd /tmp/pc
-          printf '%s  %s\n' '2a2ca14a5b120325d96b0b783937c497952538c21bc66c4c7d4d1c3c44a388b4' 'c0' '9992ff50c3ef43dac69a08140c3e7614096d750ff809a56847c2501905a71134' 'c1' '6633fd0f6af5e413ac62b8d5250ff8ccf24aae952398c2be33555ac5e4c45818' 'c2' '5ad9f56683a5742822f28fcd8df27a74991cabd6a3fa9660d7b4c2094fca8b6a' 'c3' '26d0925e88d0b7e9cc6a5ca96953950e1898961e37a81553c1394bf50401c922' 'c4' > sums.txt
-          cat > sums_fmt.py <<'EOF'
-import re
-s=open('sums.txt').read().split()
-open('sums.txt','w').write(''.join(f'{s[i]}  {s[i+1]}\n' for i in range(0,len(s),2)))
-EOF
-          python3 sums_fmt.py
+          cat > sums.txt <<'EOS'
+          2a2ca14a5b120325d96b0b783937c497952538c21bc66c4c7d4d1c3c44a388b4  c0
+          9992ff50c3ef43dac69a08140c3e7614096d750ff809a56847c2501905a71134  c1
+          6633fd0f6af5e413ac62b8d5250ff8ccf24aae952398c2be33555ac5e4c45818  c2
+          5ad9f56683a5742822f28fcd8df27a74991cabd6a3fa9660d7b4c2094fca8b6a  c3
+          26d0925e88d0b7e9cc6a5ca96953950e1898961e37a81553c1394bf50401c922  c4
+          EOS
           sha256sum -c sums.txt
           cat c0 c1 c2 c3 c4 | tr -d '\n' > /tmp/p.b64
           cd "$GITHUB_WORKSPACE"
