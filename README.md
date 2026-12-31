@@ -1,5 +1,11 @@
 # قنطرة (Qantara)
 
+## ما الجديد في v0.43.0
+
+- **ربط الموديولات**: استيراد نسبي/مطلق عبر المجلدات ومجلدات namespace بدون __init__.py، وfrom pkg import submodule، وfallback للـstem الفريد؛ 76 linked / 55 stub من 131 لينك في TheAlgorithms.
+- **شيمات stdlib**: sqlite3 (rusqlite)، urllib.request (ureq)، urllib.parse، threading التتابعي بتحذير، ورفض واضح لـhttp.server.
+- **qantara verify --call**: يقارن نتيجة الدالة في Python وRust (stdout + return)، ويفشل لو المخرج فاضي أو الدالة مش موجودة أو عدد الوسائط غلط.
+
 ## ما الجديد في v0.42.1
 
 - **QStderr**: `sys.stderr` بقى قيمة من نوع حقيقي في الكود المولّد، فبارامترات زي `print_usage(self, file)` بقت تصرّف — وHTTPie بقى يبني.

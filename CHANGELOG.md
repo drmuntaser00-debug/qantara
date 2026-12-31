@@ -1,3 +1,10 @@
+## v0.43.0 — ربط الموديولات، شيمات stdlib للسيرفرات، وverify --call (2026-12-31)
+
+- **ربط موديولات Python**: حل الاستيراد النسبي والمطلق عبر مجلدات بدون __init__.py، وfrom pkg import submodule بالـalias، وfallback للـstem الفريد؛ TheAlgorithms بقى 76 linked / 55 stub من 131 لينك (قبلها 16/220 من 236).
+- **شيمات stdlib**: sqlite3 (rusqlite bundled في الكرَيت المولّد)، urllib.request (ureq)، urllib.parse، threading تتابعي بتحذير على stderr، وhttp.server مرفوض برسالة واضحة. قنطرة نفسها تفضل std-only.
+- **qantara verify --call func --args**: يقارن stdout وقيمة الرجوع بين Python وRust، ويفشل عند مخرج فاضي أو دالة غير موجودة أو عدد وسائط غلط.
+- **اختبارات**: tests/v043.rs (6 اختبارات) وfixtures/98_v043_shims.py مع golden، وتشغيل فعلي لـsqlite3 وurllib.request على CI.
+
 # سجل التغييرات — قنطرة (Qantara)
 
 ## v0.42.1 — إصلاح QStderr وتهريب أسماء الحقول (2026-12-31)
