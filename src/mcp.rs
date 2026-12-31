@@ -882,6 +882,205 @@ pub fn verify_request(args: &Json) -> (String, bool) {
     verify_tool(args)
 }
 
+
+const CALL_RUNNER_PY: &str = r#"import ast, contextlib, importlib.util, io, sys, traceback
+src_path, fn_name, csv = sys.argv[1], sys.argv[2], sys.argv[3]
+spec = importlib.util.spec_from_file_location("qantara_target", src_path)
+mod = importlib.util.module_from_spec(spec)
+buf = io.StringIO()
+code = 0
+try:
+    with contextlib.redirect_stdout(io.StringIO()):
+        spec.loader.exec_module(mod)
+    args = ast.literal_eval("[" + csv + "]") if csv.strip() else []
+    with contextlib.redirect_stdout(buf):
+        res = getattr(mod, fn_name)(*args)
+    out = buf.getvalue()
+    if res is not None:
+        out += str(res) + "\n"
+    sys.stdout.write(out)
+except Exception:
+    traceback.print_exc()
+    code = 1
+sys.exit(code)
+"#;
+
+fn split_top_level(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut esc = false;
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if let Some(q) = quote {
+            cur.push(ch);
+            if esc { esc = false; }
+            else if ch == '\\' { esc = true; }
+            else if ch == q { quote = None; }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => { quote = Some(ch); cur.push(ch); }
+            '(' | '[' | '{' => { depth += 1; cur.push(ch); }
+            ')' | ']' | '}' => { depth -= 1; cur.push(ch); }
+            c if c == sep && depth == 0 => { out.push(cur.trim().to_string()); cur.clear(); }
+            c => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() { out.push(cur.trim().to_string()); }
+    out
+}
+
+fn py_unescape_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' { out.push(c); continue; }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('0') => out.push('\0'),
+            Some(o) => { out.push('\\'); out.push(o); }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+fn rust_str_literal(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn py_string_content(lit: &str) -> Option<String> {
+    let t = lit.trim();
+    if t.len() >= 2 {
+        let first = t.chars().next().unwrap();
+        let last = t.chars().last().unwrap();
+        if (first == '"' || first == '\'') && last == first {
+            return Some(py_unescape_text(&t[1..t.len()-1]));
+        }
+    }
+    None
+}
+
+fn call_arg_to_rust(ty: &str, lit: &str) -> Result<String, String> {
+    let t = lit.trim();
+    let ty = ty.trim();
+    match ty {
+        "i64" => {
+            if t.parse::<i64>().is_ok() { Ok(t.to_string()) } else { Err(format!("argument '{}' is not an integer (expected i64)", t)) }
+        }
+        "f64" => {
+            if let Ok(v) = t.parse::<f64>() { let _ = v; Ok(if t.parse::<i64>().is_ok() { format!("{}.0", t) } else { t.to_string() }) }
+            else { Err(format!("argument '{}' is not a number (expected f64)", t)) }
+        }
+        "bool" => match t {
+            "True" | "true" => Ok("true".to_string()),
+            "False" | "false" => Ok("false".to_string()),
+            _ => Err(format!("argument '{}' is not a bool", t)),
+        },
+        "String" | "&str" => {
+            let s = py_string_content(t).ok_or_else(|| format!("argument {} must be a quoted string", t))?;
+            let l = rust_str_literal(&s);
+            if ty == "String" { Ok(format!("{}.to_string()", l)) } else { Ok(l) }
+        }
+        "QVal" => {
+            if let Ok(i) = t.parse::<i64>() { Ok(format!("qint({})", i)) }
+            else if t.parse::<f64>().is_ok() { Ok(format!("qfloat({})", t)) }
+            else if t == "True" || t == "true" { Ok("qbool(true)".to_string()) }
+            else if t == "False" || t == "false" { Ok("qbool(false)".to_string()) }
+            else if let Some(s) = py_string_content(t) { Ok(format!("qstr(&{})", rust_str_literal(&s))) }
+            else { Err(format!("argument '{}' cannot be converted to QVal", t)) }
+        }
+        _ if ty.starts_with("Vec<") && ty.ends_with('>') => {
+            if !(t.starts_with('[') && t.ends_with(']')) {
+                return Err(format!("argument '{}' must be a list for type {}", t, ty));
+            }
+            let inner = &ty[4..ty.len()-1];
+            let body = &t[1..t.len()-1];
+            let parts = split_top_level(body, ',');
+            let mut items = Vec::new();
+            for p in parts {
+                items.push(call_arg_to_rust(inner, &p)?);
+            }
+            Ok(format!("vec![{}]", items.join(", ")))
+        }
+        _ => Err(format!("unsupported parameter type '{}' for --call", ty)),
+    }
+}
+
+fn gen_call_harness(rust_code: &str, fname: &str, args_str: &str) -> Result<String, String> {
+    let pat = format!("fn {}(", fname);
+    let pos = rust_code.find(&pat)
+        .ok_or_else(|| format!("function '{}' not found in the translated Rust", fname))?;
+    let after = &rust_code[pos + pat.len()..];
+    let mut depth = 1i32;
+    let mut end = None;
+    for (i, ch) in after.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => { depth -= 1; if depth == 0 { end = Some(i); break; } }
+            _ => {}
+        }
+    }
+    let params_str = &after[..end.ok_or_else(|| format!("cannot parse signature of '{}'", fname))?];
+    let mut rest = after[end.unwrap()+1..].trim_start();
+    let mut ret_ty = "()".to_string();
+    if let Some(r) = rest.strip_prefix("->") {
+        let r = r.trim_start();
+        if let Some(b) = r.find('{') { ret_ty = r[..b].trim().to_string(); }
+    }
+    rest = "";
+    let _ = rest;
+
+    let mut param_tys: Vec<String> = Vec::new();
+    if !params_str.trim().is_empty() {
+        for part in split_top_level(params_str, ',') {
+            let mut p = part.trim().to_string();
+            if let Some(stripped) = p.strip_prefix("mut ") { p = stripped.trim().to_string(); }
+            let colon = p.find(':').ok_or_else(|| format!("cannot parse parameter '{}' of '{}'", p, fname))?;
+            param_tys.push(p[colon+1..].trim().to_string());
+        }
+    }
+    let raw_args: Vec<String> = if args_str.trim().is_empty() { Vec::new() } else { split_top_level(args_str, ',') };
+    if raw_args.len() != param_tys.len() {
+        return Err(format!("function '{}' takes {} argument{} but {} were given", fname, param_tys.len(), if param_tys.len() == 1 { "" } else { "s" }, raw_args.len()));
+    }
+    let mut arg_exprs = Vec::new();
+    for (ty, lit) in param_tys.iter().zip(raw_args.iter()) {
+        arg_exprs.push(call_arg_to_rust(ty, lit)?);
+    }
+    let call = format!("{}({})", fname, arg_exprs.join(", "));
+    let harness = match ret_ty.as_str() {
+        "()" => format!("\nfn main() {{ let _ = {}; }}\n", call),
+        "i64" => format!("\nfn main() {{ let r = {}; println!(\"{{}}\", r); }}\n", call),
+        "f64" => format!("\nfn __qverify_f64(v: f64) -> String {{ if v.fract() == 0.0 && v.is_finite() {{ format!(\"{{:.1}}\", v) }} else {{ format!(\"{{}}\", v) }} }}\nfn main() {{ let r = {}; println!(\"{{}}\", __qverify_f64(r)); }}\n", call),
+        "bool" => format!("\nfn main() {{ let r = {}; println!(\"{{}}\", if r {{ \"True\" }} else {{ \"False\" }}); }}\n", call),
+        "String" => format!("\nfn main() {{ let r = {}; println!(\"{{}}\", r); }}\n", call),
+        "&str" => format!("\nfn main() {{ let r = {}; println!(\"{{}}\", r); }}\n", call),
+        _ => format!("\nfn main() {{ let r = {}; println!(\"{{}}\", __qrepr(&r)); }}\n", call),
+    };
+    let mut code = rust_code.replacen("fn main()", "fn __qantara_orig_main()", 1);
+    code.push_str(&harness);
+    Ok(code)
+}
+
 fn verify_tool(args: &Json) -> (String, bool) {
     let (src, path_opt, filename) = match resolve_source(args) {
         Ok(v) => v,
@@ -901,6 +1100,8 @@ fn verify_tool(args: &Json) -> (String, bool) {
         .get("expected_stdout")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let call_name = args.get("call").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let call_args = args.get("call_args").and_then(|v| v.as_str()).unwrap_or("").to_string();
 
     let vpath = path_opt.clone().unwrap_or_else(|| filename.clone());
     let rust_code = match crate::convert_file_opts(&src, Path::new(&vpath), &crate::Options::default()) {
@@ -910,10 +1111,25 @@ fn verify_tool(args: &Json) -> (String, bool) {
             crate::convert_file_opts(&src, Path::new(&vpath), &opts).map_err(|es| es.join("\n"))
         }
     };
-    let rust_code = match rust_code {
+    let mut rust_code = match rust_code {
         Ok(c) => c,
         Err(e) => return (format!("conversion failed: {}", e), true),
     };
+    if let Some(fname) = &call_name {
+        match gen_call_harness(&rust_code, fname, &call_args) {
+            Ok(c) => rust_code = c,
+            Err(e) => {
+                let obj = Json::Obj(vec![
+                    ("call".to_string(), Json::Str(fname.clone())),
+                    ("call_args".to_string(), Json::Str(call_args.clone())),
+                    ("ok".to_string(), Json::Bool(false)),
+                    ("error".to_string(), Json::Str(e)),
+                    ("output_match".to_string(), Json::Null),
+                ]);
+                return (to_json_string(&obj), false);
+            }
+        }
+    }
     let stub_count = rust_code.matches("NotImplementedError: qantara could not translate").count();
     let mut stub_names: Vec<Json> = Vec::new();
     {
@@ -1046,7 +1262,16 @@ fn verify_tool(args: &Json) -> (String, bool) {
             p
         };
         let mut py = Command::new("python3");
-        py.arg(&py_file);
+        if let Some(fname) = &call_name {
+            let runner = dir.join("call_runner.py");
+            if let Err(e) = std::fs::write(&runner, CALL_RUNNER_PY) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return (format!("cannot write python runner: {}", e), true);
+            }
+            py.arg(&runner).arg(&py_file).arg(fname).arg(&call_args);
+        } else {
+            py.arg(&py_file);
+        }
         if path_opt.is_none() {
             py.current_dir(&dir);
         }
@@ -1131,6 +1356,10 @@ fn verify_tool(args: &Json) -> (String, bool) {
                 Json::Str(truncate_chars(py_stderr.trim(), 1000)),
             ));
         }
+    }
+    if let Some(fname) = &call_name {
+        summary.push(("call".to_string(), Json::Str(fname.clone())));
+        summary.push(("call_args".to_string(), Json::Str(call_args.clone())));
     }
     summary.push((
         "output_match".to_string(),

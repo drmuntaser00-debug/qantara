@@ -10,7 +10,7 @@ mod stdlib;
 pub(crate) use classes::find_super_method;
 pub use collect::{annotation_ty, collect_program, collect_program_with_lenient, parse_arg_spec, stmts_have_return, stmts_have_yield};
 pub use expr::{infer_ty, path_name};
-pub use stdlib::{is_builtin_exception, module_attr_ty, module_call_ty, SUPPORTED_MODULES, SUPPORTED_MODULES_TEXT};
+pub use stdlib::{is_builtin_exception, module_attr_ty, module_call_ty, module_refusal, shim_attr_ty, shim_method_ty, SUPPORTED_MODULES, SUPPORTED_MODULES_TEXT};
 pub(crate) use classes::{method_mutates, method_param_spec, substitute_expr};
 pub(crate) use collect::{collect_pattern_captures, first_yield_ty, infer_return, scan_return_stmts, RawClass, Scan};
 pub(crate) use expr::{arith_kind, call_ty, infer_lambda_body, key_fn_ty, method_call_ty};
@@ -78,6 +78,7 @@ pub enum Ty {
     ReqSession,
     RichConsole,
     RichTable,
+    Shim(String),
 }
 
 pub(crate) fn is_prim_or_qval(t: &Ty) -> bool {
@@ -137,6 +138,7 @@ impl Ty {
             Ty::ReqSession => "Rc<RefCell<QSession>>".to_string(),
             Ty::RichConsole => "QConsole".to_string(),
             Ty::RichTable => "Rc<RefCell<QRichTable>>".to_string(),
+            Ty::Shim(n) => if n == "QSqlConn" { "Rc<RefCell<QSqlConn>>".to_string() } else { n.clone() },
         }
     }
 
@@ -163,6 +165,7 @@ impl Ty {
                 | Ty::ReqSession
                 | Ty::RichConsole
                 | Ty::RichTable
+                | Ty::Shim(_)
         ) || matches!(self, Ty::Tuple(ts) if ts.iter().any(|t| t.needs_clone()))
     }
 

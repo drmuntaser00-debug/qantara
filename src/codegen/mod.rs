@@ -729,7 +729,10 @@ pub fn generate_collect_full(
         strip_unsupported_defaults(&mut v);
         v.retain(|s| match s {
             Stmt::Import { module, .. } => {
-                if SUPPORTED_MODULES.contains(&module.as_str()) {
+                if let Some(msg) = crate::types::module_refusal(module) {
+                    eprintln!("{}: warning[E010]: {}", label, msg);
+                    false
+                } else if SUPPORTED_MODULES.contains(&module.as_str()) {
                     true
                 } else {
                     eprintln!(
@@ -740,7 +743,10 @@ pub fn generate_collect_full(
                 }
             }
             Stmt::FromImport { module, .. } => {
-                if module == "__future__" || SUPPORTED_MODULES.contains(&module.as_str()) {
+                if let Some(msg) = crate::types::module_refusal(module) {
+                    eprintln!("{}: warning[E010]: {}", label, msg);
+                    false
+                } else if module == "__future__" || SUPPORTED_MODULES.contains(&module.as_str()) {
                     true
                 } else {
                     eprintln!(
@@ -1016,7 +1022,7 @@ pub fn generate_collect_full(
     scan_body.push_str(&extra_req);
     let mut helpers_txt = helpers::select_helpers(&scan_body);
     helpers_txt.push_str(&runtime2::select_extra_helpers(&body));
-    let uses_external_http = body.contains("__qreq_") || body.contains("QResp") || body.contains("QSession");
+    let uses_external_http = body.contains("__qreq_") || body.contains("QResp") || body.contains("QSession") || body.contains("__qurlopen") || body.contains("QUrlResp");
     let mut out = String::new();
     if uses_external_http {
         out.push_str("// Requires Cargo dependency: ureq = { version = \"2\", default-features = false, features = [\"tls\"] }\n");

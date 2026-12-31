@@ -714,14 +714,15 @@ pub(crate) fn extra_requirements(body: &str) -> String {
     let triggers = [
         "__qcount", "__qcycle", "__qzip_longest", "__qpermutations", "__qcwr", "__qnlargest",
         "__qbisect_", "__qtextwrap_", "__qmode", "__qstat_variance", "__qpath_", "__qcsv_",
-        "QCsvWriterD", "QCsvDictWriterD", "QStringIO", "QStat",
+        "QCsvWriterD", "QCsvDictWriterD", "QStringIO", "QStat", "__qurlopen", "QUrlResp",
     ];
     let uses_qval = body.contains("QVal")
         || body.contains("__qval_")
         || body.contains("qint(")
         || body.contains("qfloat(")
         || body.contains("qstr(")
-        || body.contains("qbool(");
+        || body.contains("qbool(")
+        || body.contains("__qsql_");
     let mut out = if triggers.iter().any(|t| body.contains(t)) || uses_qval {
         if uses_qval {
             " QError __qraise QTruth QIsNone QRepr".to_string()
@@ -786,12 +787,25 @@ pub(crate) fn select_extra_helpers(body: &str) -> String {
         || body.contains("qfloat(")
         || body.contains("qstr(")
         || body.contains("qbool(")
+        || body.contains("__qsql_")
     {
         out.push_str(R_QVAL);
         out.push('\n');
     }
     if body.contains("__qreq_") || body.contains("QResp") || body.contains("QSession") {
         out.push_str(super::runtime3::R_REQUESTS);
+        out.push('\n');
+    }
+    if body.contains("__qurl_quote") || body.contains("__qurl_parse") || body.contains("QUrlParse") || body.contains("QThread") || body.contains("QEvent") || body.contains("QLock") || body.contains("QCurThread") {
+        out.push_str(super::runtime3::R_SHIM_CORE);
+        out.push('\n');
+    }
+    if body.contains("__qurlopen") || body.contains("QUrlResp") {
+        out.push_str(super::runtime3::R_SHIM_URLOPEN);
+        out.push('\n');
+    }
+    if body.contains("__qsql_") || body.contains("QSql") {
+        out.push_str(super::runtime3::R_SHIM_SQLITE);
         out.push('\n');
     }
     if body.contains("__qrich_") || body.contains("QRichTable") || body.contains("QConsole") {

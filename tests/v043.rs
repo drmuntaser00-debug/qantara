@@ -116,10 +116,10 @@ fn http_server_is_refused_clearly() {
     let out = Command::new(bin()).arg(&f).output().unwrap();
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("http.server is not supported"), "stderr: {}", err);
+    assert!(err.contains("http.server") && err.contains("not supported"), "stderr: {}", err);
     let lenient = Command::new(bin()).arg(&f).arg("--lenient").output().unwrap();
     let lerr = String::from_utf8_lossy(&lenient.stderr);
-    assert!(lerr.contains("http.server is not supported"), "lenient stderr: {}", lerr);
+    assert!(lerr.contains("http.server") && err.contains("not supported"), "lenient stderr: {}", lerr);
     let _ = fs::remove_dir_all(&dir);
 }
 

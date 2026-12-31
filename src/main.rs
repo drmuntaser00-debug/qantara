@@ -228,11 +228,13 @@ fn run_project_cli(args: &[String]) -> i32 {
 fn run_verify_cli(args: &[String]) -> i32 {
     let mut file: Option<String> = None;
     let mut expected: Option<String> = None;
+    let mut call: Option<String> = None;
+    let mut call_args: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         let a = &args[i];
         if a == "-h" || a == "--help" {
-            println!("qantara verify <file> [--expected <text>]");
+            println!("qantara verify <file> [--expected <text>] [--call <func> --args 'a,b']");
             println!("Translate <file>, compile the generated Rust with rustc, run it, and compare its");
             println!("output with python3 (Python), node (JavaScript / stripped TypeScript) or go run (Go),");
             println!("or with --expected <text> when given. Prints a JSON summary.");
@@ -244,6 +246,20 @@ fn run_verify_cli(args: &[String]) -> i32 {
             }
         } else if let Some(v) = a.strip_prefix("--expected=") {
             expected = Some(v.to_string()); i += 1;
+        } else if a == "--call" {
+            match args.get(i + 1) {
+                Some(v) => { call = Some(v.clone()); i += 2; }
+                None => { eprintln!("error: --call needs a function name"); return 2; }
+            }
+        } else if let Some(v) = a.strip_prefix("--call=") {
+            call = Some(v.to_string()); i += 1;
+        } else if a == "--args" {
+            match args.get(i + 1) {
+                Some(v) => { call_args = Some(v.clone()); i += 2; }
+                None => { eprintln!("error: --args needs a comma-separated value"); return 2; }
+            }
+        } else if let Some(v) = a.strip_prefix("--args=") {
+            call_args = Some(v.to_string()); i += 1;
         } else if a.starts_with('-') {
             eprintln!("error: unknown option '{}' for verify", a);
             return 2;
@@ -254,6 +270,10 @@ fn run_verify_cli(args: &[String]) -> i32 {
             return 2;
         }
     }
+    if call_args.is_some() && call.is_none() {
+        eprintln!("error: --args only works with --call <func>");
+        return 2;
+    }
     let file = match file {
         Some(f) => f,
         None => { eprintln!("error: verify needs a file"); return 2; }
@@ -262,6 +282,12 @@ fn run_verify_cli(args: &[String]) -> i32 {
     obj.push(("path".to_string(), qantara::json::Json::Str(file)));
     if let Some(e) = expected {
         obj.push(("expected_stdout".to_string(), qantara::json::Json::Str(e)));
+    }
+    if let Some(c) = call {
+        obj.push(("call".to_string(), qantara::json::Json::Str(c)));
+    }
+    if let Some(a) = call_args {
+        obj.push(("call_args".to_string(), qantara::json::Json::Str(a)));
     }
     let args_json = qantara::json::Json::Obj(obj);
     let (summary, tool_error) = qantara::mcp::verify_request(&args_json);
@@ -691,10 +717,20 @@ fn main() {
             eprintln!("cannot create {}: {}", src_dir.display(), e);
             process::exit(1);
         }
-        let cargo = if code.contains("ureq::") {
-            "# Note: this generated crate uses the external crate `ureq` (HTTPS support for the requests shim).\n# Qantara itself stays std-only; only this generated crate carries the dependency.\n[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nureq = { version = \"2\", default-features = false, features = [\"tls\"] }\n"
+        let mut dep_lines2: Vec<&str> = Vec::new();
+        if code.contains("ureq::") || code.contains("__qurlopen") || code.contains("QUrlResp") {
+            dep_lines2.push("ureq = { version = \"2\", default-features = false, features = [\"tls\"] }");
+        }
+        if code.contains("__qsql_") || code.contains("QSql") {
+            dep_lines2.push("rusqlite = { version = \"0.32\", features = [\"bundled\"] }");
+        }
+        let cargo = if !dep_lines2.is_empty() {
+            format!(
+                "# Note: this generated crate uses external crates from the generated shims (ureq for urllib.request/requests, rusqlite for sqlite3).\n# Qantara itself stays std-only; only this generated crate carries the dependencies.\n[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{}\n",
+                dep_lines2.join("\n")
+            )
         } else {
-            "[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+            "[package]\nname = \"qantara_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_string()
         };
         if let Err(e) = fs::write(root.join("Cargo.toml"), cargo) {
             eprintln!("cannot write Cargo.toml: {}", e);

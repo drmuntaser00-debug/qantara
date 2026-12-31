@@ -37,12 +37,25 @@ pub const SUPPORTED_MODULES: &[&str] = &[
     "click",
     "typing",
     "typing_extensions",
+    "sqlite3",
+    "urllib.parse",
+    "urllib.request",
+    "threading",
 ];
 
-pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse, requests, rich, pygments, click, typing";
+pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse, requests, rich, pygments, click, typing, sqlite3, urllib.parse, urllib.request, threading";
+
+pub fn module_refusal(module: &str) -> Option<String> {
+    if module == "http.server" || module.starts_with("http.server.") || module == "socketserver" {
+        Some(format!("'{}' is not supported: qantara has no HTTP server runtime (build the server in Rust; qantara translates non-server scripts).", module))
+    } else {
+        None
+    }
+}
 
 impl ModuleEnv {
     pub fn add_import(&mut self, module: &str, alias: Option<&str>) -> Result<(), String> {
+        if let Some(msg) = module_refusal(module) { return Err(msg); }
         if !SUPPORTED_MODULES.contains(&module) {
             return Err(format!(
                 "unsupported import '{}': supported modules are {}",
@@ -70,6 +83,7 @@ impl ModuleEnv {
         module: &str,
         names: &[(String, Option<String>)],
     ) -> Result<(), String> {
+        if let Some(msg) = module_refusal(module) { return Err(msg); }
         if !SUPPORTED_MODULES.contains(&module) {
             return Err(format!(
                 "unsupported import '{}': supported modules are {}",
@@ -1264,6 +1278,85 @@ pub fn module_call_ty(
             }
             _ => Err(format!("os.{}() is not supported yet", symbol)),
         },
+        "urllib.parse" => {
+            let sym = symbol.strip_prefix("parse.").unwrap_or(symbol);
+            match sym {
+                "quote" | "quote_plus" | "unquote" | "unquote_plus" => {
+                    need_args(sym, args, 1)?;
+                    if arg(0)? != Ty::Str { return Err(format!("urllib.parse.{}() needs a string", sym)); }
+                    for (k, v) in kwargs {
+                        if sym == "quote" && k == "safe" {
+                            if infer_ty(v, env, funcs, classes, modules)? != Ty::Str { return Err("quote(safe=...) needs a string".to_string()); }
+                        } else { return Err(format!("urllib.parse.{}() keyword '{}' is not supported", sym, k)); }
+                    }
+                    Ok(Ty::Str)
+                }
+                "urlencode" => {
+                    no_kwargs("urlencode", kwargs)?;
+                    need_args("urlencode", args, 1)?;
+                    match arg(0)? {
+                        Ty::Dict(k, v) if *k == Ty::Str && *v == Ty::Str => Ok(Ty::Str),
+                        _ => Err("urlencode() needs a dict of str -> str".to_string()),
+                    }
+                }
+                "urlparse" | "urlsplit" => {
+                    no_kwargs(sym, kwargs)?;
+                    need_args(sym, args, 1)?;
+                    if arg(0)? != Ty::Str { return Err(format!("{}( ) needs a string", sym)); }
+                    Ok(Ty::Shim("QUrlParse".to_string()))
+                }
+                "parse_qs" => {
+                    no_kwargs("parse_qs", kwargs)?;
+                    need_args("parse_qs", args, 1)?;
+                    if arg(0)? != Ty::Str { return Err("parse_qs() needs a string".to_string()); }
+                    Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::List(Box::new(Ty::Str)))))
+                }
+                _ => Err(format!("urllib.parse.{} is not supported yet", sym)),
+            }
+        }
+        "urllib.request" => {
+            let sym = symbol.strip_prefix("request.").unwrap_or(symbol);
+            match sym {
+                "urlopen" => {
+                    need_args("urlopen", args, 1)?;
+                    if arg(0)? != Ty::Str { return Err("urllib.request.urlopen() needs a URL string".to_string()); }
+                    for (k, v) in kwargs {
+                        if k == "timeout" {
+                            if !infer_ty(v, env, funcs, classes, modules)?.numeric() { return Err("urlopen(timeout=...) needs a number".to_string()); }
+                        } else { return Err(format!("urlopen() keyword '{}' is not supported", k)); }
+                    }
+                    Ok(Ty::Shim("QUrlResp".to_string()))
+                }
+                _ => Err(format!("urllib.request.{} is not supported yet", sym)),
+            }
+        }
+        "sqlite3" => match symbol {
+            "connect" => {
+                need_args("connect", args, 1)?;
+                no_kwargs("connect", kwargs)?;
+                if arg(0)? != Ty::Str { return Err("sqlite3.connect() needs a path string".to_string()); }
+                Ok(Ty::Shim("QSqlConn".to_string()))
+            }
+            _ => Err(format!("sqlite3.{} is not supported yet", symbol)),
+        },
+        "threading" => match symbol {
+            "Thread" => {
+                need_args("Thread", args, 0)?;
+                for (k, v) in kwargs {
+                    match k.as_str() {
+                        "target" => { let _ = infer_ty(v, env, funcs, classes, modules)?; }
+                        "args" => { match infer_ty(v, env, funcs, classes, modules)? { Ty::Tuple(_) | Ty::List(_) => {}, _ => return Err("Thread(args=...) needs a tuple or list".to_string()) } }
+                        "name" => { if infer_ty(v, env, funcs, classes, modules)? != Ty::Str { return Err("Thread(name=...) needs a string".to_string()); } }
+                        other => return Err(format!("Thread() keyword '{}' is not supported", other)),
+                    }
+                }
+                Ok(Ty::Shim("QThread".to_string()))
+            }
+            "Lock" | "RLock" => { no_kwargs("Lock", kwargs)?; need_args("Lock", args, 0)?; Ok(Ty::Shim("QLock".to_string())) }
+            "Event" => { no_kwargs("Event", kwargs)?; need_args("Event", args, 0)?; Ok(Ty::Shim("QEvent".to_string())) }
+            "current_thread" => { no_kwargs("current_thread", kwargs)?; need_args("current_thread", args, 0)?; Ok(Ty::Shim("QCurThread".to_string())) }
+            _ => Err(format!("threading.{} is not supported yet", symbol)),
+        },
         "requests" => req_call_ty(symbol, args, kwargs, env, funcs, classes, modules),
         "typing" | "typing_extensions" => match symbol {
             "cast" => { need_args("cast", args, 2)?; arg(1) }
@@ -1375,3 +1468,95 @@ pub(crate) fn req_call_ty(
     Ok(Ty::ReqResponse)
 }
 
+pub fn shim_attr_ty(shim: &str, name: &str) -> Result<Ty, String> {
+    match (shim, name) {
+        ("QUrlParse", "scheme" | "netloc" | "path" | "params" | "query" | "fragment" | "hostname") => Ok(Ty::Str),
+        ("QUrlParse", "port") => Ok(Ty::Int),
+        ("QUrlResp", "status" | "status_code") => Ok(Ty::Int),
+        ("QUrlResp", "text") => Ok(Ty::Str),
+        ("QCurThread", "name") => Ok(Ty::Str),
+        _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
+    }
+}
+
+pub fn shim_method_ty(
+    shim: &str,
+    method: &str,
+    args: &[Expr],
+    kwargs: &[(String, Expr)],
+    env: &HashMap<String, Ty>,
+    funcs: &HashMap<String, FuncSig>,
+    classes: &HashMap<String, ClassInfo>,
+    modules: &ModuleEnv,
+) -> Result<Ty, String> {
+    let arg = |i: usize| -> Result<Ty, String> {
+        let a = args.get(i).ok_or_else(|| format!("{}() is missing argument {}", method, i + 1))?;
+        infer_ty(a, env, funcs, classes, modules)
+    };
+    match shim {
+        "QUrlParse" => match method {
+            "geturl" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Str) }
+            _ => Err(format!("method '{}' is not supported on urlparse result", method)),
+        },
+        "QUrlResp" => match method {
+            "read" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Str) }
+            "getcode" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Int) }
+            _ => Err(format!("method '{}' is not supported on urlopen response", method)),
+        },
+        "QSqlConn" => match method {
+            "execute" => {
+                if args.is_empty() || args.len() > 2 { return Err("execute() takes 1 or 2 arguments (sql, params)".to_string()); }
+                no_kwargs(method, kwargs)?;
+                if arg(0)? != Ty::Str { return Err("execute() needs a SQL string".to_string()); }
+                if args.len() == 2 {
+                    match arg(1)? { Ty::List(_) | Ty::Tuple(_) => {}, _ => return Err("execute() params must be a list or tuple".to_string()) }
+                }
+                Ok(Ty::Shim("QSqlCursor".to_string()))
+            }
+            "cursor" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Shim("QSqlCursor".to_string())) }
+            "commit" | "rollback" | "close" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Unit) }
+            _ => Err(format!("method '{}' is not supported on sqlite3 connection", method)),
+        },
+        "QSqlCursor" => match method {
+            "fetchall" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::List(Box::new(Ty::List(Box::new(Ty::QVal))))) }
+            "fetchone" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::List(Box::new(Ty::QVal))) }
+            "execute" => {
+                if args.is_empty() || args.len() > 2 { return Err("execute() takes 1 or 2 arguments".to_string()); }
+                no_kwargs(method, kwargs)?;
+                Ok(Ty::Shim("QSqlCursor".to_string()))
+            }
+            _ => Err(format!("method '{}' is not supported on sqlite3 cursor", method)),
+        },
+        "QThread" => match method {
+            "start" | "join" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Unit) }
+            "is_alive" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Bool) }
+            _ => Err(format!("method '{}' is not supported on Thread", method)),
+        },
+        "QLock" => match method {
+            "acquire" => {
+                if args.len() > 1 { return Err("acquire() takes at most one argument".to_string()); }
+                for (k, v) in kwargs {
+                    if k != "blocking" { return Err(format!("acquire() keyword '{}' is not supported", k)); }
+                    let _ = infer_ty(v, env, funcs, classes, modules)?;
+                }
+                Ok(Ty::Bool)
+            }
+            "release" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Unit) }
+            _ => Err(format!("method '{}' is not supported on Lock", method)),
+        },
+        "QEvent" => match method {
+            "set" | "clear" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Unit) }
+            "is_set" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Bool) }
+            "wait" => {
+                if args.len() > 1 { return Err("wait() takes at most one argument".to_string()); }
+                for (k, v) in kwargs {
+                    if k != "timeout" { return Err(format!("wait() keyword '{}' is not supported", k)); }
+                    let _ = infer_ty(v, env, funcs, classes, modules)?;
+                }
+                Ok(Ty::Bool)
+            }
+            _ => Err(format!("method '{}' is not supported on Event", method)),
+        },
+        _ => Err(format!("method '{}' is not supported on {}", method, shim)),
+    }
+}

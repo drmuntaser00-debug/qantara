@@ -960,6 +960,70 @@ impl Gen {
                 }
                 _ => Err(format!("string.{}() is not supported", symbol)),
             },
+            "urllib.parse" => {
+                let sym = symbol.strip_prefix("parse.").unwrap_or(symbol);
+                let s0 = self.gen_expr(&args[0])?;
+                match sym {
+                    "quote" => {
+                        let safe = if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "safe") {
+                            self.gen_expr(v)?
+                        } else { "\"/\"".to_string() };
+                        Ok(format!("__qurl_quote(&({}), &({}))", s0, safe))
+                    }
+                    "quote_plus" => Ok(format!("__qurl_quote_plus(&({}))", s0)),
+                    "unquote" => Ok(format!("__qurl_unquote(&({}))", s0)),
+                    "unquote_plus" => Ok(format!("__qurl_unquote_plus(&({}))", s0)),
+                    "urlencode" => Ok(format!("__qurl_urlencode(&({}))", s0)),
+                    "urlparse" | "urlsplit" => Ok(format!("__qurl_parse(&({}))", s0)),
+                    "parse_qs" => Ok(format!("__qurl_parse_qs(&({}))", s0)),
+                    _ => Err(format!("urllib.parse.{} is not supported", sym)),
+                }
+            }
+            "urllib.request" => {
+                let sym = symbol.strip_prefix("request.").unwrap_or(symbol);
+                match sym {
+                    "urlopen" => {
+                        let url = self.gen_expr(&args[0])?;
+                        let timeout = if let Some((_, v)) = kwargs.iter().find(|(k, _)| k == "timeout") {
+                            format!("(({}) as f64)", self.gen_expr(v)?)
+                        } else { "30.0f64".to_string() };
+                        Ok(format!("__qurlopen(&({}), {})", url, timeout))
+                    }
+                    _ => Err(format!("urllib.request.{} is not supported", sym)),
+                }
+            }
+            "sqlite3" => match symbol {
+                "connect" => {
+                    let p = self.gen_expr(&args[0])?;
+                    Ok(format!("__qsql_connect(&({}))", p))
+                }
+                _ => Err(format!("sqlite3.{} is not supported", symbol)),
+            },
+            "threading" => match symbol {
+                "Thread" => {
+                    let target = kwargs.iter().find(|(k, _)| k == "target").map(|(_, v)| v);
+                    let targs = kwargs.iter().find(|(k, _)| k == "args").map(|(_, v)| v);
+                    if let Some(t) = target {
+                        let tc = self.gen_expr(t)?;
+                        if let Some(a) = targs {
+                            let at = self.expr_ty(a)?;
+                            let ac = self.gen_expr(a)?;
+                            let n = match &at { Ty::Tuple(ts) => ts.len(), _ => return Err("Thread(args=...) must be a tuple literal in this subset".to_string()) };
+                            let mut call_args = Vec::new();
+                            for i in 0..n { call_args.push(format!("__qta.{}", i)); }
+                            Ok(format!("{{ let __qtt = ({}); let __qta = ({}); QThread::new(Box::new(move || {{ __qtt({}); }})) }}", tc, ac, call_args.join(", ")))
+                        } else {
+                            Ok(format!("{{ let __qtt = ({}); QThread::new(Box::new(move || {{ __qtt(); }})) }}", tc))
+                        }
+                    } else {
+                        Ok("QThread::new(Box::new(|| {}))".to_string())
+                    }
+                }
+                "Lock" | "RLock" => Ok("QLock::new()".to_string()),
+                "Event" => Ok("QEvent::new()".to_string()),
+                "current_thread" => Ok("QCurThread::new()".to_string()),
+                _ => Err(format!("threading.{} is not supported", symbol)),
+            },
             "requests" => self.gen_req_module_call(symbol, args, kwargs),
             "typing" | "typing_extensions" => match symbol {
                 "cast" => {

@@ -1556,6 +1556,20 @@ impl Gen {
                         "headers" => Ok(format!("({}).borrow().headers.clone()", o)),
                         _ => Err(format!("requests Session has no attribute '{}' in this subset", name)),
                     },
+                    Ty::Shim(shim) => match (shim.as_str(), name.as_str()) {
+                        ("QUrlParse", "scheme") => Ok(format!("({}).scheme.clone()", o)),
+                        ("QUrlParse", "netloc") => Ok(format!("({}).netloc.clone()", o)),
+                        ("QUrlParse", "path") => Ok(format!("({}).path.clone()", o)),
+                        ("QUrlParse", "params") => Ok(format!("({}).params.clone()", o)),
+                        ("QUrlParse", "query") => Ok(format!("({}).query.clone()", o)),
+                        ("QUrlParse", "fragment") => Ok(format!("({}).fragment.clone()", o)),
+                        ("QUrlParse", "hostname") => Ok(format!("({}).hostname.clone()", o)),
+                        ("QUrlParse", "port") => Ok(format!("({}).port", o)),
+                        ("QUrlResp", "status") | ("QUrlResp", "status_code") => Ok(format!("({}).status", o)),
+                        ("QUrlResp", "text") => Ok(format!("({}).text.clone()", o)),
+                        ("QCurThread", "name") => Ok(format!("({}).name.clone()", o)),
+                        _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
+                    },
                     _ => Err(format!("attribute '{}' is not supported here", name)),
                 }
             }
@@ -2258,6 +2272,39 @@ impl Gen {
                     }
                     "getvalue" => Ok(format!("({}).getvalue()", o)),
                     _ => Err(format!("method '{}' is not supported on StringIO", name)),
+                }
+            }
+            Ty::Shim(shim) => {
+                let o = self.gen_expr(obj)?;
+                match (shim.as_str(), name) {
+                    ("QUrlParse", "geturl") => Ok(format!("({}).geturl()", o)),
+                    ("QUrlResp", "read") => Ok(format!("({}).read()", o)),
+                    ("QUrlResp", "getcode") => Ok(format!("({}).getcode()", o)),
+                    ("QSqlConn", "execute") | ("QSqlCursor", "execute") => {
+                        let sql = self.gen_expr(&args[0])?;
+                        let params = if args.len() > 1 { self.gen_sql_params(&args[1])? } else { "Vec::<QVal>::new()".to_string() };
+                        if shim == "QSqlConn" {
+                            Ok(format!("__qsql_execute(&({}), &({}), &({}))", o, sql, params))
+                        } else {
+                            Ok(format!("__qsql_cur_execute(&({}), &({}), &({}))", o, sql, params))
+                        }
+                    }
+                    ("QSqlConn", "cursor") => Ok(format!("__qsql_cursor(&({}))", o)),
+                    ("QSqlConn", "commit") => Ok(format!("__qsql_commit(&({}))", o)),
+                    ("QSqlConn", "rollback") => Ok(format!("__qsql_rollback(&({}))", o)),
+                    ("QSqlConn", "close") => Ok(format!("__qsql_close(&({}))", o)),
+                    ("QSqlCursor", "fetchall") => Ok(format!("({}).fetchall()", o)),
+                    ("QSqlCursor", "fetchone") => Ok(format!("({}).fetchone()", o)),
+                    ("QThread", "start") => Ok(format!("({}).start()", o)),
+                    ("QThread", "join") => Ok(format!("({}).join()", o)),
+                    ("QThread", "is_alive") => Ok(format!("({}).is_alive()", o)),
+                    ("QLock", "acquire") => Ok(format!("({}).acquire()", o)),
+                    ("QLock", "release") => Ok(format!("({}).release()", o)),
+                    ("QEvent", "set") => Ok(format!("({}).set()", o)),
+                    ("QEvent", "clear") => Ok(format!("({}).clear()", o)),
+                    ("QEvent", "is_set") => Ok(format!("({}).is_set()", o)),
+                    ("QEvent", "wait") => Ok(format!("({}).wait()", o)),
+                    _ => Err(format!("method '{}' is not supported on {}", name, shim)),
                 }
             }
             Ty::ReqResponse => {
@@ -2994,6 +3041,43 @@ impl Gen {
                 ))
             }
             _ => Err(format!("method '{}' is not supported on deque", name)),
+        }
+    }
+}
+
+impl Gen {
+    fn gen_sql_params(&mut self, e: &Expr) -> Result<String, String> {
+        let ty = self.expr_ty(e)?;
+        let val = self.gen_expr(e)?;
+        match ty {
+            Ty::List(inner) => {
+                let conv = match *inner {
+                    Ty::Int => "qint((__x).clone())",
+                    Ty::Float => "qfloat((__x).clone())",
+                    Ty::Str => "qstr(__x)",
+                    Ty::Bool => "qbool((__x).clone())",
+                    Ty::QVal => "(__x).clone()",
+                    _ => return Err("execute() params list elements must be int, float, str, bool or QVal".to_string()),
+                };
+                Ok(format!("{{ let __qp = ({}); let mut __qv: Vec<QVal> = Vec::new(); for __x in __qp.iter() {{ __qv.push({}); }} __qv }}", val, conv))
+            }
+            Ty::Tuple(ts) => {
+                let mut parts = Vec::new();
+                for (i, t) in ts.iter().enumerate() {
+                    let f = format!("__qp.{}", i);
+                    let conv = match t {
+                        Ty::Int => format!("qint({})", f),
+                        Ty::Float => format!("qfloat({})", f),
+                        Ty::Str => format!("qstr(&({}))", f),
+                        Ty::Bool => format!("qbool({})", f),
+                        Ty::QVal => f,
+                        _ => return Err("execute() params tuple elements must be int, float, str, bool or QVal".to_string()),
+                    };
+                    parts.push(conv);
+                }
+                Ok(format!("{{ let __qp = ({}); vec![{}] }}", val, parts.join(", ")))
+            }
+            _ => Err("execute() params must be a list or tuple".to_string()),
         }
     }
 }

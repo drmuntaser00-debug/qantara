@@ -152,6 +152,9 @@ pub fn infer_ty(
                     return Ok(t);
                 }
             }
+            if funcs.contains_key(n) {
+                return Ok(Ty::Lambda);
+            }
             Err(format!("unknown variable '{}'", n))
         }
         Expr::Lambda { .. } => Err(
@@ -916,6 +919,7 @@ pub fn infer_ty(
                     "headers" => Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))),
                     _ => Err(format!("requests Session has no attribute '{}' in this subset", name)),
                 },
+                Ty::Shim(shim) => super::shim_attr_ty(&shim, &name),
                 _ => Err(format!("attribute '{}' is not supported on {:?}", name, t)),
             }
         }
@@ -1907,6 +1911,7 @@ pub(crate) fn method_call_ty(
             "get" | "post" | "put" | "delete" | "request" => super::stdlib::req_call_ty(name, args, kwargs, env, funcs, classes, modules),
             _ => Err(format!("method '{}' is not supported on requests Session", name)),
         },
+        Ty::Shim(shim) => super::stdlib::shim_method_ty(shim, name, args, kwargs, env, funcs, classes, modules),
         Ty::RichConsole => match name {
             "print" => Ok(Ty::Unit),
             "rule" => {
