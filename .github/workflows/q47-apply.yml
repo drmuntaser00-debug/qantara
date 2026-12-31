@@ -24,6 +24,8 @@ jobs:
           open('/tmp/patch.py', 'w', encoding='utf-8').write(src)
           PY
           python3 /tmp/patch.py
+      - name: Keep workflow files untouched
+        run: git checkout -- .github/workflows/ci.yml .github/workflows/q47-apply.yml
       - name: Commit
         run: |
           git config user.email "q47@users.noreply.github.com"
