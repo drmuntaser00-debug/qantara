@@ -1,0 +1,76 @@
+name: qcheck-httpie
+
+on:
+  push:
+    paths:
+      - '.github/workflows/qcheck-httpie.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  httpie:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build qantara
+        run: cargo build --release
+      - name: Fetch HTTPie
+        run: git clone --depth 1 https://github.com/httpie/cli /tmp/httpie
+      - name: Convert project
+        run: |
+          set +e
+          ./target/release/qantara build /tmp/httpie -o /tmp/httpie_out --lenient > /tmp/convert.log 2>&1
+          echo "CONVERT_EXIT=$?"
+          tail -6 /tmp/convert.log
+          grep -c 'converted' /tmp/convert.log
+      - name: Inspect Cargo.toml
+        run: |
+          cd /tmp/httpie_out
+          grep -n -E '^name|^\[|^path|^edition' Cargo.toml | head -30 || true
+      - name: Build generated crate
+        run: |
+          cd /tmp/httpie_out
+          set +e
+          cargo build > /tmp/build.log 2>&1
+          rc=$?
+          echo "BUILD_EXIT=$rc"
+          echo "$rc" > /tmp/build_rc
+          grep -n -E '^error|--> ' /tmp/build.log | head -60
+          echo '--- tail ---'
+          tail -8 /tmp/build.log
+      - name: Run --help
+        run: |
+          cd /tmp/httpie_out
+          rc=$(cat /tmp/build_rc)
+          if [ "$rc" != "0" ]; then echo "HELP_SKIPPED: build failed"; exit 0; fi
+          PKG=$(grep -m1 -E '^name *= *"' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
+          BIN_NAME=${PKG//-/_}
+          echo "package=$PKG bin=$BIN_NAME"
+          BIN="target/debug/$BIN_NAME"
+          if [ ! -x "$BIN" ]; then
+            echo "no executable at $BIN; executables found:"
+            find target/debug -maxdepth 1 -type f -executable -print
+            exit 1
+          fi
+          set +e
+          timeout 20 "$BIN" --help > /tmp/help.txt 2> /tmp/help.err
+          hrc=$?
+          echo "HELP_EXIT=$hrc"
+          head -20 /tmp/help.txt
+          echo '--- stderr ---'
+          head -20 /tmp/help.err
+      - name: Remove this workflow
+        if: always() && github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "Muntaser"
+          git config user.email "drmuntaser00@icloud.com"
+          git rm -q --ignore-unmatch .github/workflows/qcheck-httpie.yml
+          git add -A
+          if git diff --cached --quiet; then echo "nothing to remove"; exit 0; fi
+          git commit -m "ci: remove temporary HTTPie check"
+          git push origin HEAD:main
