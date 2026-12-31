@@ -373,11 +373,11 @@ def main_rs_patch(s):
         s = rep_once(s, OLD_DEFAULT_WASM, OLD_DEFAULT_WASM + "\n" + ASM_CLI, "main asm cli funcs")
     if "args[1] == \"emit-asm\"" not in s:
         s = rep_once(s, OLD_DISPATCH, NEW_DISPATCH, "main dispatch")
-    if "let mut arch = String::from(\"x86_64\");" not in s:
+    if "let mut target = String::from(\"rust\");\n    let mut arch" not in s:
         s = rep_once(s, OLD_LANG_TARGET, NEW_LANG_TARGET, "main arch var")
     if "\"--arch\" => match next" not in s:
         s = rep_once(s, OLD_TARGET_ARM, NEW_TARGET_ARM, "main --target arm")
-    if "strip_prefix(\"--arch=\")" not in s:
+    if "other.strip_prefix(\"--arch=\")" not in s:
         s = rep_once(s, OLD_TARGET_EQ, NEW_TARGET_EQ, "main --target= arm")
     if "if target == \"asm\" {" not in s:
         s = rep_once(s, "    if target == \"wasm\" {\n", TARGET_ASM_MAIN + "    if target == \"wasm\" {\n", "main target asm")
