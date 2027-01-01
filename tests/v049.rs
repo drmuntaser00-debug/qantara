@@ -147,7 +147,7 @@ fn project_mode_continues_after_a_panicking_entry() {
     );
     write(
         &proj.join("b_ok.py"),
-        "print(\"second module still runs\")\n",
+        "if __name__ == \"__main__\":\n    print(\"second module still runs\")\n",
     );
     let res = Command::new(bin())
         .arg("build")
