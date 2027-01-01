@@ -1619,6 +1619,15 @@ impl Gen {
                     }
                     parts.push(format!("vec![{}]", items.join(", ")));
                 }
+                BoundArg::DefaultNone => {
+                    let t = params[i].clone();
+                    let v = if t == Ty::QVal {
+                        "QVal::None".to_string()
+                    } else {
+                        t.default_rust().unwrap_or_else(|| "QVal::None".to_string())
+                    };
+                    parts.push(v);
+                }
                 BoundArg::KwMap(splat) => {
                     let at = self.expr_ty(splat)?;
                     let code = self.gen_expr(splat)?;

@@ -109,6 +109,92 @@ pub(crate) struct RawClass {
     consts: Vec<(String, Expr)>,
 }
 
+fn param_hint_from_body(body: &[Stmt], pname: &str) -> Option<Ty> {
+    fn check_expr(e: &Expr, pname: &str) -> Option<Ty> {
+        match e {
+            Expr::MethodCall { obj, name, args, kwargs } => {
+                if matches!(&**obj, Expr::Name(n) if n == pname)
+                    && matches!(name.as_str(), "route" | "get" | "post" | "run" | "app_context")
+                {
+                    return Some(Ty::Shim("QFlask".to_string()));
+                }
+                if let Some(t) = check_expr(obj, pname) { return Some(t); }
+                for a in args {
+                    if let Some(t) = check_expr(a, pname) { return Some(t); }
+                }
+                for (_, v) in kwargs {
+                    if let Some(t) = check_expr(v, pname) { return Some(t); }
+                }
+                None
+            }
+            Expr::Attr { obj, name } => {
+                if matches!(&**obj, Expr::Name(n) if n == pname)
+                    && matches!(name.as_str(), "config" | "cli")
+                {
+                    return Some(Ty::Shim("QFlask".to_string()));
+                }
+                check_expr(obj, pname)
+            }
+            Expr::Call { args, kwargs, .. } => {
+                for a in args {
+                    if let Some(t) = check_expr(a, pname) { return Some(t); }
+                }
+                for (_, v) in kwargs {
+                    if let Some(t) = check_expr(v, pname) { return Some(t); }
+                }
+                None
+            }
+            Expr::Bin { l, r, .. } | Expr::BoolOp { l, r, .. } | Expr::Compare { l, r, .. } => {
+                check_expr(l, pname).or_else(|| check_expr(r, pname))
+            }
+            Expr::Unary { e, .. } => check_expr(e, pname),
+            Expr::List(items) | Expr::Tuple(items) | Expr::Set(items) => {
+                items.iter().find_map(|x| check_expr(x, pname))
+            }
+            Expr::Dict(pairs) => pairs.iter().find_map(|(k, v)| check_expr(k, pname).or_else(|| check_expr(v, pname))),
+            Expr::Index { obj, idx } => check_expr(obj, pname).or_else(|| check_expr(idx, pname)),
+            Expr::Slice { obj, start, stop, step } => check_expr(obj, pname)
+                .or_else(|| start.as_ref().and_then(|x| check_expr(x, pname)))
+                .or_else(|| stop.as_ref().and_then(|x| check_expr(x, pname)))
+                .or_else(|| step.as_ref().and_then(|x| check_expr(x, pname))),
+            Expr::FStr(parts) => parts.iter().find_map(|p| match p {
+                FStrPart::Expr { expr, .. } => check_expr(expr, pname),
+                _ => None,
+            }),
+            Expr::Lambda { body, .. } => check_expr(body, pname),
+            _ => None,
+        }
+    }
+    fn check_stmts(stmts: &[Stmt], pname: &str) -> Option<Ty> {
+        for s in stmts {
+            let found = match s {
+                Stmt::Assign { value, .. } | Stmt::TupleAssign { value, .. } => check_expr(value, pname),
+                Stmt::AnnAssign { default: Some(e), .. } => check_expr(e, pname),
+                Stmt::AttrAssign { obj, value, .. } => check_expr(obj, pname).or_else(|| check_expr(value, pname)),
+                Stmt::IndexAssign { obj, idx, value } => check_expr(obj, pname).or_else(|| check_expr(idx, pname)).or_else(|| check_expr(value, pname)),
+                Stmt::AugAssign { target, value, .. } => check_expr(target, pname).or_else(|| check_expr(value, pname)),
+                Stmt::ExprStmt(e) | Stmt::Assert(e) | Stmt::Yield(e) => check_expr(e, pname),
+                Stmt::Return(Some(e)) => check_expr(e, pname),
+                Stmt::Raise { msg: Some(e), .. } => check_expr(e, pname),
+                Stmt::If { cond, body, orelse } => check_expr(cond, pname)
+                    .or_else(|| check_stmts(body, pname))
+                    .or_else(|| check_stmts(orelse, pname)),
+                Stmt::While { cond, body } => check_expr(cond, pname).or_else(|| check_stmts(body, pname)),
+                Stmt::ForRange { body, .. } | Stmt::ForIn { body, .. } => check_stmts(body, pname),
+                Stmt::With { path, body, .. } => check_expr(path, pname).or_else(|| check_stmts(body, pname)),
+                Stmt::Try { body, handlers, orelse, finally } => check_stmts(body, pname)
+                    .or_else(|| handlers.iter().find_map(|h| check_stmts(&h.body, pname)))
+                    .or_else(|| check_stmts(orelse, pname))
+                    .or_else(|| check_stmts(finally, pname)),
+                _ => None,
+            };
+            if found.is_some() { return found; }
+        }
+        None
+    }
+    check_stmts(body, pname)
+}
+
 pub(crate) fn collect_pattern_captures(
     p: &Pattern,
     t: &Ty,
@@ -1944,7 +2030,8 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 ptypes.push(Ty::QVal);
                 defaults.push(None);
             } else {
-                ptypes.push(annot_ty.unwrap_or(Ty::Int));
+                let hinted = annot_ty.or_else(|| param_hint_from_body(body, &p.name));
+                ptypes.push(hinted.unwrap_or(Ty::Int));
                 defaults.push(None);
             }
         }
@@ -2440,6 +2527,8 @@ pub fn parse_annot_ty(annot: &str, class_names: &[String]) -> Option<Ty> {
         "str" => Some(Ty::Str),
         "bool" => Some(Ty::Bool),
         "Any" | "object" => Some(Ty::QVal),
+        "QFlask" | "QFlaskConfig" | "QFlaskCli" | "QFlaskRequest" | "QSqlConn" | "QSqlCursor" | "QUrlResp" | "QUrlParse" => Some(Ty::Shim(a.to_string())),
+        "Path" => Some(Ty::Path),
         other => {
             if class_names.iter().any(|c| c == other) {
                 Some(Ty::Class(other.to_string()))

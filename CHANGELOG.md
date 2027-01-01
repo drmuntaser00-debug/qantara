@@ -1,3 +1,16 @@
+## v0.51.0 — سدّ فجوات دورة Flask: flask_notes يشتغل end-to-end (2027-01-01)
+
+- **شيم `dotenv`**: `load_dotenv(path?, override=)` و`dotenv_values(path?)` بيقروا `.env` (تعليقات `#`، `export`، اقتباسات، key=value) وبيحطّوا القيم في البيئة؛ `dotenv` بقى في قائمة الموديولات المدعومة فمش third-party.
+- **وسائط افتراضية `None`**: `def f(x=None)` مدعومة (`DefVal::None` + `BoundArg::DefaultNone`)؛ QVal اتوسّع بـ`QVal::Dict` و`QVal::None` مع التحويلات والطباعة والـtruthiness.
+- **`app.config` + `current_app`**: `QFlaskConfig` شبه dict — `config[k]` قراءة/كتابة، `config.get(k, default)`، `config.update(dict)`، و`from_object("mod.Class")` بيتحوّل وقت التحويل لـ`config.update({...})` بثوابت الكلاس (ومعاه `import` اللازم) في وضع المشروع وفي الملف الواحد.
+- **`@app.route` على دوال متداخلة**: `def register_routes(app): @app.route(...) def index(): ...` بتتطلّع لمستوى الموديول باسم فريد (`__qflask_N_name`) والتسجيل بيحصل على نفس `app`؛ وتلميح نوع المعامل من الجسم بيخلّي `app: QFlask`.
+- **`with app.app_context():`** شغّالة مع الشيم (no-op بيحافظ على المتغير)، و**`app.cli.add_command(fn)`** مش بتفشل.
+- **Jinja مصغّر في `render_template`**: `{% extends %}`/`{% block %}`/`{% include %}`/`{% for x in xs %}`/`{% if %}`/`{% else %}`/`{% with %}`، `{{ var.attr }}` و`{{ x[0] }}` و`{{ x }}`، و`get_flashed_messages()` مع `flash` بيخزّن الرسائل فعلًا (والقلب بعد القراءة).
+- **`sqlite3` cursor**: `cur.execute(...)` بقت تحدّث نفس الـcursor (فـ`cur.fetchall()`/`fetchone()` بيشوفوا الصفوف).
+- **وضع المشروع**: ربط Python متعدد الجولات بين الملفات + ربط الدوال اللي ترجّع شيمات (`QSqlConn`/`QFlask`) عبر `__qantara_shim`؛ `create_app` و`init_db` و`register_routes` و`get_connection` و`init_tables` كلهم بقوا كود حقيقي.
+- **أرقام flask_notes**: project build: 7 متحوّل، 5 متخطّى، 0 أخطاء، third_party=0 (كان 1)، stubs=0 (كانت 6)، روابط linked 6 / stub 1 (`main→create_app` بين موديولات لاختلاف QVal الافتراضي)؛ والملف الواحد (`qantara main.py --lenient`) بيشتغل سيرفر فعلًا: `GET /` 200، `POST /notes` 302 ثم الصف والرسالة ظاهرين في `/`، والفاليديشن رسالته بتظهر.
+- **اختبارات `tests/v051.rs` (4)**: dotenv + default None؛ config/current_app/current_app.config/routes متداخلة/app_context/cli/Jinja؛ flask_notes end-to-end (cargo + rusqlite + سيرفر + HTTP)؛ project links و0 ستابس. و`tests/v050.rs` اتحدّث (dotenv بقت مدعومة).
+
 ## v0.50.0 — دورة تجربة: تطبيق Flask + شيم flask (2027-01-01)
 
 - **التطبيق الحقيقي**: https://github.com/theneurocoder/flask-sqlite-app-factory-template (MIT) منسوخ في `tests/apps/flask_notes/` (7 ملفات Python: app factory + click CLI `init-db` + sqlite3 + routes، و3 قوالب Jinja، مع LICENSE وLICENSE-NOTE). `qantara build --lenient`: 7 متحوّل، 5 متخطّى (3 templates + ملفَّي الترخيص)، 0 أخطاء، third_party واحد (`dotenv`) — flask وclick بقوا مدعومين، روابط: `register_routes` linked و6 stubs (create_app، get_connection، init_tables، init_db…)، والـcrate المولّد `cargo check` بصفر أخطاء.

@@ -849,6 +849,19 @@ pub fn build_project(
         slots.push(Slot::Job(idx));
     }
 
+    // Python module path -> source, for resolved `app.config.from_object("mod.Class")`.
+    let py_sources: HashMap<String, String> = jobs
+        .iter()
+        .filter(|j| j.lang == Lang::Py)
+        .map(|j| {
+            let mut m = j.rel.strip_suffix(".py").unwrap_or(&j.rel).replace('/', ".");
+            if m.ends_with(".__init__") {
+                m.truncate(m.len() - ".__init__".len());
+            }
+            (m, j.source.clone())
+        })
+        .collect();
+
     // Phase 1: standalone conversion of every file. JS/TS sources get their
     // `export` markers stripped and the project link table enabled.
     for j in jobs.iter_mut() {
@@ -856,6 +869,11 @@ pub fn build_project(
         fopts.standalone = true;
         let mut conv_src = j.source.clone();
         if j.lang == Lang::Py {
+            let mut cur_mod = j.rel.strip_suffix(".py").unwrap_or(&j.rel).replace('/', ".");
+            if cur_mod.ends_with(".__init__") {
+                cur_mod.truncate(cur_mod.len() - ".__init__".len());
+            }
+            conv_src = crate::flask_support::rewrite_from_object(&conv_src, &py_sources, &cur_mod);
             conv_src = python_hint_calls(&conv_src);
         }
         let is_js = j.lang == Lang::Js || j.lang == Lang::Ts;
@@ -904,7 +922,8 @@ pub fn build_project(
             .collect();
         crate::project_links::build_js_targets(&inputs)
     };
-    {
+    let mut __prev_py_linked = 0usize;
+    for __round in 0..4 {
         let py_idx: Vec<usize> = (0..jobs.len())
             .filter(|&i| jobs[i].lang == Lang::Py)
             .collect();
@@ -929,7 +948,12 @@ pub fn build_project(
             if let Some(new_src) = &plan.new_source {
                 let mut fopts = opts.clone();
                 fopts.standalone = true;
-                let hinted = python_hint_calls(new_src);
+                let mut cur_mod = jobs[ji].rel.strip_suffix(".py").unwrap_or(&jobs[ji].rel).replace('/', ".");
+                if cur_mod.ends_with(".__init__") {
+                    cur_mod.truncate(cur_mod.len() - ".__init__".len());
+                }
+                let rw = crate::flask_support::rewrite_from_object(new_src, &py_sources, &cur_mod);
+                let hinted = python_hint_calls(&rw);
                 match crate::convert_file_opts(&hinted, &jobs[ji].abs, &fopts) {
                     Ok(rust) => {
                         jobs[ji].rust = Some(rust);
@@ -957,6 +981,37 @@ pub fn build_project(
                 jobs[ji].rust = Some(final_rust);
             }
         }
+        {
+            let mut merged: Vec<crate::project_links::LinkEntry> = Vec::new();
+            for l in links.into_iter() {
+                if let Some(e) = merged.iter_mut().find(|x| x.from_file == l.from_file && x.to_file == l.to_file && x.symbol == l.symbol) {
+                    if e.status != "linked" && l.status == "linked" {
+                        *e = l;
+                    }
+                } else {
+                    merged.push(l);
+                }
+            }
+            links = merged;
+        }
+        let __after_linked = links.iter().filter(|l| l.status == "linked").count();
+        if __round > 0 && __after_linked <= __prev_py_linked {
+            break;
+        }
+        __prev_py_linked = __after_linked;
+    }
+    {
+        let mut merged: Vec<crate::project_links::LinkEntry> = Vec::new();
+        for l in links.into_iter() {
+            if let Some(e) = merged.iter_mut().find(|x| x.from_file == l.from_file && x.to_file == l.to_file && x.symbol == l.symbol) {
+                if e.status != "linked" && l.status == "linked" {
+                    *e = l;
+                }
+            } else {
+                merged.push(l);
+            }
+        }
+        links = merged;
     }
 
     let py_targets: Vec<crate::project_links::PyCrossTarget> = {

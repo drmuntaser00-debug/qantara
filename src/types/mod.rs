@@ -92,7 +92,7 @@ pub(crate) fn types_compatible(target: &Ty, actual: &Ty) -> bool {
         return true;
     }
     match (target, actual) {
-        (Ty::QVal, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List(_) | Ty::Tuple(_)) => true,
+        (Ty::QVal, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List(_) | Ty::Tuple(_) | Ty::Dict(_, _)) => true,
         (Ty::Int | Ty::Float | Ty::Str | Ty::Bool, Ty::QVal) => true,
         (Ty::Float, Ty::Int) => true,
         (Ty::List(t), Ty::List(a)) => types_compatible(t, a),
@@ -230,6 +230,7 @@ pub enum DefVal {
     Float(f64),
     Str(String),
     Bool(bool),
+    None,
 }
 
 #[derive(Clone)]
@@ -398,6 +399,7 @@ pub fn def_val_of(e: &Expr) -> Result<DefVal, String> {
         Expr::Float(f) => Ok(DefVal::Float(*f)),
         Expr::Str(s) => Ok(DefVal::Str(s.clone())),
         Expr::Bool(b) => Ok(DefVal::Bool(*b)),
+        Expr::None => Ok(DefVal::None),
         Expr::Unary { op: UnOp::Neg, e } => match &**e {
             Expr::Int(n) => Ok(DefVal::Int(-*n)),
             Expr::Float(f) => Ok(DefVal::Float(-*f)),
@@ -418,6 +420,7 @@ pub fn def_val_ty(d: &DefVal) -> Ty {
         DefVal::Float(_) => Ty::Float,
         DefVal::Str(_) => Ty::Str,
         DefVal::Bool(_) => Ty::Bool,
+        DefVal::None => Ty::QVal,
     }
 }
 
@@ -427,6 +430,7 @@ pub fn def_val_to_expr(d: &DefVal) -> Expr {
         DefVal::Float(f) => Expr::Float(*f),
         DefVal::Str(s) => Expr::Str(s.clone()),
         DefVal::Bool(b) => Expr::Bool(*b),
+        DefVal::None => Expr::None,
     }
 }
 
@@ -435,6 +439,7 @@ pub enum BoundArg {
     Many(Vec<Expr>),
     Kw(Vec<(String, Expr)>, Ty),
     KwMap(Expr),
+    DefaultNone,
 }
 
 pub struct BoundCall {
@@ -570,6 +575,10 @@ pub fn bind_call(
                 ));
             }
             out.push(BoundArg::Kw(kw_pairs.clone(), kt));
+            continue;
+        }
+        if slots[i].is_none() && matches!(defaults.get(i), Some(Some(DefVal::None))) {
+            out.push(BoundArg::DefaultNone);
             continue;
         }
         let e = match &slots[i] {

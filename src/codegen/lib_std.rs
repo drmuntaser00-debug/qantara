@@ -45,6 +45,7 @@ impl Gen {
             ("re", "IGNORECASE") | ("re", "I") => Ok("2i64".to_string()),
             ("typing", "TYPE_CHECKING") => Ok("false".to_string()),
             ("flask", "request") => Ok("QFlaskRequest".to_string()),
+            ("flask", "current_app") => Ok("__qflask_current()".to_string()),
             ("flask", "request.method") => Ok("__qflask_req_method()".to_string()),
             ("flask", "request.path") => Ok("__qflask_path()".to_string()),
             ("flask", "request.args") => Ok("__qflask_req_all(\"args\")".to_string()),
@@ -692,7 +693,8 @@ impl Gen {
                     if t == Ty::Path {
                         Ok(format!("({}).clone()", c))
                     } else {
-                        Ok(format!("QPath::new(&({}))", c))
+                        let s = self.coerce_value(&Ty::Str, &t, c, "Path argument")?;
+                        Ok(format!("QPath::new(&({}))", s))
                     }
                 }
                 _ => Err(format!("pathlib.{} is not supported", symbol)),
@@ -1030,10 +1032,49 @@ impl Gen {
             }
             "sqlite3" => match symbol {
                 "connect" => {
+                    let t = self.expr_ty(&args[0])?;
                     let p = self.gen_expr(&args[0])?;
-                    Ok(format!("__qsql_connect(&({}))", p))
+                    let ps = match t {
+                        Ty::Path => format!("({}).p.clone()", p),
+                        Ty::QVal => format!("__qval_str(&({}))", p),
+                        _ => p,
+                    };
+                    Ok(format!("__qsql_connect(&({}))", ps))
                 }
                 _ => Err(format!("sqlite3.{} is not supported", symbol)),
+            },
+            "dotenv" => match symbol {
+                "load_dotenv" => {
+                    let mut path = "String::new()".to_string();
+                    let mut over = "false".to_string();
+                    if !args.is_empty() {
+                        let t = self.expr_ty(&args[0])?;
+                        let c = self.gen_expr(&args[0])?;
+                        path = self.coerce_value(&Ty::Str, &t, c, "dotenv path")?;
+                    }
+                    for (k, v) in kwargs {
+                        if k == "dotenv_path" {
+                            let t = self.expr_ty(v)?;
+                            let c = self.gen_expr(v)?;
+                            path = self.coerce_value(&Ty::Str, &t, c, "dotenv path")?;
+                        } else if k == "override" {
+                            let t = self.expr_ty(v)?;
+                            let c = self.gen_expr(v)?;
+                            over = self.coerce_value(&Ty::Bool, &t, c, "dotenv override")?;
+                        }
+                    }
+                    Ok(format!("__qdotenv_load(&({}), ({}) as bool)", path, over))
+                }
+                "dotenv_values" => {
+                    let mut path = "String::new()".to_string();
+                    if !args.is_empty() {
+                        let t = self.expr_ty(&args[0])?;
+                        let c = self.gen_expr(&args[0])?;
+                        path = self.coerce_value(&Ty::Str, &t, c, "dotenv path")?;
+                    }
+                    Ok(format!("__qdotenv_values(&({}))", path))
+                }
+                _ => Err(format!("dotenv.{} is not supported", symbol)),
             },
             "threading" => match symbol {
                 "Thread" => {
@@ -1066,8 +1107,10 @@ impl Gen {
                     let tpl = self.gen_expr(&args[0])?;
                     let mut vars: Vec<String> = Vec::new();
                     for (k, v) in kwargs {
+                        let vt = self.expr_ty(v)?;
                         let c = self.gen_expr(v)?;
-                        vars.push(format!("(String::from({:?}), format!(\"{{}}\", ({})))", k, c));
+                        let q = self.qval_wrap_value(k, &vt, c)?;
+                        vars.push(format!("(String::from({:?}), ({}))", k, q));
                     }
                     let ve = format!("vec![{}]", vars.join(", "));
                     if symbol == "render_template_string" {
@@ -1076,6 +1119,7 @@ impl Gen {
                         Ok(format!("__qflask_render_file(&({}), &{})", tpl, ve))
                     }
                 }
+                "get_flashed_messages" => Ok("__qflask_get_flashed()".to_string()),
                 "redirect" => {
                     let u = self.gen_expr(&args[0])?;
                     Ok(format!("__qflask_redirect(&({}))", u))

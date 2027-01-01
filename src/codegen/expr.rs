@@ -1341,6 +1341,11 @@ impl Gen {
                         let k = self.gen_expr(idx)?;
                         Ok(format!("({}).get(&({})).cloned().unwrap_or(0i64)", o, k))
                     }
+                    Ty::Shim(ref shim) if shim == "QFlaskConfig" => {
+                        let k = self.gen_expr(idx)?;
+                        let kk = if it == Ty::QVal { format!("__qval_str(&({}))", k) } else { k };
+                        Ok(format!("__qfc_get(&({}), &({}))", o, kk))
+                    }
                     Ty::Str => {
                         if it == Ty::Slice {
                             let sl = self.gen_expr(idx)?;
@@ -1637,6 +1642,8 @@ impl Gen {
                         ("QFlaskRequest", "path") => Ok("__qflask_path()".to_string()),
                         ("QFlaskRequest", "args") => Ok("__qflask_req_all(\"args\")".to_string()),
                         ("QFlaskRequest", "form") => Ok("__qflask_req_all(\"form\")".to_string()),
+                        ("QFlask", "config") => Ok(format!("({}).config.clone()", o)),
+                        ("QFlask", "cli") => Ok(format!("({}).cli.clone()", o)),
                         _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
                     },
                     _ => Err(format!("attribute '{}' is not supported here", name)),
@@ -1668,6 +1675,8 @@ impl Gen {
                     let b = self.gen_expr(&args[2])?;
                     let b = self.coerce_value(&ty, &bt, b, "conditional branch")?;
                     Ok(format!("(if {} {{ {} }} else {{ {} }})", cond, a, b))
+                } else if kwargs.is_empty() && name == "__qantara_shim" && args.len() == 1 {
+                    Ok("__qraise(\"NotImplementedError\", \"linked function stub\".to_string())".to_string())
                 } else if kwargs.is_empty() && name == "__qantara_kwget" && args.len() == 2 {
                     let dt = self.expr_ty(&args[0])?;
                     let vt = match dt {
@@ -2420,6 +2429,34 @@ impl Gen {
                         let fname = match &args[3] { Expr::Name(n) => n.clone(), _ => return Err("app.route() handler must be a function name".to_string()) };
                         Ok(format!("__qflask_route(&({}), &({}), &({}), &({}), move || -> String {{ let __qv = {}(); format!(\"{{}}\", __qv) }})", o, rule, methods, endpoint, fname))
                     }
+                    ("QFlask", "app_context") => Ok(format!("__qflask_app_context(&({}))", o)),
+                    ("QFlaskCli", "add_command") => {
+                        let cname = match &args[0] { Expr::Name(n) => n.clone(), _ => return Err("app.cli.add_command() needs a function name".to_string()) };
+                        Ok(format!("__qflask_cli_add_command(&({}), {:?})", o, cname))
+                    }
+                    ("QFlaskConfig", "get") => {
+                        let key = self.gen_expr(&args[0])?;
+                        if args.len() == 1 {
+                            Ok(format!("__qfc_get_or(&({}), &({}), QVal::None)", o, key))
+                        } else {
+                            let dt = self.expr_ty(&args[1])?;
+                            let dc = self.gen_expr(&args[1])?;
+                            let dq = self.qval_wrap_value("config default", &dt, dc)?;
+                            let raw = format!("__qfc_get_or(&({}), &({}), {})", o, key, dq);
+                            self.coerce_value(&dt, &Ty::QVal, raw, "config.get default")
+                        }
+                    }
+                    ("QFlaskConfig", "update") => {
+                        let at = self.expr_ty(&args[0])?;
+                        let ac = self.gen_expr(&args[0])?;
+                        let q = match at {
+                            Ty::QVal => ac,
+                            Ty::Dict(_, _) => self.qval_wrap_value("config.update", &at, ac)?,
+                            _ => return Err("config.update() needs a dict".to_string()),
+                        };
+                        Ok(format!("__qfc_update(&({}), {})", o, q))
+                    }
+                    ("QFlaskConfig", "from_object") => Err("app.config.from_object() needs a literal class path resolved at conversion time".to_string()),
                     ("QFlask", "run") => {
                         let host = match kwargs.iter().find(|(k, _)| k == "host") {
                             Some((_, v)) => self.gen_expr(v)?,

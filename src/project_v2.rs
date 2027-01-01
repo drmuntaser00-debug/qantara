@@ -969,6 +969,81 @@ pub fn convert_project_opts(
         }
     }
 
+    // Resolve Flask `config.from_object("mod.Class")`. The target module is not
+    // a Python import, so discover it from the call itself and rewrite the call
+    // to `config.update({...})` using the class attributes as written.
+    {
+        loop {
+            let mut wanted: Vec<(String, PathBuf)> = Vec::new();
+            for u in &units {
+                if !u.src.contains(".config.from_object(") {
+                    continue;
+                }
+                let mut rest = u.src.as_str();
+                while let Some(pos) = rest.find(".config.from_object(") {
+                    let after = &rest[pos + ".config.from_object(".len()..];
+                    if let Some(end) = after.find(')') {
+                        let arg = after[..end].trim();
+                        let lit = arg.trim_matches(|c| c == '"' || c == '\'');
+                        if let Some((m, _)) = lit.rsplit_once('.') {
+                            if !queued.contains(m) && !wanted.iter().any(|(x, _)| x == m) {
+                                if let Some(f) = local_file(base_dir, m) {
+                                    wanted.push((m.to_string(), f));
+                                }
+                            }
+                        }
+                        rest = &after[end..];
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if wanted.is_empty() {
+                break;
+            }
+            for (m, file) in wanted {
+                queued.insert(m.clone());
+                let src = match fs::read_to_string(&file) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                };
+                symtab.mark_local(&m);
+                let stmts = parse_source_multi(&src, &file, opts.max_errors, opts.lenient)?;
+                let mut stmts = stmts;
+                normalize_relative_stmts(&mut stmts, &file, base_dir);
+                units.push(Unit {
+                    path: m.clone(),
+                    canonical: canon_module(&m),
+                    file,
+                    src,
+                    stmts,
+                });
+            }
+        }
+        let mut mods: HashMap<String, String> = HashMap::new();
+        for u in &units {
+            if u.path != "__main__" {
+                mods.insert(u.path.clone(), u.src.clone());
+            }
+            if let Some(stem) = u.file.file_stem().and_then(|s| s.to_str()) {
+                mods.entry(stem.to_string()).or_insert_with(|| u.src.clone());
+            }
+        }
+        for u in units.iter_mut() {
+            if !u.src.contains(".config.from_object(") {
+                continue;
+            }
+            let cur = if u.path == "__main__" { String::new() } else { u.path.clone() };
+            let new_src = crate::flask_support::rewrite_from_object(&u.src, &mods, &cur);
+            if new_src != u.src {
+                u.src = new_src;
+                let mut stmts = parse_source_multi(&u.src, &u.file, opts.max_errors, opts.lenient)?;
+                normalize_relative_stmts(&mut stmts, &u.file, base_dir);
+                u.stmts = stmts;
+            }
+        }
+    }
+
     for u in &units {
         symtab.add_module(&u.path, u.file.clone(), &u.src, &u.stmts);
     }

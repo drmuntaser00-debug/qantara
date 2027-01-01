@@ -189,6 +189,23 @@ impl Gen {
                     raw, w
                 ))
             }
+            Ty::Dict(k, v) => {
+                if **k != Ty::Str {
+                    return Err(format!(
+                        "variable '{}' holds a dynamic value: only string-keyed dicts can be stored in QVal",
+                        name
+                    ));
+                }
+                let w = if **v == Ty::QVal {
+                    "__x".to_string()
+                } else {
+                    self.qval_wrap_value(name, v, "__x".to_string())?
+                };
+                Ok(format!(
+                    "QVal::Dict((({}).clone()).into_iter().map(|(k, __x)| (k, {})).collect::<Vec<(String, QVal)>>())",
+                    raw, w
+                ))
+            }
             Ty::Tuple(ts) => {
                 if ts.len() > 12 {
                     return Err(format!("variable '{}' holds a dynamic tuple longer than 12 items", name));
@@ -266,6 +283,21 @@ impl Gen {
                 }
                 let out = if vals.len() == 1 { format!("({},)", vals[0]) } else { format!("({})", vals.join(", ")) };
                 return Ok(format!("{{ let {} = {}; {} }}", pat, code, out));
+            }
+        }
+        if let Ty::Dict(tk, tv) = target {
+            if *actual == Ty::QVal && **tk == Ty::Str {
+                let conv = if **tv == Ty::QVal {
+                    "__x".to_string()
+                } else {
+                    self.coerce_value(tv, &Ty::QVal, "__x".to_string(), what)?
+                };
+                return Ok(format!(
+                    "{{ let __qd = match ({}) {{ QVal::Dict(__v) => __v, _ => __qraise(\"TypeError\", \"expected a dict value\".to_string()) }}; __qd.into_iter().map(|(k, __x)| (k, {})).collect::<HashMap<String, {}>>() }}",
+                    code,
+                    conv,
+                    tv.rust()
+                ));
             }
         }
         if let Ty::List(t) = target {

@@ -293,6 +293,11 @@ fn find_matching_paren(s: &str, open: usize) -> Option<usize> {
 /// Parse a top-level generated Rust function header line: returns
 /// `(rust_name, return_type)`.
 fn parse_rust_top_fn_line(line: &str) -> Option<(String, String)> {
+    let owned = line.strip_prefix("pub fn ").map(|r| format!("fn {}", r));
+    let line: &str = match &owned {
+        Some(s) => s.as_str(),
+        None => line,
+    };
     if !line.starts_with("fn ") {
         return None;
     }
@@ -373,6 +378,11 @@ fn rust_ty_to_py_annot(ty: &str) -> Option<&'static str> {
         "Vec<bool>" => Some("list[bool]"),
         "Vec<QVal>" => Some("list[Any]"),
         "QVal" => None,
+        "QFlask" => Some("QFlask"),
+        "QFlaskConfig" => Some("QFlaskConfig"),
+        "Rc<RefCell<QSqlConn>>" => Some("QSqlConn"),
+        "Rc<RefCell<QSqlCursor>>" => Some("QSqlCursor"),
+        "QPath" => Some("Path"),
         _ => None,
     }
 }
@@ -423,6 +433,10 @@ fn stub_body_for_ret(ret: &str) -> Option<&'static str> {
         "String" | "&str" | "&'static str" => Some("return \"\""),
         "()" => Some("pass"),
         "Vec<i64>" | "Vec<f64>" | "Vec<String>" | "Vec<bool>" | "Vec<QVal>" => Some("return []"),
+        "QFlask" => Some("return __qantara_shim(\"QFlask\")"),
+        "QFlaskConfig" => Some("return __qantara_shim(\"QFlaskConfig\")"),
+        "Rc<RefCell<QSqlConn>>" => Some("return __qantara_shim(\"QSqlConn\")"),
+        "Rc<RefCell<QSqlCursor>>" => Some("return __qantara_shim(\"QSqlCursor\")"),
         _ => Some("pass"),
     }
 }
@@ -1478,7 +1492,12 @@ fn push_direct_stub(buf: &mut String, local: &str, f: &PyFn, body: &str) {
     buf.push_str(local);
     buf.push('(');
     buf.push_str(&py_stub_params(f));
-    buf.push_str("):\n    ");
+    buf.push(')');
+    if let Some(ra) = rust_ty_to_py_annot(&f.ret) {
+        buf.push_str(" -> ");
+        buf.push_str(ra);
+    }
+    buf.push_str(":\n    ");
     buf.push_str(body);
     buf.push('\n');
 }

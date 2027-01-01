@@ -406,18 +406,20 @@ fn __qurlopen(url: &str, timeout: f64) -> QUrlResp {
 pub(crate) const R_SHIM_SQLITE: &str = r##"
 struct QSqlConn { conn: rusqlite::Connection }
 #[derive(Clone)]
-struct QSqlCursor { conn: Rc<RefCell<QSqlConn>>, rows: Vec<Vec<QVal>>, pos: std::cell::Cell<usize> }
+struct QSqlCursor { conn: Rc<RefCell<QSqlConn>>, rows: Rc<RefCell<Vec<Vec<QVal>>>>, pos: std::cell::Cell<usize> }
 impl QSqlCursor {
     fn fetchall(&self) -> Vec<Vec<QVal>> {
+        let rows = self.rows.borrow();
         let p = self.pos.get();
-        self.pos.set(self.rows.len());
-        self.rows[p.min(self.rows.len())..].to_vec()
+        self.pos.set(rows.len());
+        rows[p.min(rows.len())..].to_vec()
     }
     fn fetchone(&self) -> Vec<QVal> {
+        let rows = self.rows.borrow();
         let p = self.pos.get();
-        if p < self.rows.len() {
+        if p < rows.len() {
             self.pos.set(p + 1);
-            self.rows[p].clone()
+            rows[p].clone()
         } else {
             Vec::new()
         }
@@ -433,7 +435,7 @@ fn __qsql_execute(conn: &Rc<RefCell<QSqlConn>>, sql: &str, params: &Vec<QVal>) -
         QVal::Float(f) => rusqlite::types::Value::Real(*f),
         QVal::Str(s) => rusqlite::types::Value::Text(s.clone()),
         QVal::Bool(b) => rusqlite::types::Value::Integer(if *b { 1 } else { 0 }),
-        QVal::List(_) | QVal::Tuple(_) => rusqlite::types::Value::Null,
+        QVal::List(_) | QVal::Tuple(_) | QVal::Dict(_) | QVal::None => rusqlite::types::Value::Null,
     }).collect();
     let __qconn_ref = conn.clone();
     let __qconn_borrow = __qconn_ref.borrow();
@@ -459,13 +461,16 @@ fn __qsql_execute(conn: &Rc<RefCell<QSqlConn>>, sql: &str, params: &Vec<QVal>) -
     } else {
         stmt.execute(rusqlite::params_from_iter(vals.iter())).unwrap_or_else(|e| __qraise("OperationalError", format!("{}", e)));
     }
-    QSqlCursor { conn: conn.clone(), rows: rows_out, pos: std::cell::Cell::new(0) }
+    QSqlCursor { conn: conn.clone(), rows: Rc::new(RefCell::new(rows_out)), pos: std::cell::Cell::new(0) }
 }
 fn __qsql_cursor(conn: &Rc<RefCell<QSqlConn>>) -> QSqlCursor {
-    QSqlCursor { conn: conn.clone(), rows: Vec::new(), pos: std::cell::Cell::new(0) }
+    QSqlCursor { conn: conn.clone(), rows: Rc::new(RefCell::new(Vec::new())), pos: std::cell::Cell::new(0) }
 }
 fn __qsql_cur_execute(cur: &QSqlCursor, sql: &str, params: &Vec<QVal>) -> QSqlCursor {
-    __qsql_execute(&cur.conn, sql, params)
+    let out = __qsql_execute(&cur.conn, sql, params);
+    *cur.rows.borrow_mut() = out.rows.borrow().clone();
+    cur.pos.set(0);
+    cur.clone()
 }
 fn __qsql_commit(conn: &Rc<RefCell<QSqlConn>>) {
     let _ = conn.borrow().conn.execute_batch("COMMIT");
@@ -478,9 +483,54 @@ fn __qsql_close(conn: &Rc<RefCell<QSqlConn>>) {
 }
 "##;
 
+pub(crate) const R_DOTENV: &str = r##"
+fn __qdotenv_parse(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        let line = line.strip_prefix("export ").map(|s| s.trim()).unwrap_or(line);
+        if let Some(i) = line.find('=') {
+            let k = line[..i].trim().to_string();
+            let mut v = line[i + 1..].trim().to_string();
+            if v.len() >= 2 && ((v.starts_with('"') && v.ends_with('"')) || (v.starts_with('\'') && v.ends_with('\''))) {
+                v = v[1..v.len() - 1].to_string();
+            }
+            if !k.is_empty() { out.push((k, v)); }
+        }
+    }
+    out
+}
+fn __qdotenv_read(path: &str) -> Option<String> {
+    let p = if path.is_empty() { ".env".to_string() } else { path.to_string() };
+    std::fs::read_to_string(&p).ok()
+}
+fn __qdotenv_load(path: &str, override_existing: bool) -> bool {
+    let text = match __qdotenv_read(path) { Some(t) => t, None => return false };
+    for (k, v) in __qdotenv_parse(&text) {
+        let exists = std::env::var(&k).is_ok();
+        if !exists || override_existing {
+            std::env::set_var(k, v);
+        }
+    }
+    true
+}
+fn __qdotenv_values(path: &str) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    if let Some(text) = __qdotenv_read(path) {
+        for (k, v) in __qdotenv_parse(&text) { out.insert(k, v); }
+    }
+    out
+}
+"##;
+
 pub(crate) const R_FLASK: &str = r##"
 #[derive(Clone)]
-struct QFlask { routes: Rc<RefCell<Vec<QFlaskRoute>>> }
+struct QFlask { routes: Rc<RefCell<Vec<QFlaskRoute>>>, config: QFlaskConfig, cli: QFlaskCli }
+#[derive(Clone)]
+struct QFlaskConfig { data: Rc<RefCell<HashMap<String, QVal>>> }
+#[derive(Clone)]
+struct QFlaskCli;
 #[derive(Clone)]
 struct QFlaskRoute { rule: String, methods: Vec<String>, endpoint: String, handler: Rc<dyn Fn() -> String> }
 struct QFlaskRequest;
@@ -490,8 +540,42 @@ thread_local! {
     static __QFL_ARGS: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     static __QFL_FORM: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     static __QFL_PATH: RefCell<String> = RefCell::new(String::new());
+    static __QFL_CURRENT: RefCell<Option<QFlask>> = RefCell::new(None);
+    static __QFL_FLASH: RefCell<Vec<String>> = RefCell::new(Vec::new());
 }
-fn __qflask_new() -> QFlask { QFlask { routes: Rc::new(RefCell::new(Vec::new())) } }
+fn __qflask_new() -> QFlask {
+    let app = QFlask {
+        routes: Rc::new(RefCell::new(Vec::new())),
+        config: QFlaskConfig { data: Rc::new(RefCell::new(HashMap::new())) },
+        cli: QFlaskCli,
+    };
+    __QFL_CURRENT.with(|c| *c.borrow_mut() = Some(app.clone()));
+    app
+}
+fn __qflask_current() -> QFlask {
+    __QFL_CURRENT.with(|c| c.borrow().clone()).unwrap_or_else(|| panic!("RuntimeError: working outside of application context"))
+}
+fn __qflask_app_context(_app: &QFlask) {}
+fn __qflask_cli_add_command(_cli: &QFlaskCli, _name: &str) {}
+impl QFlaskConfig {
+    fn get_q(&self, key: &str) -> QVal {
+        self.data.borrow().get(key).cloned().unwrap_or_else(|| panic!("KeyError: '{}'", key))
+    }
+}
+fn __qfc_get(cfg: &QFlaskConfig, key: &str) -> QVal { cfg.get_q(key) }
+fn __qfc_get_or(cfg: &QFlaskConfig, key: &str, default: QVal) -> QVal {
+    cfg.data.borrow().get(key).cloned().unwrap_or(default)
+}
+fn __qfc_set(cfg: &QFlaskConfig, key: &str, v: QVal) {
+    cfg.data.borrow_mut().insert(key.to_string(), v);
+}
+fn __qfc_update(cfg: &QFlaskConfig, v: QVal) {
+    match v {
+        QVal::Dict(entries) => { for (k, val) in entries { cfg.data.borrow_mut().insert(k, val); } }
+        QVal::None => {}
+        _ => __qraise("TypeError", "config.update() needs a dict".to_string()),
+    }
+}
 impl QFlask {
     fn add_route<F: Fn() -> String + 'static>(&self, rule: &str, methods: &str, endpoint: &str, f: F) {
         let ms: Vec<String> = if methods.trim().is_empty() {
@@ -630,7 +714,10 @@ fn __qflask_route<F: Fn() -> String + 'static>(app: &QFlask, rule: &str, methods
     app.add_route(rule, methods, endpoint, f);
 }
 fn __qflask_run(app: &QFlask, host: &str, port: i64) { app.run(host, port); }
-fn __qflask_flash(_msg: &str) {}
+fn __qflask_flash(msg: &str) { __QFL_FLASH.with(|f| f.borrow_mut().push(msg.to_string())); }
+fn __qflask_get_flashed() -> Vec<String> {
+    __QFL_FLASH.with(|f| { let mut b = f.borrow_mut(); let out = b.clone(); b.clear(); out })
+}
 fn __qflask_redirect(url: &str) -> String { format!("\u{1}QFLR\u{1}{}", url) }
 fn __qflask_dec(s: &str) -> String {
     let b: Vec<u8> = s.as_bytes().to_vec();
@@ -681,46 +768,295 @@ fn __qflask_req_all(which: &str) -> HashMap<String, String> {
 }
 fn __qflask_req_method() -> String { __QFL_METHOD.with(|m| m.borrow().clone()) }
 fn __qflask_path() -> String { __QFL_PATH.with(|p| p.borrow().clone()) }
-fn __qflask_render(tpl: &str, vars: &Vec<(String, String)>) -> String {
-    let chars: Vec<char> = tpl.chars().collect();
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        if i + 1 < chars.len() && chars[i] == '{' && chars[i + 1] == '{' {
-            let mut found: Option<usize> = None;
-            let mut k = i + 2;
-            while k + 1 < chars.len() {
-                if chars[k] == '}' && chars[k + 1] == '}' { found = Some(k); break; }
-                if chars[k] == '{' && chars[k + 1] == '{' { break; }
-                k += 1;
-            }
-            if let Some(end) = found {
-                let inner: String = chars[i + 2..end].iter().collect();
-                let name = inner.trim().to_string();
-                if let Some((_, v)) = vars.iter().find(|(k, _)| k == &name) {
-                    out.push_str(v);
-                }
-                i = end + 2;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-fn __qflask_render_str(tpl: &str, vars: &Vec<(String, String)>) -> String { __qflask_render(tpl, vars) }
-fn __qflask_render_file(name: &str, vars: &Vec<(String, String)>) -> String {
-    let mut cands: Vec<String> = vec![name.to_string(), format!("templates/{}", name), format!("app/templates/{}", name)];
-    for c in cands.drain(..) {
-        if std::path::Path::new(&c).is_file() {
-            match std::fs::read_to_string(&c) {
-                Ok(t) => return __qflask_render(&t, vars),
+
+// ---- mini Jinja template engine ----
+fn __qtpl_read(name: &str) -> String {
+    let cands: Vec<String> = vec![name.to_string(), format!("templates/{}", name), format!("app/templates/{}", name)];
+    for c in cands.iter() {
+        if std::path::Path::new(c).is_file() {
+            match std::fs::read_to_string(c) {
+                Ok(t) => return t,
                 Err(e) => panic!("TemplateNotFound: {}: {}", name, e),
             }
         }
     }
     panic!("TemplateNotFound: {}", name)
+}
+fn __qtpl_unquote(s: &str) -> String {
+    let t = s.trim();
+    if t.len() >= 2 && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\''))) {
+        t[1..t.len() - 1].to_string()
+    } else {
+        t.to_string()
+    }
+}
+fn __qtpl_tag_at(src: &str, pos: usize) -> Option<(usize, usize, bool, String)> {
+    let b = src.as_bytes();
+    let mut i = pos;
+    while i + 1 < b.len() {
+        if b[i] == b'{' && (b[i + 1] == b'{' || b[i + 1] == b'%') {
+            let is_var = b[i + 1] == b'{';
+            let close: &str = if is_var { "}}" } else { "%}" };
+            if let Some(rel) = src[i + 2..].find(close) {
+                let end = i + 2 + rel;
+                let inner = src[i + 2..end].trim().to_string();
+                return Some((i, end + 2, is_var, inner));
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+fn __qtpl_tag_word(inner: &str) -> &str {
+    inner.split_whitespace().next().unwrap_or("")
+}
+fn __qtpl_find_matching(src: &str, from: usize, open: &str, close: &str) -> (usize, usize, usize) {
+    let mut depth = 0usize;
+    let mut pos = from;
+    while let Some((ts, te, is_var, inner)) = __qtpl_tag_at(src, pos) {
+        if !is_var {
+            let w = __qtpl_tag_word(&inner);
+            if w == open { depth += 1; }
+            else if w == close {
+                if depth == 0 { return (from, ts, te); }
+                depth -= 1;
+            }
+        }
+        pos = te;
+    }
+    (from, src.len(), src.len())
+}
+fn __qtpl_find_if(src: &str, from: usize) -> (Option<(usize, usize)>, usize, usize) {
+    let mut stack: Vec<&'static str> = vec!["if"];
+    let mut pos = from;
+    let mut else_span: Option<(usize, usize)> = None;
+    while let Some((ts, te, is_var, inner)) = __qtpl_tag_at(src, pos) {
+        if !is_var {
+            let w = __qtpl_tag_word(&inner);
+            match w {
+                "if" => stack.push("if"),
+                "for" => stack.push("for"),
+                "with" => stack.push("with"),
+                "block" => stack.push("block"),
+                "endif" => {
+                    stack.pop();
+                    if stack.is_empty() { return (else_span, ts, te); }
+                }
+                "endfor" | "endwith" | "endblock" => { stack.pop(); }
+                "else" if stack.len() == 1 && else_span.is_none() => { else_span = Some((ts, te)); }
+                _ => {}
+            }
+        }
+        pos = te;
+    }
+    (else_span, src.len(), src.len())
+}
+fn __qtpl_parse_blocks(src: &str) -> (Option<String>, HashMap<String, String>) {
+    let mut extends: Option<String> = None;
+    let mut blocks: HashMap<String, String> = HashMap::new();
+    let mut pos = 0usize;
+    while let Some((_ts, te, is_var, inner)) = __qtpl_tag_at(src, pos) {
+        if !is_var {
+            let w = __qtpl_tag_word(&inner);
+            if w == "extends" {
+                let rest = inner["extends".len()..].trim();
+                extends = Some(__qtpl_unquote(rest));
+            } else if w == "block" {
+                let name = inner["block".len()..].trim().split_whitespace().next().unwrap_or("").to_string();
+                let (cstart, cend, npos) = __qtpl_find_matching(src, te, "block", "endblock");
+                blocks.insert(name, src[cstart..cend].to_string());
+                pos = npos;
+                continue;
+            }
+        }
+        pos = te;
+    }
+    (extends, blocks)
+}
+fn __qtpl_match_bracket(e: &str) -> Option<usize> {
+    let b = e.as_bytes();
+    let mut depth = 0i32;
+    let mut i = b.len();
+    while i > 0 {
+        i -= 1;
+        match b[i] {
+            b']' => depth += 1,
+            b'[' => {
+                depth -= 1;
+                if depth == 0 { return Some(i); }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+fn __qtpl_index(base: &QVal, idx: &QVal) -> QVal {
+    match base {
+        QVal::List(xs) | QVal::Tuple(xs) => {
+            let i = __qval_int_of(idx).unwrap_or_else(|| __qraise("TypeError", "list indices must be integers".to_string()));
+            let n = xs.len() as i64;
+            let j = if i < 0 { n + i } else { i };
+            if j < 0 || j >= n { __qraise("IndexError", "list index out of range".to_string()); }
+            xs[j as usize].clone()
+        }
+        QVal::Dict(pairs) => {
+            let k = __qval_str(idx);
+            pairs.iter().find(|(kk, _)| *kk == k).map(|(_, v)| v.clone()).unwrap_or_else(|| __qraise("KeyError", k))
+        }
+        QVal::Str(s) => {
+            let i = __qval_int_of(idx).unwrap_or(0);
+            let cs: Vec<char> = s.chars().collect();
+            let n = cs.len() as i64;
+            let j = if i < 0 { n + i } else { i };
+            if j < 0 || j >= n { __qraise("IndexError", "string index out of range".to_string()); }
+            QVal::Str(cs[j as usize].to_string())
+        }
+        _ => __qraise("TypeError", "object is not subscriptable".to_string()),
+    }
+}
+fn __qtpl_attr(base: &QVal, name: &str) -> QVal {
+    match base {
+        QVal::Dict(pairs) => pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()).unwrap_or_else(|| __qraise("AttributeError", format!("'dict object' has no attribute '{}'", name))),
+        _ => __qraise("AttributeError", format!("object has no attribute '{}'", name)),
+    }
+}
+fn __qtpl_eval(expr: &str, vars: &HashMap<String, QVal>) -> QVal {
+    let e = expr.trim();
+    if e.is_empty() { return QVal::None; }
+    if let Some(rest) = e.strip_prefix("not ") {
+        return qbool(!__qval_truthy(&__qtpl_eval(rest, vars)));
+    }
+    if e == "get_flashed_messages()" {
+        return QVal::List(__qflask_get_flashed().into_iter().map(QVal::Str).collect());
+    }
+    if e.len() >= 2 && ((e.starts_with('"') && e.ends_with('"')) || (e.starts_with('\'') && e.ends_with('\''))) {
+        return QVal::Str(__qtpl_unquote(e));
+    }
+    if e == "True" { return qbool(true); }
+    if e == "False" { return qbool(false); }
+    if e == "None" { return QVal::None; }
+    if let Ok(n) = e.parse::<i64>() { return qint(n); }
+    if e.ends_with(']') {
+        if let Some(lb) = __qtpl_match_bracket(e) {
+            let base = __qtpl_eval(&e[..lb], vars);
+            let idx = __qtpl_eval(&e[lb + 1..e.len() - 1], vars);
+            return __qtpl_index(&base, &idx);
+        }
+    }
+    if let Some(dot) = e.rfind('.') {
+        if dot > 0 && !e[dot + 1..].contains('(') {
+            let base = __qtpl_eval(&e[..dot], vars);
+            let attr = e[dot + 1..].trim();
+            return __qtpl_attr(&base, attr);
+        }
+    }
+    if let Some(v) = vars.get(e) { return v.clone(); }
+    __qraise("UndefinedError", format!("'{}' is undefined", e))
+}
+fn __qtpl_render_src(src: &str, vars: HashMap<String, QVal>, blocks: &HashMap<String, String>, depth: usize) -> String {
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while let Some((ts, te, is_var, inner)) = __qtpl_tag_at(src, pos) {
+        out.push_str(&src[pos..ts]);
+        if is_var {
+            let v = __qtpl_eval(&inner, &vars);
+            out.push_str(&__qval_str(&v));
+            pos = te;
+            continue;
+        }
+        let w = __qtpl_tag_word(&inner);
+        match w {
+            "extends" | "endif" | "endfor" | "endwith" | "endblock" | "else" => { pos = te; }
+            "block" => {
+                let name = inner["block".len()..].trim().split_whitespace().next().unwrap_or("").to_string();
+                let (cstart, cend, npos) = __qtpl_find_matching(src, te, "block", "endblock");
+                let content = if let Some(ov) = blocks.get(&name) { ov.clone() } else { src[cstart..cend].to_string() };
+                out.push_str(&__qtpl_render_src(&content, vars.clone(), blocks, depth));
+                pos = npos;
+            }
+            "include" => {
+                let rest = inner["include".len()..].trim();
+                let name = __qtpl_unquote(rest);
+                let isrc = __qtpl_read(&name);
+                out.push_str(&__qtpl_render_with(isrc, &vars, &HashMap::new(), depth + 1));
+                pos = te;
+            }
+            "if" => {
+                let cond_src = inner["if".len()..].trim().to_string();
+                let (else_span, end_start, npos) = __qtpl_find_if(src, te);
+                let cond = __qtpl_eval(&cond_src, &vars);
+                if __qval_truthy(&cond) {
+                    let end = match else_span { Some((es, _)) => es, None => end_start };
+                    out.push_str(&__qtpl_render_src(&src[te..end], vars.clone(), blocks, depth));
+                } else if let Some((_, et)) = else_span {
+                    out.push_str(&__qtpl_render_src(&src[et..end_start], vars.clone(), blocks, depth));
+                }
+                pos = npos;
+            }
+            "for" => {
+                let rest = inner["for".len()..].trim();
+                let mut it = rest.splitn(2, " in ");
+                let var = it.next().unwrap_or("").trim().to_string();
+                let expr = it.next().unwrap_or("").trim().to_string();
+                let (cstart, cend, npos) = __qtpl_find_matching(src, te, "for", "endfor");
+                let seq = __qtpl_eval(&expr, &vars);
+                let items: Vec<QVal> = match seq {
+                    QVal::List(xs) | QVal::Tuple(xs) => xs,
+                    QVal::Dict(pairs) => pairs.into_iter().map(|(k, _)| QVal::Str(k)).collect(),
+                    QVal::Str(s) => s.chars().map(|c| QVal::Str(c.to_string())).collect(),
+                    QVal::None => Vec::new(),
+                    other => __qraise("TypeError", format!("'{}' object is not iterable", __qval_typename(&other))),
+                };
+                for item in items {
+                    let mut v2 = vars.clone();
+                    v2.insert(var.clone(), item);
+                    out.push_str(&__qtpl_render_src(&src[cstart..cend], v2, blocks, depth));
+                }
+                pos = npos;
+            }
+            "with" => {
+                let rest = inner["with".len()..].trim();
+                let mut it = rest.splitn(2, '=');
+                let var = it.next().unwrap_or("").trim().to_string();
+                let expr = it.next().unwrap_or("").trim().to_string();
+                let (cstart, cend, npos) = __qtpl_find_matching(src, te, "with", "endwith");
+                let val = __qtpl_eval(&expr, &vars);
+                let mut v2 = vars.clone();
+                v2.insert(var, val);
+                out.push_str(&__qtpl_render_src(&src[cstart..cend], v2, blocks, depth));
+                pos = npos;
+            }
+            _ => { pos = te; }
+        }
+    }
+    out.push_str(&src[pos..]);
+    out
+}
+fn __qtpl_render_with(src: String, vars: &HashMap<String, QVal>, parent_blocks: &HashMap<String, String>, depth: usize) -> String {
+    if depth > 12 { panic!("TemplateError: extends/include nesting is too deep"); }
+    let (extends, blocks) = __qtpl_parse_blocks(&src);
+    let mut merged: HashMap<String, String> = blocks;
+    for (k, v) in parent_blocks { merged.insert(k.clone(), v.clone()); }
+    if let Some(ext) = extends {
+        let parent_src = __qtpl_read(&ext);
+        return __qtpl_render_with(parent_src, vars, &merged, depth + 1);
+    }
+    __qtpl_render_src(&src, vars.clone(), &merged, depth)
+}
+fn __qflask_vars_map(vars: &Vec<(String, QVal)>) -> HashMap<String, QVal> {
+    let mut m: HashMap<String, QVal> = HashMap::new();
+    for (k, v) in vars { m.insert(k.clone(), v.clone()); }
+    m
+}
+fn __qflask_render_str(tpl: &str, vars: &Vec<(String, QVal)>) -> String {
+    let map = __qflask_vars_map(vars);
+    __qtpl_render_with(tpl.to_string(), &map, &HashMap::new(), 0)
+}
+fn __qflask_render_file(name: &str, vars: &Vec<(String, QVal)>) -> String {
+    let map = __qflask_vars_map(vars);
+    let src = __qtpl_read(name);
+    __qtpl_render_with(src, &map, &HashMap::new(), 0)
 }
 fn __qflask_url_for(endpoint: &str, values: &Vec<(String, String)>) -> String {
     if endpoint == "static" {

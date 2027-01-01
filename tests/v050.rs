@@ -188,7 +188,11 @@ fn vendored_flask_app_builds() {
     assert!(report.contains("\"converted\": 7"), "report: {}", report);
     assert!(report.contains("\"skipped\": 5"), "report: {}", report);
     assert!(report.contains("\"error\": 0"), "report: {}", report);
-    assert!(report.contains("\"module\": \"dotenv\""), "report: {}", report);
+    assert!(
+        !report.contains("\"module\": \"dotenv\""),
+        "dotenv is a supported shim module now, not third-party: {}",
+        report
+    );
     assert!(!report.contains("\"module\": \"flask\""), "flask should not be third-party: {}", report);
     assert!(!report.contains("\"module\": \"click\""), "click should not be third-party: {}", report);
     assert!(report.contains("\"symbol\": \"register_routes\""), "report: {}", report);

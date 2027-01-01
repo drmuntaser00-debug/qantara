@@ -383,6 +383,8 @@ pub enum QVal {
     Bool(bool),
     List(Vec<QVal>),
     Tuple(Vec<QVal>),
+    Dict(Vec<(String, QVal)>),
+    None,
 }
 fn qint(v: i64) -> QVal { QVal::Int(v) }
 fn qfloat(v: f64) -> QVal { QVal::Float(v) }
@@ -397,6 +399,8 @@ fn __qval_typename(v: &QVal) -> &'static str {
         QVal::Bool(_) => "bool",
         QVal::List(_) => "list",
         QVal::Tuple(_) => "tuple",
+        QVal::Dict(_) => "dict",
+        QVal::None => "NoneType",
     }
 }
 fn __qval_fmt_float(x: f64) -> String {
@@ -426,12 +430,15 @@ fn __qval_str(v: &QVal) -> String {
         QVal::Float(f) => __qval_fmt_float(*f),
         QVal::Str(s) => s.clone(),
         QVal::Bool(b) => if *b { "True".to_string() } else { "False".to_string() },
-        QVal::List(_) | QVal::Tuple(_) => __qval_repr(v),
+        QVal::List(_) | QVal::Tuple(_) | QVal::Dict(_) => __qval_repr(v),
+        QVal::None => "None".to_string(),
     }
 }
 fn __qval_repr(v: &QVal) -> String {
     match v {
         QVal::Str(s) => __qval_repr_str(s),
+        QVal::None => "None".to_string(),
+        QVal::Dict(xs) => format!("{{{}}}", xs.iter().map(|(k, x)| format!("{}: {}", __qval_repr_str(k), __qval_repr(x))).collect::<Vec<_>>().join(", ")),
         QVal::List(xs) => format!("[{}]", xs.iter().map(__qval_repr).collect::<Vec<_>>().join(", ")),
         QVal::Tuple(xs) => {
             let parts: Vec<String> = xs.iter().map(__qval_repr).collect();
@@ -447,6 +454,8 @@ fn __qval_truthy(v: &QVal) -> bool {
         QVal::Str(s) => !s.is_empty(),
         QVal::Bool(b) => *b,
         QVal::List(xs) | QVal::Tuple(xs) => !xs.is_empty(),
+        QVal::Dict(xs) => !xs.is_empty(),
+        QVal::None => false,
     }
 }
 fn __qval_float_of(v: &QVal) -> Option<f64> {
@@ -845,6 +854,8 @@ pub(crate) fn select_extra_helpers(body: &str) -> String {
         || body.contains("qstr(")
         || body.contains("qbool(")
         || body.contains("__qsql_")
+        || body.contains("__qflask_")
+        || body.contains("QFlask")
     {
         out.push_str(R_QVAL);
         out.push('\n');
@@ -863,6 +874,10 @@ pub(crate) fn select_extra_helpers(body: &str) -> String {
     }
     if body.contains("__qsql_") || body.contains("QSql") {
         out.push_str(super::runtime3::R_SHIM_SQLITE);
+        out.push('\n');
+    }
+    if body.contains("__qdotenv_") || body.contains("__qdotenv_values") {
+        out.push_str(super::runtime3::R_DOTENV);
         out.push('\n');
     }
     if body.contains("__qflask_") || body.contains("QFlask") {

@@ -1,5 +1,19 @@
 # قنطرة (Qantara)
 
+## ما الجديد في v0.51.0
+
+- **سدّ فجوات دورة Flask** — `tests/apps/flask_notes/` يشتغل end-to-end:
+  - شيم `dotenv` (`load_dotenv()` و`dotenv_values()` بيقروا `.env`؛ dotenv بقت مدعومة مش third-party).
+  - وسائط افتراضية `None` (`def create_app(config_override=None)`) وQVal بقت تشمل `Dict` و`None`.
+  - `app.config` شبه dict (`config[...]`، `config.get(k, default)`، `config.update({...})`، و`from_object("mod.Class")` بيتحوّل لـ`update` بثوابت الكلاس)، و`current_app`.
+  - `@app.route` على دوال متداخلة جوه `def register_routes(app)` بتتطلّع لمستوى الموديول وتتسجّل على نفس `app`.
+  - `with app.app_context():` شغّالة مع الشيم، و`app.cli.add_command(fn)` مش بتفشل.
+  - Jinja مصغّر في `render_template`: `{% extends %}`/`{% block %}`/`{% include %}`/`{% for %}`/`{% if %}`/`{% else %}`/`{% with %}`، `{{ var.attr }}` و`{{ x[0] }}`، و`get_flashed_messages()` مع `flash` بيخزّن الرسائل فعلًا.
+  - إصلاح `sqlite3` cursor: `cur.execute(...)` بقت تحدّث نفس الـcursor.
+  - `qantara build`: ربط متعدد الجولات بين ملفات Python + ربط الدوال اللي ترجّع شيمات عبر `__qantara_shim`.
+- **أرقام `flask_notes` (قبل → بعد)**: متحوّل/متخطّى/أخطاء 7/5/0 → 7/5/0؛ third_party 1 (`dotenv`) → 0؛ stubs مترجَمة 6 → 0؛ روابط linked/stub 1/6 → 6/1 (`main→create_app`)؛ والتشغيل الفعلي بقى شغّال (سيرفر + `GET /` + `POST /notes` + flash + validation).
+- **اختبارات `tests/v051.rs` (4)**: dotenv+default None؛ config/current_app/routes متداخلة/app_context/cli/Jinja؛ flask_notes end-to-end (cargo + سيرفر + CRUD)؛ project build يتحقق من الروابط وانعدام الستابس.
+
 ## ما الجديد في v0.49.0
 
 - **مسح تشغيل فعلي** — `scripts/runtime_scan.sh`: يحوّل مشروع بـ`--lenient`، يبني الـcrate، يشغّل كل `__qantara_entry()` لوحده مع timeout، ويطلع `scan-report.json` (tried/ok/panic/timeout/skipped + أعلى الأسباب + مقارنة اختيارية مع Python). TheAlgorithms/Python: 1,257 entry، 443 متخطّى (171 stdin/argv و272 مكتبة خارجية)، 814 متجرَّب: 625 ok، 174 stub، 14 runtime panic، 1 timeout.

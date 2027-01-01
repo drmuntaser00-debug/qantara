@@ -260,6 +260,19 @@ impl Gen {
                 Ok(())
             }
             Stmt::IndexAssign { obj, idx, value } => {
+                if let Ok(Ty::Shim(ref shim)) = self.expr_ty(obj) {
+                    if shim == "QFlaskConfig" {
+                        let kt = self.expr_ty(idx)?;
+                        let vt = self.expr_ty(value)?;
+                        let ocode = self.gen_expr(obj)?;
+                        let kc = self.gen_expr(idx)?;
+                        let kk = if kt == Ty::QVal { format!("__qval_str(&({}))", kc) } else { kc };
+                        let vc = self.gen_expr(value)?;
+                        let q = self.qval_wrap_value("config value", &vt, vc)?;
+                        self.line(&format!("__qfc_set(&({}), &({}), {});", ocode, kk, q));
+                        return Ok(());
+                    }
+                }
                 if let Expr::Attr { obj: base, name: attr } = obj {
                     if attr.as_str() == "headers" {
                         if let Ok(Ty::ReqSession) = self.expr_ty(base) {

@@ -798,6 +798,10 @@ pub fn infer_ty(
                         Err("tuple index must be an integer literal".to_string())
                     }
                 }
+                Ty::Shim(ref shim) if shim == "QFlaskConfig" => {
+                    if i != Ty::Str && i != Ty::QVal { return Err("config keys must be strings".to_string()); }
+                    Ok(Ty::QVal)
+                }
                 Ty::Json => match i {
                     Ty::Str | Ty::Int => Ok(Ty::Json),
                     _ => Err("json index must be a string key or int index".to_string()),
@@ -2064,6 +2068,12 @@ pub(crate) fn call_ty(
             "conditional expression branches have different types: {:?} and {:?}",
             a, b
         ));
+    }
+    if name == "__qantara_shim" && kwargs.is_empty() && args.len() == 1 {
+        if let Expr::Str(s) = &args[0] {
+            return Ok(Ty::Shim(s.clone()));
+        }
+        return Err("__qantara_shim needs a type name".to_string());
     }
     if name == "__qantara_kwget" && kwargs.is_empty() && args.len() == 2 {
         let dt = infer_ty(&args[0], env, funcs, classes, modules)?;
