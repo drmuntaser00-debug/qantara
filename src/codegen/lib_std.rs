@@ -44,6 +44,11 @@ impl Gen {
             }
             ("re", "IGNORECASE") | ("re", "I") => Ok("2i64".to_string()),
             ("typing", "TYPE_CHECKING") => Ok("false".to_string()),
+            ("flask", "request") => Ok("QFlaskRequest".to_string()),
+            ("flask", "request.method") => Ok("__qflask_req_method()".to_string()),
+            ("flask", "request.path") => Ok("__qflask_path()".to_string()),
+            ("flask", "request.args") => Ok("__qflask_req_all(\"args\")".to_string()),
+            ("flask", "request.form") => Ok("__qflask_req_all(\"form\")".to_string()),
             _ => Err(format!(
                 "unsupported attribute '{}' on module '{}'",
                 symbol, module
@@ -1054,6 +1059,48 @@ impl Gen {
                 "Event" => Ok("QEvent::new()".to_string()),
                 "current_thread" => Ok("QCurThread::new()".to_string()),
                 _ => Err(format!("threading.{} is not supported", symbol)),
+            },
+            "flask" => match symbol {
+                "Flask" => Ok("__qflask_new()".to_string()),
+                "render_template_string" | "render_template" => {
+                    let tpl = self.gen_expr(&args[0])?;
+                    let mut vars: Vec<String> = Vec::new();
+                    for (k, v) in kwargs {
+                        let c = self.gen_expr(v)?;
+                        vars.push(format!("(String::from({:?}), format!(\"{{}}\", ({})))", k, c));
+                    }
+                    let ve = format!("vec![{}]", vars.join(", "));
+                    if symbol == "render_template_string" {
+                        Ok(format!("__qflask_render_str(&({}), &{})", tpl, ve))
+                    } else {
+                        Ok(format!("__qflask_render_file(&({}), &{})", tpl, ve))
+                    }
+                }
+                "redirect" => {
+                    let u = self.gen_expr(&args[0])?;
+                    Ok(format!("__qflask_redirect(&({}))", u))
+                }
+                "url_for" => {
+                    let ep = self.gen_expr(&args[0])?;
+                    let mut vars: Vec<String> = Vec::new();
+                    for (k, v) in kwargs {
+                        let c = self.gen_expr(v)?;
+                        vars.push(format!("(String::from({:?}), format!(\"{{}}\", ({})))", k, c));
+                    }
+                    let ve = format!("vec![{}]", vars.join(", "));
+                    Ok(format!("__qflask_url_for(&({}), &{})", ep, ve))
+                }
+                "flash" => {
+                    let m = self.gen_expr(&args[0])?;
+                    Ok(format!("__qflask_flash(&({}))", m))
+                }
+                "request.args.get" | "request.form.get" => {
+                    let which = if symbol.starts_with("request.form") { "form" } else { "args" };
+                    let k = self.gen_expr(&args[0])?;
+                    let d = if args.len() >= 2 { self.gen_expr(&args[1])? } else { "String::new()".to_string() };
+                    Ok(format!("__qflask_req_get(\"{}\", &({}), &({}))", which, k, d))
+                }
+                _ => Err(format!("flask.{} is not supported", symbol)),
             },
             "requests" => self.gen_req_module_call(symbol, args, kwargs),
             "typing" | "typing_extensions" => match symbol {

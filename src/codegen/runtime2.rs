@@ -865,6 +865,10 @@ pub(crate) fn select_extra_helpers(body: &str) -> String {
         out.push_str(super::runtime3::R_SHIM_SQLITE);
         out.push('\n');
     }
+    if body.contains("__qflask_") || body.contains("QFlask") {
+        out.push_str(super::runtime3::R_FLASK);
+        out.push('\n');
+    }
     if body.contains("__qrich_") || body.contains("QRichTable") || body.contains("QConsole") {
         out.push_str(super::runtime3::R_RICH);
         out.push('\n');

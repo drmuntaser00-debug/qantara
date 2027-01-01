@@ -477,3 +477,293 @@ fn __qsql_close(conn: &Rc<RefCell<QSqlConn>>) {
     let _ = conn.borrow().conn.execute_batch("COMMIT");
 }
 "##;
+
+pub(crate) const R_FLASK: &str = r##"
+#[derive(Clone)]
+struct QFlask { routes: Rc<RefCell<Vec<QFlaskRoute>>> }
+#[derive(Clone)]
+struct QFlaskRoute { rule: String, methods: Vec<String>, endpoint: String, handler: Rc<dyn Fn() -> String> }
+struct QFlaskRequest;
+thread_local! {
+    static __QFL_ROUTES: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+    static __QFL_METHOD: RefCell<String> = RefCell::new(String::new());
+    static __QFL_ARGS: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+    static __QFL_FORM: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+    static __QFL_PATH: RefCell<String> = RefCell::new(String::new());
+}
+fn __qflask_new() -> QFlask { QFlask { routes: Rc::new(RefCell::new(Vec::new())) } }
+impl QFlask {
+    fn add_route<F: Fn() -> String + 'static>(&self, rule: &str, methods: &str, endpoint: &str, f: F) {
+        let ms: Vec<String> = if methods.trim().is_empty() {
+            vec!["GET".to_string()]
+        } else {
+            methods.split(',').map(|s| s.trim().to_uppercase()).filter(|s| !s.is_empty()).collect()
+        };
+        self.routes.borrow_mut().push(QFlaskRoute {
+            rule: rule.to_string(),
+            methods: ms,
+            endpoint: endpoint.to_string(),
+            handler: Rc::new(f),
+        });
+        __QFL_ROUTES.with(|r| r.borrow_mut().push((endpoint.to_string(), rule.to_string())));
+    }
+    fn run(&self, host: &str, port: i64) {
+        let addr = format!("{}:{}", host, port);
+        let listener = std::net::TcpListener::bind(&addr)
+            .unwrap_or_else(|e| panic!("OSError: cannot bind {}: {}", addr, e));
+        for stream in listener.incoming() {
+            let mut stream = match stream { Ok(s) => s, Err(_) => continue };
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut head_end: Option<usize> = None;
+            loop {
+                let n = match std::io::Read::read(&mut stream, &mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    head_end = Some(p + 4);
+                    break;
+                }
+                if buf.len() > 65536 { break; }
+            }
+            let head_end = match head_end {
+                Some(p) => p,
+                None => {
+                    let _ = std::io::Write::write_all(&mut stream, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    continue;
+                }
+            };
+            let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+            let mut lines = head.split("\r\n");
+            let reqline = lines.next().unwrap_or("");
+            let mut parts = reqline.split(' ');
+            let method = parts.next().unwrap_or("GET").to_uppercase();
+            let target = parts.next().unwrap_or("/").to_string();
+            let mut content_length: usize = 0;
+            for l in lines {
+                if let Some(ci) = l.find(':') {
+                    let k = l[..ci].trim().to_ascii_lowercase();
+                    let v = l[ci + 1..].trim();
+                    if k == "content-length" {
+                        content_length = v.parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body_bytes = buf[head_end..].to_vec();
+            while body_bytes.len() < content_length {
+                match std::io::Read::read(&mut stream, &mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => body_bytes.extend_from_slice(&tmp[..n]),
+                    Err(_) => break,
+                }
+            }
+            let body = if content_length > 0 {
+                let take = body_bytes.len().min(content_length);
+                String::from_utf8_lossy(&body_bytes[..take]).to_string()
+            } else {
+                String::new()
+            };
+            let (path, query) = match target.find('?') {
+                Some(i) => (target[..i].to_string(), target[i + 1..].to_string()),
+                None => (target.clone(), String::new()),
+            };
+            let args = __qflask_parse_qs(&query);
+            let form = if method == "POST" { __qflask_parse_qs(&body) } else { Vec::new() };
+            __QFL_METHOD.with(|m| *m.borrow_mut() = method.clone());
+            __QFL_ARGS.with(|a| *a.borrow_mut() = args);
+            __QFL_FORM.with(|f| *f.borrow_mut() = form);
+            __QFL_PATH.with(|p| *p.borrow_mut() = path.clone());
+            let route = {
+                let rs = self.routes.borrow();
+                rs.iter().find(|r| {
+                    r.rule == path
+                        && (r.methods.iter().any(|m| m == &method)
+                            || (method == "HEAD" && r.methods.iter().any(|m| m == "GET")))
+                }).cloned()
+            };
+            let mut status: i64 = 200;
+            let mut ctype = "text/html; charset=utf-8".to_string();
+            let mut extra = String::new();
+            let mut resp_body = String::new();
+            match route {
+                Some(r) => {
+                    let h = r.handler.clone();
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (h)())) {
+                        Ok(out) => {
+                            if let Some(rest) = out.strip_prefix("\u{1}QFLR\u{1}") {
+                                status = 302;
+                                extra = format!("Location: {}\r\n", rest);
+                            } else {
+                                resp_body = out;
+                            }
+                        }
+                        Err(_) => {
+                            status = 500;
+                            ctype = "text/plain; charset=utf-8".to_string();
+                            resp_body = "500 Internal Server Error".to_string();
+                        }
+                    }
+                }
+                None => {
+                    status = 404;
+                    ctype = "text/plain; charset=utf-8".to_string();
+                    resp_body = "404 Not Found".to_string();
+                }
+            }
+            let reason = if status == 200 { "OK" } else if status == 302 { "Found" } else if status == 404 { "Not Found" } else { "Internal Server Error" };
+            let head_out = format!(
+                "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                status, reason, ctype, extra, resp_body.len()
+            );
+            let _ = std::io::Write::write_all(&mut stream, head_out.as_bytes());
+            if method != "HEAD" {
+                let _ = std::io::Write::write_all(&mut stream, resp_body.as_bytes());
+            }
+            let _ = std::io::Write::flush(&mut stream);
+        }
+    }
+}
+fn __qflask_route<F: Fn() -> String + 'static>(app: &QFlask, rule: &str, methods: &str, endpoint: &str, f: F) {
+    app.add_route(rule, methods, endpoint, f);
+}
+fn __qflask_run(app: &QFlask, host: &str, port: i64) { app.run(host, port); }
+fn __qflask_flash(_msg: &str) {}
+fn __qflask_redirect(url: &str) -> String { format!("\u{1}QFLR\u{1}{}", url) }
+fn __qflask_dec(s: &str) -> String {
+    let b: Vec<u8> = s.as_bytes().to_vec();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h1 = (b[i + 1] as char).to_digit(16);
+            let h2 = (b[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(c)) = (h1, h2) {
+                out.push((a * 16 + c) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        if b[i] == b'+' { out.push(b' '); } else { out.push(b[i]); }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+fn __qflask_parse_qs(q: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for part in q.split('&') {
+        if part.is_empty() { continue; }
+        match part.find('=') {
+            Some(i) => out.push((__qflask_dec(&part[..i]), __qflask_dec(&part[i + 1..]))),
+            None => out.push((__qflask_dec(part), String::new())),
+        }
+    }
+    out
+}
+fn __qflask_req_get(which: &str, key: &str, default: &str) -> String {
+    let found = if which == "form" {
+        __QFL_FORM.with(|f| f.borrow().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+    } else {
+        __QFL_ARGS.with(|a| a.borrow().iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+    };
+    found.unwrap_or_else(|| default.to_string())
+}
+fn __qflask_req_all(which: &str) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    if which == "form" {
+        __QFL_FORM.with(|f| for (k, v) in f.borrow().iter() { out.insert(k.clone(), v.clone()); });
+    } else {
+        __QFL_ARGS.with(|a| for (k, v) in a.borrow().iter() { out.insert(k.clone(), v.clone()); });
+    }
+    out
+}
+fn __qflask_req_method() -> String { __QFL_METHOD.with(|m| m.borrow().clone()) }
+fn __qflask_path() -> String { __QFL_PATH.with(|p| p.borrow().clone()) }
+fn __qflask_render(tpl: &str, vars: &Vec<(String, String)>) -> String {
+    let chars: Vec<char> = tpl.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '{' && chars[i + 1] == '{' {
+            let mut found: Option<usize> = None;
+            let mut k = i + 2;
+            while k + 1 < chars.len() {
+                if chars[k] == '}' && chars[k + 1] == '}' { found = Some(k); break; }
+                if chars[k] == '{' && chars[k + 1] == '{' { break; }
+                k += 1;
+            }
+            if let Some(end) = found {
+                let inner: String = chars[i + 2..end].iter().collect();
+                let name = inner.trim().to_string();
+                if let Some((_, v)) = vars.iter().find(|(k, _)| k == &name) {
+                    out.push_str(v);
+                }
+                i = end + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+fn __qflask_render_str(tpl: &str, vars: &Vec<(String, String)>) -> String { __qflask_render(tpl, vars) }
+fn __qflask_render_file(name: &str, vars: &Vec<(String, String)>) -> String {
+    let mut cands: Vec<String> = vec![name.to_string(), format!("templates/{}", name), format!("app/templates/{}", name)];
+    for c in cands.drain(..) {
+        if std::path::Path::new(&c).is_file() {
+            match std::fs::read_to_string(&c) {
+                Ok(t) => return __qflask_render(&t, vars),
+                Err(e) => panic!("TemplateNotFound: {}: {}", name, e),
+            }
+        }
+    }
+    panic!("TemplateNotFound: {}", name)
+}
+fn __qflask_url_for(endpoint: &str, values: &Vec<(String, String)>) -> String {
+    if endpoint == "static" {
+        for (k, v) in values {
+            if k == "filename" { return format!("/static/{}", v); }
+        }
+        return "/static".to_string();
+    }
+    let rule = __QFL_ROUTES.with(|r| r.borrow().iter().find(|(e, _)| e == endpoint).map(|(_, p)| p.clone()));
+    let rule = match rule {
+        Some(p) => p,
+        None => panic!("BuildError: could not build url for endpoint '{}'", endpoint),
+    };
+    let mut out = String::new();
+    let mut used: Vec<String> = Vec::new();
+    let chars: Vec<char> = rule.chars().collect();
+    let mut i = 0usize;
+    let mut extra_parts: Vec<String> = Vec::new();
+    while i < chars.len() {
+        if chars[i] == '<' {
+            if let Some(close) = chars[i..].iter().position(|c| *c == '>') {
+                let inner: String = chars[i + 1..i + close].iter().collect();
+                let pname = match inner.find(':') { Some(p) => inner[p + 1..].to_string(), None => inner.clone() };
+                if let Some((_, v)) = values.iter().find(|(k, _)| k == &pname) {
+                    out.push_str(v);
+                    used.push(pname);
+                }
+                i += close + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let mut rest: Vec<(String, String)> = values.iter().filter(|(k, _)| !used.contains(k)).cloned().collect();
+    rest.sort();
+    for (k, v) in rest {
+        extra_parts.push(format!("{}={}", k, v));
+    }
+    if !extra_parts.is_empty() {
+        out.push('?');
+        out.push_str(&extra_parts.join("&"));
+    }
+    out
+}
+"##;

@@ -2,6 +2,7 @@ pub mod asm;
 pub mod ast;
 pub mod cache;
 pub mod click_support;
+pub mod flask_support;
 pub mod codegen;
 pub mod diag;
 pub mod go;
@@ -138,6 +139,7 @@ pub fn emit_asm_arm64(source: &str) -> Result<String, String> {
 /// Validate syntax only (lexer + parser); nothing is generated.
 pub fn check(source: &str) -> Result<(), String> {
     let rewritten = click_support::rewrite_source(source, false)?;
+    let rewritten = flask_support::rewrite_source(&rewritten, false)?;
     let (toks, lines) = lexer::tokenize_with_lines(&rewritten)?;
     let mut p = parser::Parser::with_lines(toks, lines);
     p.parse_module()?;
@@ -152,6 +154,10 @@ pub fn check_all(source: &str) -> Result<(), Vec<String>> {
 /// Validate syntax only, reporting up to `max_errors` syntax errors.
 pub fn check_all_opts(source: &str, max_errors: usize) -> Result<(), Vec<String>> {
     let rewritten = match click_support::rewrite_source(source, false) {
+        Ok(s) => s,
+        Err(e) => return Err(vec![e]),
+    };
+    let rewritten = match flask_support::rewrite_source(&rewritten, false) {
         Ok(s) => s,
         Err(e) => return Err(vec![e]),
     };

@@ -155,6 +155,9 @@ pub fn infer_ty(
             if n == "__file__" {
                 return Ok(Ty::Str);
             }
+            if n == "__name__" {
+                return Ok(Ty::Str);
+            }
             if let Some(t) = env.get(n) {
                 return Ok(t.clone());
             }
@@ -1815,6 +1818,11 @@ pub(crate) fn method_call_ty(
                         "exist_ok" => {
                             if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool {
                                 return Err("mkdir(exist_ok=...) needs a bool".to_string());
+                            }
+                        }
+                        "parents" => {
+                            if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool {
+                                return Err("mkdir(parents=...) needs a bool".to_string());
                             }
                         }
                         other => return Err(format!("mkdir() keyword '{}' is not supported", other)),

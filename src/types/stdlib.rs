@@ -41,9 +41,10 @@ pub const SUPPORTED_MODULES: &[&str] = &[
     "urllib.parse",
     "urllib.request",
     "threading",
+    "flask",
 ];
 
-pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse, requests, rich, pygments, click, typing, sqlite3, urllib.parse, urllib.request, threading";
+pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse, requests, rich, pygments, click, typing, sqlite3, urllib.parse, urllib.request, threading, flask";
 
 pub fn module_refusal(module: &str) -> Option<String> {
     if module == "http.server" || module.starts_with("http.server.") || module == "socketserver" {
@@ -181,6 +182,10 @@ pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
         ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
         ("re", "IGNORECASE") | ("re", "I") => Ok(Ty::Int),
         ("typing", "TYPE_CHECKING") => Ok(Ty::Bool),
+        ("flask", "request") => Ok(Ty::Shim("QFlaskRequest".to_string())),
+        ("flask", "request.method") => Ok(Ty::Str),
+        ("flask", "request.path") => Ok(Ty::Str),
+        ("flask", "request.args") | ("flask", "request.form") => Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))),
         ("string", "ascii_letters")
         | ("string", "ascii_lowercase")
         | ("string", "ascii_uppercase")
@@ -1389,6 +1394,62 @@ pub fn module_call_ty(
             "current_thread" => { no_kwargs("current_thread", kwargs)?; need_args("current_thread", args, 0)?; Ok(Ty::Shim("QCurThread".to_string())) }
             _ => Err(format!("threading.{} is not supported yet", symbol)),
         },
+        "flask" => match symbol {
+            "Flask" => {
+                if args.len() > 1 { return Err("Flask() takes at most one argument (the import name)".to_string()); }
+                no_kwargs("Flask", kwargs)?;
+                if args.len() == 1 && arg(0)? != Ty::Str { return Err("Flask() needs a string name".to_string()); }
+                Ok(Ty::Shim("QFlask".to_string()))
+            }
+            "render_template_string" | "render_template" => {
+                need_args(symbol, args, 1)?;
+                if arg(0)? != Ty::Str { return Err(format!("flask.{}() needs a template string/path", symbol)); }
+                for (k, v) in kwargs {
+                    let t = infer_ty(v, env, funcs, classes, modules)?;
+                    if !matches!(t, Ty::Str | Ty::Int | Ty::Float | Ty::Bool) {
+                        return Err(format!("flask.{}() only supports scalar template variables (str, int, float, bool); '{}' is not one", symbol, k));
+                    }
+                }
+                Ok(Ty::Str)
+            }
+            "redirect" => {
+                need_args("redirect", args, 1)?;
+                if arg(0)? != Ty::Str { return Err("redirect() needs a URL string".to_string()); }
+                for (k, v) in kwargs {
+                    if k == "code" { if infer_ty(v, env, funcs, classes, modules)? != Ty::Int { return Err("redirect(code=...) needs an int".to_string()); } }
+                    else { return Err(format!("redirect() keyword '{}' is not supported", k)); }
+                }
+                Ok(Ty::Str)
+            }
+            "url_for" => {
+                need_args("url_for", args, 1)?;
+                if arg(0)? != Ty::Str { return Err("url_for() needs an endpoint name".to_string()); }
+                for (_, v) in kwargs {
+                    let t = infer_ty(v, env, funcs, classes, modules)?;
+                    if !matches!(t, Ty::Str | Ty::Int | Ty::Float | Ty::Bool) {
+                        return Err("url_for() only supports scalar keyword values".to_string());
+                    }
+                }
+                Ok(Ty::Str)
+            }
+            "flash" => {
+                if args.is_empty() || args.len() > 2 { return Err("flash() takes 1 or 2 arguments".to_string()); }
+                no_kwargs("flash", kwargs)?;
+                for i in 0..args.len() { if arg(i)? != Ty::Str { return Err("flash() needs string arguments".to_string()); } }
+                Ok(Ty::Unit)
+            }
+            "request.args.get" | "request.form.get" => {
+                if args.is_empty() || args.len() > 2 { return Err(format!("flask.{}() takes 1 or 2 arguments", symbol)); }
+                no_kwargs(&symbol, kwargs)?;
+                if arg(0)? != Ty::Str { return Err(format!("flask.{}() needs a string key", symbol)); }
+                if args.len() == 2 {
+                    let t = arg(1)?;
+                    if !matches!(t, Ty::Str | Ty::Int | Ty::Float | Ty::Bool) { return Err("the default value must be a scalar".to_string()); }
+                }
+                Ok(Ty::Str)
+            }
+            _ => Err(format!("flask.{} is not supported in this subset (supported: Flask, route, run, render_template, render_template_string, request.args/form/method, redirect, url_for, flash)", symbol)),
+        },
         "requests" => req_call_ty(symbol, args, kwargs, env, funcs, classes, modules),
         "typing" | "typing_extensions" => match symbol {
             "cast" => { need_args("cast", args, 2)?; arg(1) }
@@ -1507,6 +1568,8 @@ pub fn shim_attr_ty(shim: &str, name: &str) -> Result<Ty, String> {
         ("QUrlResp", "status" | "status_code") => Ok(Ty::Int),
         ("QUrlResp", "text") => Ok(Ty::Str),
         ("QCurThread", "name") => Ok(Ty::Str),
+        ("QFlaskRequest", "method") | ("QFlaskRequest", "path") => Ok(Ty::Str),
+        ("QFlaskRequest", "args") | ("QFlaskRequest", "form") => Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))),
         _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
     }
 }
@@ -1558,6 +1621,35 @@ pub fn shim_method_ty(
                 Ok(Ty::Shim("QSqlCursor".to_string()))
             }
             _ => Err(format!("method '{}' is not supported on sqlite3 cursor", method)),
+        },
+        "QFlask" => match method {
+            "route" => {
+                if args.len() != 4 { return Err("app.route() expects (rule, methods, endpoint, handler)".to_string()); }
+                no_kwargs(method, kwargs)?;
+                for i in 0..3 { if arg(i)? != Ty::Str { return Err("app.route() rule, methods and endpoint must be strings".to_string()); } }
+                match &args[3] {
+                    Expr::Name(n) => {
+                        let sig = funcs.get(n).ok_or_else(|| format!("app.route() handler '{}' must be a function defined in this file", n))?;
+                        if !sig.params.is_empty() { return Err("app.route() handler must take no arguments (path parameters are not supported yet)".to_string()); }
+                        if sig.ret == Ty::Unit { return Err("app.route() handler must return a string (or redirect())".to_string()); }
+                    }
+                    _ => return Err("app.route() handler must be a function name".to_string()),
+                }
+                Ok(Ty::Unit)
+            }
+            "run" => {
+                if !args.is_empty() { return Err("app.run() takes keyword arguments only (host=, port=)".to_string()); }
+                for (k, v) in kwargs {
+                    match k.as_str() {
+                        "host" => { if infer_ty(v, env, funcs, classes, modules)? != Ty::Str { return Err("run(host=...) needs a string".to_string()); } }
+                        "port" => { if infer_ty(v, env, funcs, classes, modules)? != Ty::Int { return Err("run(port=...) needs an int".to_string()); } }
+                        "debug" => { if infer_ty(v, env, funcs, classes, modules)? != Ty::Bool { return Err("run(debug=...) needs a bool".to_string()); } }
+                        other => return Err(format!("app.run() keyword '{}' is not supported", other)),
+                    }
+                }
+                Ok(Ty::Unit)
+            }
+            _ => Err(format!("method '{}' is not supported on Flask app (supported: route, run)", method)),
         },
         "QThread" => match method {
             "start" | "join" => { no_kwargs(method, kwargs)?; need_args(method, args, 0)?; Ok(Ty::Unit) }

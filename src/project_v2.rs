@@ -663,6 +663,10 @@ fn parse_source_multi(
         Ok(s) => s,
         Err(e) => return Err(vec![format!("{}: {}", path.display(), e)]),
     };
+    let rewritten = match crate::flask_support::rewrite_source(&rewritten, lenient) {
+        Ok(s) => s,
+        Err(e) => return Err(vec![format!("{}: {}", path.display(), e)]),
+    };
     match crate::multierror::parse_module_multi_opts_lenient(&rewritten, max_errors, lenient) {
         Ok(mut stmts) => {
             crate::parser::flatten_import_ifs(&mut stmts);

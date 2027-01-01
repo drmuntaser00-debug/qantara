@@ -705,6 +705,9 @@ impl Gen {
                 if n == "__file__" {
                     return Ok(format!("String::from({:?})", self.source_label));
                 }
+                if n == "__name__" {
+                    return Ok("String::from(\"__main__\")".to_string());
+                }
                 if n == "self" && self.cur_class.is_some() {
                     return Err("'self' must be used with an attribute or method".to_string());
                 }
@@ -1630,6 +1633,10 @@ impl Gen {
                         ("QUrlResp", "status") | ("QUrlResp", "status_code") => Ok(format!("({}).status", o)),
                         ("QUrlResp", "text") => Ok(format!("({}).text.clone()", o)),
                         ("QCurThread", "name") => Ok(format!("({}).name.clone()", o)),
+                        ("QFlaskRequest", "method") => Ok("__qflask_req_method()".to_string()),
+                        ("QFlaskRequest", "path") => Ok("__qflask_path()".to_string()),
+                        ("QFlaskRequest", "args") => Ok("__qflask_req_all(\"args\")".to_string()),
+                        ("QFlaskRequest", "form") => Ok("__qflask_req_all(\"form\")".to_string()),
                         _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
                     },
                     _ => Err(format!("attribute '{}' is not supported here", name)),
@@ -2297,7 +2304,11 @@ impl Gen {
                             Some((_, v)) => self.gen_expr(v)?,
                             None => "false".to_string(),
                         };
-                        Ok(format!("({}).mkdir({})", o, exist_ok))
+                        let parents = match kwargs.iter().find(|(k, _)| k == "parents") {
+                            Some((_, v)) => self.gen_expr(v)?,
+                            None => "false".to_string(),
+                        };
+                        Ok(format!("({}).mkdir({}, {})", o, parents, exist_ok))
                     }
                     "unlink" => Ok(format!("({}).unlink()", o)),
                     "resolve" => Ok(format!("({}).resolve()", o)),
@@ -2402,6 +2413,24 @@ impl Gen {
                     ("QSqlConn", "close") => Ok(format!("__qsql_close(&({}))", o)),
                     ("QSqlCursor", "fetchall") => Ok(format!("({}).fetchall()", o)),
                     ("QSqlCursor", "fetchone") => Ok(format!("({}).fetchone()", o)),
+                    ("QFlask", "route") => {
+                        let rule = self.gen_expr(&args[0])?;
+                        let methods = self.gen_expr(&args[1])?;
+                        let endpoint = self.gen_expr(&args[2])?;
+                        let fname = match &args[3] { Expr::Name(n) => n.clone(), _ => return Err("app.route() handler must be a function name".to_string()) };
+                        Ok(format!("__qflask_route(&({}), &({}), &({}), &({}), move || -> String {{ let __qv = {}(); format!(\"{{}}\", __qv) }})", o, rule, methods, endpoint, fname))
+                    }
+                    ("QFlask", "run") => {
+                        let host = match kwargs.iter().find(|(k, _)| k == "host") {
+                            Some((_, v)) => self.gen_expr(v)?,
+                            None => "String::from(\"127.0.0.1\")".to_string(),
+                        };
+                        let port = match kwargs.iter().find(|(k, _)| k == "port") {
+                            Some((_, v)) => self.gen_expr(v)?,
+                            None => "5000i64".to_string(),
+                        };
+                        Ok(format!("__qflask_run(&({}), &({}), ({}) as i64)", o, host, port))
+                    }
                     ("QThread", "start") => Ok(format!("({}).start()", o)),
                     ("QThread", "join") => Ok(format!("({}).join()", o)),
                     ("QThread", "is_alive") => Ok(format!("({}).is_alive()", o)),
