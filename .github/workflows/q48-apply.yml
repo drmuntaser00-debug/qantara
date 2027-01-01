@@ -1,0 +1,38 @@
+name: q48-apply
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract bundle
+        run: |
+          python3 - <<'EOF'
+          import lzma, tarfile, io
+          data = lzma.open('.q48/bundle.b64', 'rb').read()
+          with tarfile.open(fileobj=io.BytesIO(data)) as t:
+              t.extractall('.')
+          print('extracted', len(data))
+          EOF
+      - name: Apply patch
+        run: bash .q48/apply.sh
+      - name: Remove temp bundle
+        run: rm -rf .q48
+      - name: Commit and push
+        run: |
+          git config user.name "q48"
+          git config user.email "q48@users.noreply.github.com"
+          git add -A -- ':!.github'
+          git commit -m "v0.48.0: annotated containers kept, mutable params by reference, third_party categories"
+          git push
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test
+        run: |
+          cargo build --release
+          cargo test --test v048 --test project --test project_links --test project_cross --test fixtures
