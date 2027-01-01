@@ -1,0 +1,21 @@
+name: q48-upd
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  upd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 .q48/upd.py
+      - run: rm -rf .q48
+      - run: |
+          git config user.name "q48"
+          git config user.email "q48@users.noreply.github.com"
+          git add -A -- ':!.github'
+          git commit -m "v0.48.0: Cargo 0.48.0, CHANGELOG and README"
+          git push
