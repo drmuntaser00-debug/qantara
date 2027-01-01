@@ -1,0 +1,20 @@
+name: q49-fix5
+permissions:
+  contents: write
+on:
+  workflow_dispatch:
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Apply fix
+        run: |
+          python3 .q49/fix5.py
+          git config user.name 'q49'
+          git config user.email 'q49@users.noreply.github.com'
+          git add tests/v049.rs
+          git commit -m 'v0.49.0: give b_ok a main guard in isolation test'
+          git push origin HEAD:main
