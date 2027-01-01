@@ -1,0 +1,22 @@
+name: q51-fix
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Apply v0.51.0 fix
+        run: |
+          python3 .q51/fix.py
+          rm -rf .q51
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "q51-fix"
+          git add -A
+          git commit -m "v0.51.0: runtime selector covers Flask/SQL shims; cross-module links refuse module-local runtime types; docs/tests updated"
+          git push origin main
