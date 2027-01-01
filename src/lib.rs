@@ -204,3 +204,24 @@ pub fn convert_file_opts(
         &path.display().to_string(),
     )
 }
+
+/// Convert a Python source file as a project-mode module (v0.52.0): the
+/// generated code imports the shared runtime module `crate::__qrt` instead of
+/// embedding runtime helpers in every module.
+pub fn convert_py_module_opts(
+    source: &str,
+    path: &Path,
+    opts: &Options,
+) -> Result<String, Vec<String>> {
+    let raw = raw::extract(source).map_err(|e| vec![e])?;
+    let stmts = project_v2::convert_project_opts(&raw.source, path, opts)?;
+    codegen::generate_module_only(
+        &stmts,
+        opts.optimize,
+        opts.max_errors,
+        opts.lenient,
+        &raw.blocks,
+        &raw.rust_fns,
+        &path.display().to_string(),
+    )
+}

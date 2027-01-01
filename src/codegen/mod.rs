@@ -12,6 +12,7 @@ mod builtins;
 mod expr;
 mod func;
 mod helpers;
+mod shared;
 mod ir_emit;
 mod lib_std;
 pub(crate) mod qval;
@@ -716,8 +717,14 @@ pub fn generate_collect(
 
 /// Full codegen entry point used by `convert_file_opts`: adds lenient-stub
 /// mode, verbatim raw-rust blocks and functions marked `# qantara: rust-fn`.
+pub(crate) struct GeneratedParts {
+    pub body: String,
+    pub helpers: String,
+    pub uses_external_http: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn generate_collect_full(
+fn generate_full_parts(
     stmts: &[Stmt],
     optimize: bool,
     max_errors: usize,
@@ -725,7 +732,7 @@ pub fn generate_collect_full(
     raw_blocks: &[String],
     rust_fns: &[String],
     label: &str,
-) -> Result<String, Vec<String>> {
+) -> Result<GeneratedParts, Vec<String>> {
     let max_errors = max_errors.max(1);
     let hoisted = match crate::hoist::hoist_local_functions_opt(stmts, lenient) {
         Ok(v) => v,
@@ -1085,13 +1092,14 @@ pub fn generate_collect_full(
         }
         b
     };
-    let extra_req = runtime2::extra_requirements(&body);
-    let mut scan_body = body.clone();
-    scan_body.push_str(&extra_req);
-    let mut helpers_txt = helpers::select_helpers(&scan_body);
-    helpers_txt.push_str(&runtime2::select_extra_helpers(&body));
-    let uses_external_http = body.contains("__qreq_") || body.contains("QResp") || body.contains("QSession") || body.contains("__qurlopen") || body.contains("QUrlResp");
-    let mut out = String::new();
+    Ok(GeneratedParts {
+        body,
+        helpers: shared::parts_helpers(&body),
+        uses_external_http: shared::body_uses_external_http(&body),
+    })
+}
+
+fn single_file_header(out: &mut String, uses_external_http: bool) {
     if uses_external_http {
         out.push_str("// Requires Cargo dependency: ureq = { version = \"2\", default-features = false, features = [\"tls\"] }\n");
         out.push_str("// Qantara itself is std-only; this generated crate carries the ureq dependency for HTTPS.\n");
@@ -1100,10 +1108,71 @@ pub fn generate_collect_full(
     out.push_str("use std::collections::{HashMap, BTreeSet, VecDeque};\n");
     out.push_str("use std::rc::Rc;\nuse std::cell::RefCell;\n");
     out.push_str("use std::io::Write;\n\n");
-    out.push_str(&helpers_txt);
+}
+
+/// Single-file output: header + selected runtime helpers + program body.
+fn assemble_single(parts: &GeneratedParts) -> String {
+    let mut out = String::new();
+    single_file_header(&mut out, parts.uses_external_http);
+    out.push_str(&parts.helpers);
     out.push('\n');
-    out.push_str(&body);
-    Ok(out)
+    out.push_str(&parts.body);
+    out
+}
+
+/// Project-mode module output (v0.52.0): the runtime helpers live once in
+/// `crate::__qrt`, so the module only imports them and keeps its own body.
+fn assemble_module(parts: &GeneratedParts) -> String {
+    let mut out = String::new();
+    out.push_str("#![allow(unused_mut, unused_variables, dead_code, unused_imports, non_snake_case, unreachable_patterns, unused_parens)]\n\n");
+    out.push_str("use crate::__qrt::*;\n");
+    out.push_str("use std::collections::{HashMap, BTreeSet, VecDeque};\n");
+    out.push_str("use std::rc::Rc;\nuse std::cell::RefCell;\n");
+    out.push_str("use std::io::Write;\n\n");
+    out.push_str(&parts.body);
+    out
+}
+
+/// Full codegen entry point used by `convert_file_opts`: adds lenient-stub
+/// mode, verbatim raw-rust blocks and functions marked `# qantara: rust-fn`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_collect_full(
+    stmts: &[Stmt],
+    optimize: bool,
+    max_errors: usize,
+    lenient: bool,
+    raw_blocks: &[String],
+    rust_fns: &[String],
+    label: &str,
+) -> Result<String, Vec<String>> {
+    let parts = generate_full_parts(
+        stmts, optimize, max_errors, lenient, raw_blocks, rust_fns, label,
+    )?;
+    Ok(assemble_single(&parts))
+}
+
+/// Project-mode module codegen (v0.52.0): emits the program body only and
+/// imports the shared runtime module `crate::__qrt`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_module_only(
+    stmts: &[Stmt],
+    optimize: bool,
+    max_errors: usize,
+    lenient: bool,
+    raw_blocks: &[String],
+    rust_fns: &[String],
+    label: &str,
+) -> Result<String, Vec<String>> {
+    let parts = generate_full_parts(
+        stmts, optimize, max_errors, lenient, raw_blocks, rust_fns, label,
+    )?;
+    Ok(assemble_module(&parts))
+}
+
+/// Union of the runtime helpers needed by every Python module in a project
+/// (v0.52.0), emitted once as `src/__qrt.rs` with all items public.
+pub fn shared_runtime_for_bodies(bodies: &[String]) -> String {
+    shared::shared_runtime(bodies)
 }
 
 pub(crate) fn escape_str_lit(s: &str) -> String {

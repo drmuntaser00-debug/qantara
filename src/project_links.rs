@@ -377,12 +377,21 @@ fn rust_ty_to_py_annot(ty: &str) -> Option<&'static str> {
         "Vec<String>" => Some("list[str]"),
         "Vec<bool>" => Some("list[bool]"),
         "Vec<QVal>" => Some("list[Any]"),
-        "QVal" => None,
+        "QVal" => Some("Any"),
         "QFlask" => Some("QFlask"),
         "QFlaskConfig" => Some("QFlaskConfig"),
         "Rc<RefCell<QSqlConn>>" => Some("QSqlConn"),
         "Rc<RefCell<QSqlCursor>>" => Some("QSqlCursor"),
+        "QSqlCursor" => Some("QSqlCursor"),
         "QPath" => Some("Path"),
+        "QFile" => Some("QFile"),
+        "QJson" => Some("QJson"),
+        "QDate" => Some("QDate"),
+        "QDateTime" => Some("QDateTime"),
+        "QTimeDelta" => Some("QTimeDelta"),
+        "QMatch" => Some("QMatch"),
+        "QUrlResp" => Some("QUrlResp"),
+        "QUrlParse" => Some("QUrlParse"),
         _ => None,
     }
 }
@@ -425,6 +434,7 @@ fn rust_fn_table(rust: &str) -> HashMap<String, (String, bool)> {
     out
 }
 
+#[allow(dead_code)]
 fn is_module_local_runtime_type(t: &str) -> bool {
     const PREFIXES: &[&str] = &[
         "QVal", "QFlask", "QSql", "QPath", "QFile", "QJson", "QRich", "QMatch", "QTime",
@@ -435,6 +445,7 @@ fn is_module_local_runtime_type(t: &str) -> bool {
     PREFIXES.iter().any(|p| t.contains(p))
 }
 
+#[allow(dead_code)]
 fn uses_module_local_runtime_type(ret: &str, params: &[String]) -> bool {
     is_module_local_runtime_type(ret) || params.iter().any(|t| is_module_local_runtime_type(t))
 }
@@ -447,10 +458,16 @@ fn stub_body_for_ret(ret: &str) -> Option<&'static str> {
         "String" | "&str" | "&'static str" => Some("return \"\""),
         "()" => Some("pass"),
         "Vec<i64>" | "Vec<f64>" | "Vec<String>" | "Vec<bool>" | "Vec<QVal>" => Some("return []"),
+        "QVal" | "Any" => Some("return __qantara_shim(\"QVal\")"),
         "QFlask" => Some("return __qantara_shim(\"QFlask\")"),
         "QFlaskConfig" => Some("return __qantara_shim(\"QFlaskConfig\")"),
         "Rc<RefCell<QSqlConn>>" => Some("return __qantara_shim(\"QSqlConn\")"),
-        "Rc<RefCell<QSqlCursor>>" => Some("return __qantara_shim(\"QSqlCursor\")"),
+        "Rc<RefCell<QSqlCursor>>" | "QSqlCursor" => Some("return __qantara_shim(\"QSqlCursor\")"),
+        "QFile" => Some("return __qantara_shim(\"QFile\")"),
+        "QJson" => Some("return __qantara_shim(\"QJson\")"),
+        "QPath" => Some("return __qantara_shim(\"Path\")"),
+        "QUrlResp" => Some("return __qantara_shim(\"QUrlResp\")"),
+        "QUrlParse" => Some("return __qantara_shim(\"QUrlParse\")"),
         _ => Some("pass"),
     }
 }
@@ -1271,6 +1288,7 @@ struct PyFn {
     rust_name: String,
     params: Vec<String>,
     param_tys: Vec<String>,
+    defaults: Vec<Option<String>>,
     ret: String,
     linkable: bool,
     why: Option<String>,
@@ -1390,9 +1408,16 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                 match s {
                     Stmt::FuncDef { name, params, .. } => {
                         let rust_name = rust_ident_for(name);
-                        let simple = params.iter().all(|p| {
-                            p.default.is_none() && !p.vararg && !p.varkw && !p.kwonly
+                        let has_varargs = params.iter().any(|p| p.vararg || p.varkw || p.kwonly);
+                        let defaults_ok = params.iter().all(|p| {
+                            p.default.is_none()
+                                || py_lit_source(p.default.as_ref().unwrap()).is_some()
                         });
+                        let simple = !has_varargs && defaults_ok;
+                        let defaults: Vec<Option<String>> = params
+                            .iter()
+                            .map(|p| p.default.as_ref().and_then(py_lit_source))
+                            .collect();
                         let pnames: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
                         let mut linkable = false;
                         let mut why: Option<String> = None;
@@ -1419,8 +1444,6 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                                         "return type '{}' is not linkable yet",
                                         r
                                     ));
-                                } else if uses_module_local_runtime_type(r, &param_tys) {
-                                    why = Some("uses module-local runtime type".to_string());
                                 } else if pnames.iter().any(|n| n == "self") {
                                     why = Some("method-style parameter".to_string());
                                 } else {
@@ -1438,6 +1461,7 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                                 rust_name: rust_name.clone(),
                                 params: pnames,
                                 param_tys,
+                                defaults,
                                 ret,
                                 linkable,
                                 why,
@@ -1493,10 +1517,15 @@ fn py_stub_params(f: &PyFn) -> String {
     let mut out: Vec<String> = Vec::new();
     for (i, n) in f.params.iter().enumerate() {
         let annot = f.param_tys.get(i).and_then(|t| rust_ty_to_py_annot(t));
-        match annot {
-            Some(t) => out.push(format!("{}: {}", n, t)),
-            None => out.push(n.clone()),
+        let mut part = match annot {
+            Some(t) => format!("{}: {}", n, t),
+            None => n.clone(),
+        };
+        if let Some(d) = f.defaults.get(i).and_then(|x| x.as_ref()) {
+            part.push_str(" = ");
+            part.push_str(d);
         }
+        out.push(part);
     }
     out.join(", ")
 }

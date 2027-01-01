@@ -2528,6 +2528,15 @@ pub fn parse_annot_ty(annot: &str, class_names: &[String]) -> Option<Ty> {
         "bool" => Some(Ty::Bool),
         "Any" | "object" => Some(Ty::QVal),
         "QFlask" | "QFlaskConfig" | "QFlaskCli" | "QFlaskRequest" | "QSqlConn" | "QSqlCursor" | "QUrlResp" | "QUrlParse" => Some(Ty::Shim(a.to_string())),
+        "QFile" => Some(Ty::File),
+        "QJson" => Some(Ty::Json),
+        "QDate" => Some(Ty::Date),
+        "QDateTime" => Some(Ty::DateTime),
+        "QTimeDelta" => Some(Ty::TimeDelta),
+        "QMatch" => Some(Ty::Match),
+        "QStderr" => Some(Ty::Stderr),
+        "QStringIO" => Some(Ty::StringIO),
+        "QResp" => Some(Ty::ReqResponse),
         "Path" => Some(Ty::Path),
         other => {
             if class_names.iter().any(|c| c == other) {
