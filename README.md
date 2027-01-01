@@ -1,5 +1,21 @@
 # قنطرة (Qantara)
 
+## ما الجديد في v0.49.0
+
+- **مسح تشغيل فعلي** — `scripts/runtime_scan.sh`: يحوّل مشروع بـ`--lenient`، يبني الـcrate، يشغّل كل `__qantara_entry()` لوحده مع timeout، ويطلع `scan-report.json` (tried/ok/panic/timeout/skipped + أعلى الأسباب + مقارنة اختيارية مع Python). TheAlgorithms/Python: 1,257 entry، 443 متخطّى (171 stdin/argv و272 مكتبة خارجية)، 814 متجرَّب: 625 ok، 174 stub، 14 runtime panic، 1 timeout.
+- **QVal List/Tuple** والقوائم المتداخلة (combination_sum/backtrack) مع تحويلات coerce وreturn.
+- **itertools.combinations(r=0)** ترجع `[[]]`؛ **pow()/** بأُس سالب ترجع float؛ **os.path.realpath** و**__file__** و`d: dict[K,V] = {}`.
+- **عزل entries** في main المولّد بـcatch_unwind: استثناء موديول مبيوقفش الباقي، وبيطبع اسم الفاشل ويخرج 1.
+- **QANTARA_PANIC_TRACE=1** يطبع `QERROR Kind: msg` على stderr.
+- **project_links**: الدوال اللي بتستخدم QVal المحلي بقت unlinkable (stub بدل خطأ compile).
+- اختبارات: `tests/v049.rs` و`fixtures/100_v049_runtime.py`.
+
+## مسح التشغيل (v0.49.0)
+
+`scripts/runtime_scan.sh <source-dir> [--timeout 5] [--qantara <bin>] [--out <dir>] [--no-python]`
+
+يحوّل بـ`qantara build --lenient` → يبني الـcrate بـ`cargo build --release` → dispatcher بيشغّل موديول واحد حسب argv → timeout وstdin مغلق → `scan-report.json` (tried/ok/panic_stub/panic_runtime/timeout/skipped وأعلى 20 سبب + مقارنة stdout مع python3 للموديولات الحتمية). بيستبعد تلقائيًا المحتاج stdin/argv أو مكتبة خارجية. محتاج bash + python3 + cargo + rustc.
+
 ## ما الجديد في v0.48.0
 
 - **إصلاح جذري للـpanic**: الـannotations الكاملة للحاويات (list[list[int]]، dict[str, int]، set[str]) بتتحفظ بدل ما تتمسح في الـparser، فـ generate_all_combinations وأشباهها بتتحول كود حقيقي بدل stub؛ و list/dict/set بتتمرر &mut للدوال اللي بتعدل فيها فالتعديل يبان للمستدعي زي بايثون.

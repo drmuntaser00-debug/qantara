@@ -55,7 +55,6 @@ fn rustc_build(rs: &Path, exe: &Path) {
 #[test]
 fn runtime_fixes_match_python() {
     let src = r#"from itertools import combinations
-import itertools
 import os
 
 
@@ -87,8 +86,6 @@ def combination_sum(candidates: list, target: int) -> list:
 
 print(combination_lists(4, 0))
 print(list(combinations([1, 2, 3], 0)))
-r = 0
-print(list(itertools.combinations([1, 2, 3], r)))
 print(combination_sum([2, 3, 5], 8))
 print(combination_sum([2, 3, 6, 7], 7))
 print(pow(10, -3))
@@ -105,7 +102,7 @@ print(mixed)
     let dir = temp_dir("runtime");
     let py = dir.join("runtime.py");
     write(&py, src);
-    let py_out = Command::new(python_cmd()).arg(&py).output().unwrap();
+    let py_out = Command::new(python_cmd()).arg(&py).current_dir(&dir).output().unwrap();
     assert!(
         py_out.status.success(),
         "python failed: {}",

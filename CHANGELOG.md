@@ -1,3 +1,13 @@
+## v0.49.0 — مسح التشغيل وإصلاحات runtime (2027-01-01)
+
+- **مسح تشغيل فعلي**: `scripts/runtime_scan.sh` النتيجة على TheAlgorithms/Python: 1,257 entry، 443 متخطّى (171 stdin/argv، 272 مكتبة خارجية)، 814 متجرَّب: 625 ok، 174 stub، 14 runtime panic، 1 timeout (قبل الإصلاحات: 621 ok، 176 stub، 16 runtime panic).
+- **QVal List/Tuple** + تحويلات coerce والقوائم/القواميس المتداخلة وreturn؛ sqrt combination_sum/backtrack.
+- **itertools.combinations(r=0)** ترجع `[[]]` (والحرفي r=0 → `[()]`).
+- **pow()/** بأُس سالب حرفي** → float؛ **os.path.realpath**؛ **__file__**؛ `d: dict[K,V] = {}`.
+- **عزل entries** بـcatch_unwind في main المولّد (combination_sum مبيوقفش البرنامج) + إزالة set_hook الصامت من الـentry.
+- **QANTARA_PANIC_TRACE=1** يطبع `QERROR Kind: msg`؛ **project_links** يرفض ربط دوال QVal بين الموديولات.
+- اختبارات: tests/v049.rs و fixtures/100_v049_runtime.py + golden.
+
 ## v0.47.0 — backend مباشر: ARM64 (AArch64) asm (Python → ELF بدون Rust ولا libc) (2026-12-31)
 
 - **`qantara emit-asm <file.py> --arch arm64 -o out.s`** وأيضًا `qantara <file.py> --target asm --arch arm64 -o out.s` (و`--arch aarch64` alias): backend جديد يولّد تجميع GNU as AArch64 لينكس مباشرة من شجرة Python المحلّلة — مكمّل لـbackend الـx86-64 ومن غير مصدر Rust ولا rustc ولا libc؛ الملف الناتج يتجمّع ويتوصّل بـ`aarch64-linux-gnu-gcc -nostdlib -static` ويتشغّل على ARM64 أو تحت `qemu-aarch64`.
