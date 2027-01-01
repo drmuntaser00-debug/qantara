@@ -222,14 +222,12 @@ impl Gen {
                     .params
                     .iter()
                     .zip(sig.params.iter())
-                    .map(|(p, t)| {
-                        if p.vararg {
-                            format!("mut {}: Vec<{}>", p.name, self.sig_rust(t))
-                        } else if p.varkw {
-                            format!("mut {}: HashMap<String, {}>", p.name, self.sig_rust(t))
-                        } else {
-                            format!("mut {}: {}", p.name, self.sig_rust(t))
-                        }
+                    .enumerate()
+                    .map(|(i, (p, t))| {
+                        let mut_ref = !p.vararg
+                            && !p.varkw
+                            && sig.mut_params.get(i).copied().unwrap_or(false);
+                        self.param_decl(&p.name, t, p.vararg, p.varkw, mut_ref)
                     })
                     .collect();
                 self.line(&format!("fn {}({}) -> {} {{", rust_ident(&f.name), ps.join(", "), self.sig_rust(&sig.ret)));
@@ -241,10 +239,11 @@ impl Gen {
                 let saved_gen_buf = self.gen_buf.clone();
                 let saved_gen_elem = self.gen_elem.clone();
                 let saved_exc = std::mem::take(&mut self.exc_stack);
+                let saved_refs = std::mem::take(&mut self.ref_params);
                 self.cur_ret = sig.ret.clone();
                 self.cur_class = None;
                 self.cur_def_class = None;
-                for (p, t) in f.params.iter().zip(sig.params.iter()) {
+                for (i, (p, t)) in f.params.iter().zip(sig.params.iter()).enumerate() {
                     let pt = if p.vararg {
                         Ty::List(Box::new(t.clone()))
                     } else if p.varkw {
@@ -252,6 +251,9 @@ impl Gen {
                     } else {
                         t.clone()
                     };
+                    if !p.vararg && !p.varkw && sig.mut_params.get(i).copied().unwrap_or(false) {
+                        self.ref_params.insert(p.name.clone());
+                    }
                     self.env.insert(p.name.clone(), pt);
                     self.declared.insert(p.name.clone());
                 }
@@ -288,6 +290,7 @@ impl Gen {
                 self.gen_buf = saved_gen_buf;
                 self.gen_elem = saved_gen_elem;
                 self.exc_stack = saved_exc;
+                self.ref_params = saved_refs;
                 self.line("}");
                 Ok(())
             }
@@ -371,7 +374,11 @@ impl Gen {
                             name, old, ty
                         ));
                     }
-                    self.line(&format!("{} = {};", name, val));
+                    if self.ref_params.contains(name) {
+                        self.line(&format!("*{} = {};", name, val));
+                    } else {
+                        self.line(&format!("{} = {};", name, val));
+                    }
                 } else {
                     self.env.insert(name.clone(), ty.clone());
                     self.declared.insert(name.clone());
@@ -580,6 +587,8 @@ impl Gen {
                     let v = self.gen_expr_ir(e)?;
                     let v = if self.cur_ret == Ty::QVal && t != Ty::QVal {
                         self.qval_wrap_value("return value", &t, v)?
+                    } else if self.cur_ret == t && self.cur_ret.needs_clone() {
+                        format!("({}).clone()", v)
                     } else {
                         v
                     };

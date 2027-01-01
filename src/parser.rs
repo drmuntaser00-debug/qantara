@@ -258,6 +258,14 @@ impl Parser {
                     out.push('*');
                     self.next();
                 }
+                Token::KwNone => {
+                    out.push_str("None");
+                    self.next();
+                }
+                Token::Ellipsis => {
+                    out.push_str("...");
+                    self.next();
+                }
                 _ => {
                     self.next();
                 }
@@ -1630,27 +1638,7 @@ impl Parser {
                 if self.peek_at(1) == &Token::Colon {
                     let name = self.expect_name()?;
                     self.expect(&Token::Colon)?;
-                    let annot = if matches!(self.peek(), Token::Name(_)) {
-                        let save = self.pos;
-                        let mut simple = self.parse_dotted_name()?;
-                        if matches!(
-                            self.peek(),
-                            Token::LBracket
-                                | Token::LParen
-                                | Token::Pipe
-                                | Token::Star
-                                | Token::Comma
-                                | Token::Dot
-                        ) {
-                            self.pos = save;
-                            self.skip_annotation()?;
-                            simple = String::new();
-                        }
-                        simple
-                    } else {
-                        self.skip_annotation()?;
-                        String::new()
-                    };
+                    let annot = self.capture_annotation()?;
                     let default = if self.at(&Token::Assign) {
                         self.next();
                         Some(self.parse_assign_rhs()?)

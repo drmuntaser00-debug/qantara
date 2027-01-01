@@ -214,7 +214,12 @@ fn run_project_cli(args: &[String]) -> i32 {
                 eprintln!("warning: {} file(s) became stubs in --lenient mode; the generated crate will compile but panic if their code is run (see report.json)", summary.stubs);
             }
             if !summary.third_party.is_empty() {
-                eprintln!("note: {} unsupported import(s) recorded in report.json as third-party library stubs", summary.third_party.len());
+                let third_only = summary.third_party.iter().filter(|t| t.category == "third-party").count();
+                let test_only = summary.third_party.iter().filter(|t| t.category == "test-only").count();
+                eprintln!(
+                    "note: {} third-party import(s) and {} test-only import(s) recorded in report.json (__future__ imports are ignored)",
+                    third_only, test_only
+                );
             }
             if summary.errors > 0 && !lenient {
                 1

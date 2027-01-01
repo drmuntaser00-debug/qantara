@@ -107,7 +107,12 @@ impl Gen {
                 if self.is_qval_target(name) {
                     return self.qval_bind(name, &ty, raw);
                 }
-                let val = self.copy_val(&ty, raw);
+                let inf_ty = self.expr_ty(value)?;
+                let val = if ty != inf_ty && !matches!(ty, Ty::Lambda) {
+                    self.coerce_value(&ty, &inf_ty, raw, "assignment")?
+                } else {
+                    self.copy_val(&ty, raw)
+                };
                 if self.declared.contains(name) {
                     let old = self.env.get(name).cloned().unwrap_or(Ty::Int);
                     if old != ty {
@@ -116,8 +121,12 @@ impl Gen {
                             name, old, ty
                         ));
                     }
-                    let l = format!("{} = {};", name, val);
-                    self.line(&l);
+                    if self.ref_params.contains(name) {
+                        self.line(&format!("*{} = {};", name, val));
+                    } else {
+                        let l = format!("{} = {};", name, val);
+                        self.line(&l);
+                    }
                 } else {
                     self.env.insert(name.clone(), ty.clone());
                     self.declared.insert(name.clone());
@@ -778,16 +787,50 @@ impl Gen {
                 self.line(&format!("{}.push({});", buf, val));
                 Ok(())
             }
-            Stmt::AnnAssign { name, default, .. } => {
-                if let Some(val) = default {
-                    let a = Stmt::Assign {
-                        name: name.clone(),
-                        value: val.clone(),
-                    };
-                    self.gen_stmt_legacy(&a)
-                } else {
-                    Ok(())
+            Stmt::AnnAssign { name, default, annot } => {
+                let Some(value) = default else { return Ok(()); };
+                if matches!(value, Expr::None) {
+                    return Ok(());
                 }
+                if self.try_gen_partial(name, value)? {
+                    return Ok(());
+                }
+                let inf = self.expr_ty(value)?;
+                if inf == Ty::Unit {
+                    return Err(format!("assignment to '{}' has no value", name));
+                }
+                let ty = crate::types::merge_decl_ty(annot, Some(inf.clone()), &self.classes)
+                    .unwrap_or(Ty::QVal);
+                let raw = if ty == Ty::Lambda { "()".to_string() } else { self.gen_expr(value)? };
+                if self.is_qval_target(name) {
+                    return self.qval_bind(name, &ty, raw);
+                }
+                let val = if ty != inf && !matches!(ty, Ty::Lambda) {
+                    self.coerce_value(&ty, &inf, raw, "assignment")?
+                } else {
+                    self.copy_val(&ty, raw)
+                };
+                if self.declared.contains(name) {
+                    let old = self.env.get(name).cloned().unwrap_or(Ty::Int);
+                    if old != ty {
+                        return Err(format!(
+                            "variable '{}' changes type ({:?} -> {:?}); needs manual review",
+                            name, old, ty
+                        ));
+                    }
+                    if self.ref_params.contains(name) {
+                        self.line(&format!("*{} = {};", name, val));
+                    } else {
+                        let l = format!("{} = {};", name, val);
+                        self.line(&l);
+                    }
+                } else {
+                    self.env.insert(name.clone(), ty.clone());
+                    self.declared.insert(name.clone());
+                    let l = format!("let mut {}: {} = {};", name, ty.rust(), val);
+                    self.line(&l);
+                }
+                Ok(())
             }
             Stmt::ClassDef { .. } => Err("classes can only be defined at module top level".to_string()),
             Stmt::Import { .. } | Stmt::FromImport { .. } => {
@@ -821,6 +864,8 @@ impl Gen {
                     let v = self.gen_expr(e)?;
                     let v = if self.cur_ret == Ty::QVal && t != Ty::QVal {
                         self.qval_wrap_value("return value", &t, v)?
+                    } else if self.cur_ret == t && self.cur_ret.needs_clone() {
+                        format!("({}).clone()", v)
                     } else {
                         v
                     };

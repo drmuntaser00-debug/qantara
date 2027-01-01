@@ -611,25 +611,27 @@ impl Gen {
                     let ta = self.expr_ty(&args[0])?;
                     let ea = elem_type_of_iter(&ta)
                         .ok_or_else(|| "itertools.combinations() needs an iterable".to_string())?;
-                    let r = match &args[1] {
-                        Expr::Int(n) => *n as usize,
-                        _ => {
-                            return Err(
-                                "itertools.combinations() needs a literal int r".to_string()
-                            )
-                        }
-                    };
                     let va = self.to_vec_expr(&args[0], &ta)?;
-                    if r == 2 {
-                        Ok(format!(
+                    match &args[1] {
+                        Expr::Int(n) if *n == 2 => Ok(format!(
                             "{{ let __cv: Vec<{}> = {}; __qcombinations(&__cv, 2).into_iter().map(|__c| (__c[0].clone(), __c[1].clone())).collect::<Vec<({}, {})>>() }}",
                             ea.rust(), va, ea.rust(), ea.rust()
-                        ))
-                    } else {
-                        Ok(format!(
+                        )),
+                        Expr::Int(n) if *n == 3 => Ok(format!(
                             "{{ let __cv: Vec<{}> = {}; __qcombinations(&__cv, 3).into_iter().map(|__c| (__c[0].clone(), __c[1].clone(), __c[2].clone())).collect::<Vec<({}, {}, {})>>() }}",
                             ea.rust(), va, ea.rust(), ea.rust(), ea.rust()
-                        ))
+                        )),
+                        Expr::Int(n) => Err(format!(
+                            "itertools.combinations() supports r = 2 or 3 for a literal r (got {})",
+                            n
+                        )),
+                        _ => {
+                            let rc = self.gen_expr(&args[1])?;
+                            Ok(format!(
+                                "{{ let __cv: Vec<{}> = {}; __qcombinations(&__cv, ({}).max(0) as usize) }}",
+                                ea.rust(), va, rc
+                            ))
+                        }
                     }
                 }
                 "accumulate" => {

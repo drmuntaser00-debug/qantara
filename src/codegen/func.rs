@@ -194,6 +194,7 @@ impl Gen {
                     body,
                     is_property: false,
                 },
+                mut_params: Vec::new(),
             };
             self.gen_one_method(&info.name, &info.name, "__q_init", &mi, None)?;
         } else {
@@ -552,13 +553,10 @@ impl Gen {
         }
         for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
             let pn = safe_param_name(n);
-            if Some(i) == mi.def.vararg {
-                ps.push(format!("mut {}: Vec<{}>", pn, self.sig_rust(t)));
-            } else if Some(i) == mi.def.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", pn, self.sig_rust(t)));
-            } else {
-                ps.push(format!("mut {}: {}", pn, self.sig_rust(t)));
-            }
+            let vararg = Some(i) == mi.def.vararg;
+            let varkw = Some(i) == mi.def.varkw;
+            let mut_ref = !vararg && !varkw && mi.mut_params.get(i).copied().unwrap_or(false);
+            ps.push(self.param_decl(&pn, t, vararg, varkw, mut_ref));
         }
         self.line(&format!("fn {}({}) -> {} {{", member_ident(emit_name), ps.join(", "), self.sig_rust(&mi.ret)));
         self.indent += 1;
@@ -571,6 +569,7 @@ impl Gen {
         let saved_gen_buf = self.gen_buf.clone();
         let saved_gen_elem = self.gen_elem.clone();
         let saved_exc = std::mem::take(&mut self.exc_stack);
+        let saved_refs = std::mem::take(&mut self.ref_params);
         let saved_qval = self.qval.clone();
         self.cur_ret = mi.ret.clone();
         self.cur_class = Some(struct_class.to_string());
@@ -587,6 +586,12 @@ impl Gen {
             } else {
                 t.clone()
             };
+            if Some(i) != mi.def.vararg
+                && Some(i) != mi.def.varkw
+                && mi.mut_params.get(i).copied().unwrap_or(false)
+            {
+                self.ref_params.insert(n.clone());
+            }
             self.env.insert(n.clone(), pt);
             self.declared.insert(n.clone());
         }
@@ -650,6 +655,7 @@ impl Gen {
         self.gen_buf = saved_gen_buf;
         self.gen_elem = saved_gen_elem;
         self.exc_stack = saved_exc;
+        self.ref_params = saved_refs;
         self.qval = saved_qval;
         self.line("}");
         Ok(())
@@ -767,13 +773,10 @@ impl Gen {
             for (i, pname) in mi.def.params.iter().enumerate() {
                 let t = mi.params.get(i).cloned().unwrap_or(Ty::QVal);
                 let pn = safe_param_name(pname);
-                if Some(i) == mi.def.vararg {
-                    ps.push(format!("mut {}: Vec<{}>", pn, self.sig_rust(&t)));
-                } else if Some(i) == mi.def.varkw {
-                    ps.push(format!("mut {}: HashMap<String, {}>", pn, self.sig_rust(&t)));
-                } else {
-                    ps.push(format!("mut {}: {}", pn, self.sig_rust(&t)));
-                }
+                let vararg = Some(i) == mi.def.vararg;
+                let varkw = Some(i) == mi.def.varkw;
+                let mut_ref = !vararg && !varkw && mi.mut_params.get(i).copied().unwrap_or(false);
+                ps.push(self.param_decl(&pn, &t, vararg, varkw, mut_ref));
             }
             let ret = self.sig_rust(&mi.ret);
             self.line(&format!("fn {}({}) -> {} {{", member_ident(&mname), ps.join(", "), ret));
@@ -808,6 +811,7 @@ impl Gen {
         let saved_gen_buf = self.gen_buf.clone();
         let saved_gen_elem = self.gen_elem.clone();
         let saved_exc = self.exc_stack.clone();
+        let saved_refs = self.ref_params.clone();
         let saved_qval = self.qval.clone();
         let err_before = self.errors.len();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.gen_stmt(s)));
@@ -839,6 +843,7 @@ impl Gen {
         self.gen_buf = saved_gen_buf;
         self.gen_elem = saved_gen_elem;
         self.exc_stack = saved_exc;
+        self.ref_params = saved_refs;
         self.qval = saved_qval;
         self.warnings.push(format!(
             "qantara could not translate function '{}': {} (emitted as a stub that panics at runtime)",
@@ -859,13 +864,10 @@ impl Gen {
                 None => continue,
             };
             let pn = safe_param_name(&p.name);
-            if p.vararg {
-                ps.push(format!("mut {}: Vec<{}>", pn, self.sig_rust(&t)));
-            } else if p.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", pn, self.sig_rust(&t)));
-            } else {
-                ps.push(format!("mut {}: {}", pn, self.sig_rust(&t)));
-            }
+            let mut_ref = !p.vararg
+                && !p.varkw
+                && sig.mut_params.get(i).copied().unwrap_or(false);
+            ps.push(self.param_decl(&pn, &t, p.vararg, p.varkw, mut_ref));
         }
         let msg = format!(
             "NotImplementedError: qantara could not translate function {}: {}",
@@ -903,6 +905,7 @@ impl Gen {
         let saved_gen_buf = self.gen_buf.clone();
         let saved_gen_elem = self.gen_elem.clone();
         let saved_exc = self.exc_stack.clone();
+        let saved_refs = self.ref_params.clone();
         let saved_qval = self.qval.clone();
         let err_before = self.errors.len();
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -936,6 +939,7 @@ impl Gen {
         self.gen_buf = saved_gen_buf;
         self.gen_elem = saved_gen_elem;
         self.exc_stack = saved_exc;
+        self.ref_params = saved_refs;
         self.qval = saved_qval;
         self.warnings.push(format!(
             "qantara could not translate method '{}.{}': {} (emitted as a stub that panics at runtime)",
@@ -962,13 +966,10 @@ impl Gen {
         }
         for (i, (n, t)) in mi.def.params.iter().zip(mi.params.iter()).enumerate() {
             let pn = safe_param_name(n);
-            if Some(i) == mi.def.vararg {
-                ps.push(format!("mut {}: Vec<{}>", pn, self.sig_rust(t)));
-            } else if Some(i) == mi.def.varkw {
-                ps.push(format!("mut {}: HashMap<String, {}>", pn, self.sig_rust(t)));
-            } else {
-                ps.push(format!("mut {}: {}", pn, self.sig_rust(t)));
-            }
+            let vararg = Some(i) == mi.def.vararg;
+            let varkw = Some(i) == mi.def.varkw;
+            let mut_ref = !vararg && !varkw && mi.mut_params.get(i).copied().unwrap_or(false);
+            ps.push(self.param_decl(&pn, t, vararg, varkw, mut_ref));
         }
         let msg = format!(
             "NotImplementedError: qantara could not translate function {}.{}: {}",

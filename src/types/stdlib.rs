@@ -887,14 +887,24 @@ pub fn module_call_ty(
                     let it = arg(0)?;
                     let elem = elem_type_of_iter(&it)
                         .ok_or_else(|| "itertools.combinations() needs an iterable".to_string())?;
-                    let r = match &args[1] {
-                        Expr::Int(n) => *n,
-                        _ => return Err("itertools.combinations() needs a literal int r".to_string()),
-                    };
-                    if r < 2 || r > 3 {
-                        return Err("itertools.combinations() supports r = 2 or 3 in this subset".to_string());
+                    match &args[1] {
+                        Expr::Int(n) => {
+                            let r = *n;
+                            if r < 2 || r > 3 {
+                                return Err(
+                                    "itertools.combinations() supports r = 2 or 3 for a literal r (use a variable r for any size)".to_string(),
+                                );
+                            }
+                            Ok(Ty::List(Box::new(Ty::Tuple(vec![elem; r as usize]))))
+                        }
+                        _ => {
+                            let rt = arg(1)?;
+                            if rt != Ty::Int && rt != Ty::QVal {
+                                return Err("itertools.combinations() r must be an int".to_string());
+                            }
+                            Ok(Ty::List(Box::new(Ty::List(Box::new(elem)))))
+                        }
                     }
-                    Ok(Ty::List(Box::new(Ty::Tuple(vec![elem; r as usize]))))
                 }
                 "accumulate" => {
                     need_args("itertools.accumulate", args, 1)?;

@@ -5,6 +5,7 @@ use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Param, Pattern, Stmt, UnOp};
 mod classes;
 mod collect;
 mod expr;
+mod mut_params;
 mod stdlib;
 
 pub(crate) use classes::find_super_method;
@@ -12,6 +13,7 @@ pub use collect::{annotation_ty, collect_program, collect_program_with_lenient, 
 pub use expr::{infer_ty, path_name};
 pub use stdlib::{is_builtin_exception, module_attr_ty, module_call_ty, module_refusal, shim_attr_ty, shim_method_ty, SUPPORTED_MODULES, SUPPORTED_MODULES_TEXT};
 pub(crate) use classes::{method_mutates, method_param_spec, substitute_expr};
+pub(crate) use mut_params::compute_mut_params;
 pub(crate) use collect::{collect_pattern_captures, first_yield_ty, infer_return, scan_return_stmts, RawClass, Scan};
 pub(crate) use expr::{arith_kind, call_ty, infer_lambda_body, key_fn_ty, method_call_ty};
 
@@ -238,6 +240,10 @@ pub struct FuncSig {
     pub vararg: Option<usize>,
     pub varkw: Option<usize>,
     pub kwonly: Vec<bool>,
+    /// Per parameter: the function mutates the list/dict/set in place, so the
+    /// Rust signature takes `&mut T` and call sites pass `&mut` (Python
+    /// containers have reference semantics).
+    pub mut_params: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -270,6 +276,7 @@ pub struct MethodInfo {
     pub is_static: bool,
     pub is_property: bool,
     pub def: MethodDef,
+    pub mut_params: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -309,6 +316,7 @@ pub fn elem_type_of_iter(t: &Ty) -> Option<Ty> {
         Ty::DefaultDict(k, _) => Some((**k).clone()),
         Ty::Counter(k) => Some((**k).clone()),
         Ty::File => Some(Ty::Str),
+        Ty::Tuple(ts) if !ts.is_empty() && ts.iter().all(|x| x == &ts[0]) => Some(ts[0].clone()),
         _ => None,
     }
 }
@@ -326,6 +334,60 @@ pub(crate) fn no_kwargs(name: &str, kwargs: &[(String, Expr)]) -> Result<(), Str
         Err(format!("{}() does not support keyword arguments here", name))
     } else {
         Ok(())
+    }
+}
+
+/// Parse an annotation with the program's class names in scope (`list[int]`,
+/// `dict[str, int]`, `tuple[...]`, unions, classes, ...).
+pub fn annot_ty_for(annot: &str, classes: &HashMap<String, ClassInfo>) -> Option<Ty> {
+    let names: Vec<String> = classes.keys().cloned().collect();
+    collect::parse_annot_ty(annot, &names)
+}
+
+/// True when `a` says strictly more about the value than `i` without
+/// contradicting it: concrete where `i` has QVal, e.g. `list[list[int]]`
+/// against the `list[QVal]` an empty `[]` literal infers.
+fn annot_refines(a: &Ty, i: &Ty) -> bool {
+    if a == i {
+        return false;
+    }
+    match (a, i) {
+        (Ty::QVal, _) => false,
+        (_, Ty::QVal) => true,
+        (Ty::List(x), Ty::List(y))
+        | (Ty::Set(x), Ty::Set(y))
+        | (Ty::Deque(x), Ty::Deque(y)) => annot_refines(x, y),
+        (Ty::Dict(ak, av), Ty::Dict(ik, iv))
+        | (Ty::DefaultDict(ak, av), Ty::DefaultDict(ik, iv)) => {
+            annot_refines(ak, ik) || annot_refines(av, iv)
+        }
+        (Ty::Tuple(ts), Ty::Tuple(is)) => {
+            ts.len() == is.len() && ts.iter().zip(is.iter()).any(|(x, y)| annot_refines(x, y))
+        }
+        _ => false,
+    }
+}
+
+/// Type of an annotated assignment: keep the inferred type when it is already
+/// as specific, take the annotation when it refines the inferred type (empty
+/// list/dict/set literals infer QVal elements), and fall back to the
+/// annotation when the default could not be typed.
+pub fn merge_decl_ty(
+    annot: &str,
+    inferred: Option<Ty>,
+    classes: &HashMap<String, ClassInfo>,
+) -> Option<Ty> {
+    let a = annot_ty_for(annot, classes);
+    match (a, inferred) {
+        (Some(a), Some(i)) => {
+            if annot_refines(&a, &i) {
+                Some(a)
+            } else {
+                Some(i)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, i) => i,
     }
 }
 

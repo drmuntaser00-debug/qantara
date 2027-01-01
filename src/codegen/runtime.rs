@@ -233,11 +233,13 @@ fn __qrepr_str(s: &str) -> String {
 }
 
 trait QRepr { fn qrepr(&self) -> String; }
+impl<T: QRepr + ?Sized> QRepr for &mut T { fn qrepr(&self) -> String { (**self).qrepr() } }
 impl QRepr for i64 { fn qrepr(&self) -> String { format!("{}", self) } }
 impl QRepr for f64 { fn qrepr(&self) -> String { __qf(*self) } }
 impl QRepr for bool { fn qrepr(&self) -> String { __qb(*self).to_string() } }
 impl QRepr for String { fn qrepr(&self) -> String { __qrepr_str(self) } }
 impl QRepr for () { fn qrepr(&self) -> String { "()".to_string() } }
+impl<T> QRepr for Rc<RefCell<T>> { fn qrepr(&self) -> String { "<object>".to_string() } }
 impl<T: QRepr> QRepr for Vec<T> {
     fn qrepr(&self) -> String {
         let parts: Vec<String> = self.iter().map(|x| x.qrepr()).collect();
@@ -281,6 +283,7 @@ impl<K: QRepr + Ord + std::hash::Hash + Eq, V: QRepr> QRepr for HashMap<K, V> {
 
 
 trait QTruth { fn qtruthy(&self) -> bool; }
+impl<T: QTruth + ?Sized> QTruth for &mut T { fn qtruthy(&self) -> bool { (**self).qtruthy() } }
 impl QTruth for bool { fn qtruthy(&self) -> bool { *self } }
 impl QTruth for i64 { fn qtruthy(&self) -> bool { *self != 0 } }
 impl QTruth for f64 { fn qtruthy(&self) -> bool { *self != 0.0 } }

@@ -282,6 +282,8 @@ pub(crate) struct Gen {
     pub(crate) qval: HashSet<String>,
     pub(crate) skipped_classes: HashSet<String>,
     pub(crate) module_consts: HashMap<String, (Ty, String)>,
+    /// Current function's parameters that are Rust `&mut T` references.
+    pub(crate) ref_params: HashSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -344,14 +346,18 @@ pub(crate) fn scan_hoist_ast(
                 if let Some(d) = default {
                     if matches!(d, Expr::None) {
                         map.entry(name.clone()).or_default().saw_none = true;
+                        if let Some(t) = crate::types::annot_ty_for(annot, classes) {
+                            hoist_record(map, name, depth, Some(t));
+                        }
                         continue;
                     }
-                    let t = infer_ty(d, env, funcs, classes, modules).ok();
+                    let inf = infer_ty(d, env, funcs, classes, modules).ok();
+                    let t = crate::types::merge_decl_ty(annot, inf, classes);
                     hoist_record(map, name, depth, t.clone());
                     if let Some(t) = t {
                         env.insert(name.clone(), t);
                     }
-                } else if let Ok(t) = crate::types::annotation_ty(annot) {
+                } else if let Some(t) = crate::types::merge_decl_ty(annot, None, classes) {
                     env.insert(name.clone(), t);
                 }
             }
@@ -826,6 +832,7 @@ pub fn generate_collect_full(
         qval: HashSet::new(),
         skipped_classes: HashSet::new(),
         module_consts: HashMap::new(),
+        ref_params: HashSet::new(),
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -1133,6 +1140,25 @@ pub(crate) fn pattern_captures(p: &Pattern, out: &mut Vec<String>) {
 }
 
 impl Gen {
+    pub(crate) fn param_decl(
+        &self,
+        name: &str,
+        elem: &Ty,
+        vararg: bool,
+        varkw: bool,
+        mut_ref: bool,
+    ) -> String {
+        if vararg {
+            format!("mut {}: Vec<{}>", name, self.sig_rust(elem))
+        } else if varkw {
+            format!("mut {}: HashMap<String, {}>", name, self.sig_rust(elem))
+        } else if mut_ref {
+            format!("mut {}: &mut {}", name, self.sig_rust(elem))
+        } else {
+            format!("mut {}: {}", name, self.sig_rust(elem))
+        }
+    }
+
     pub(crate) fn sig_rust(&self, t: &Ty) -> String {
         match t {
             Ty::Class(c) if !self.classes.contains_key(c) => "QVal".to_string(),
@@ -1542,12 +1568,41 @@ impl Gen {
     }
 
     pub(crate) fn gen_bound(&mut self, params: &[Ty], bound: &BoundCall) -> Result<Vec<String>, String> {
+        Ok(self.gen_bound_muts(params, &[], bound)?.0)
+    }
+
+    pub(crate) fn gen_bound_muts(
+        &mut self,
+        params: &[Ty],
+        mut_flags: &[bool],
+        bound: &BoundCall,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
         let mut parts: Vec<String> = Vec::new();
+        let mut pre: Vec<String> = Vec::new();
         for (i, slot) in bound.slots.iter().enumerate() {
             match slot {
                 BoundArg::One(e) => {
                     let t = params[i].clone();
                     let at = self.expr_ty(e)?;
+                    let want_mut = mut_flags.get(i).copied().unwrap_or(false);
+                    if want_mut {
+                        if let Expr::Name(n) = e {
+                            if self.env.contains_key(n) && at == t {
+                                if self.ref_params.contains(n) {
+                                    parts.push(n.clone());
+                                } else {
+                                    parts.push(format!("&mut {}", n));
+                                }
+                                continue;
+                            }
+                        }
+                        let code = self.gen_expr(e)?;
+                        let conv = self.coerce_value(&t, &at, code, "argument")?;
+                        let tmp = self.fresh("__qarg");
+                        pre.push(format!("let mut {}: {} = {};", tmp, t.rust(), conv));
+                        parts.push(format!("&mut {}", tmp));
+                        continue;
+                    }
                     let code = self.gen_expr(e)?;
                     parts.push(self.coerce_value(&t, &at, code, "argument")?);
                 }
@@ -1599,7 +1654,7 @@ impl Gen {
                 }
             }
         }
-        Ok(parts)
+        Ok((parts, pre))
     }
 
     pub(crate) fn gen_args_typed(&mut self, args: &[Expr], tys: &[Ty]) -> Result<Vec<String>, String> {

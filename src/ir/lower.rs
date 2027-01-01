@@ -316,11 +316,24 @@ impl<'a> Lowerer<'a> {
                 modules: self.modules,
             };
             let ir = lw.lower_stmt(st);
-            if let IrStmt::Assign { name, value } = &ir {
-                let vt = value.ty.clone();
-                if vt != Ty::Unit && env.get(name) != Some(&Ty::QVal) {
-                    env.insert(name.clone(), vt);
+            match &ir {
+                IrStmt::Assign { name, value } => {
+                    let vt = value.ty.clone();
+                    if vt != Ty::Unit && env.get(name) != Some(&Ty::QVal) {
+                        env.insert(name.clone(), vt);
+                    }
                 }
+                IrStmt::Legacy(Stmt::AnnAssign { name, annot, default }) => {
+                    let inf = default.as_ref().and_then(|d| {
+                        infer_ty(d, &env, self.funcs, self.classes, self.modules).ok()
+                    });
+                    if let Some(t) = crate::types::merge_decl_ty(annot, inf, self.classes) {
+                        if env.get(name) != Some(&Ty::QVal) {
+                            env.insert(name.clone(), t);
+                        }
+                    }
+                }
+                _ => {}
             }
             out.push(ir);
         }
@@ -414,11 +427,24 @@ impl<'a> Lowerer<'a> {
                             modules: self.modules,
                         };
                         let ir = lw.lower_stmt(st2);
-                        if let IrStmt::Assign { name: vname, value } = &ir {
-                            let vt = value.ty.clone();
-                            if vt != Ty::Unit && menv.get(vname) != Some(&Ty::QVal) {
-                                menv.insert(vname.clone(), vt);
+                        match &ir {
+                            IrStmt::Assign { name: vname, value } => {
+                                let vt = value.ty.clone();
+                                if vt != Ty::Unit && menv.get(vname) != Some(&Ty::QVal) {
+                                    menv.insert(vname.clone(), vt);
+                                }
                             }
+                            IrStmt::Legacy(Stmt::AnnAssign { name, annot, default }) => {
+                                let inf = default.as_ref().and_then(|d| {
+                                    infer_ty(d, &menv, self.funcs, self.classes, self.modules).ok()
+                                });
+                                if let Some(t) = crate::types::merge_decl_ty(annot, inf, self.classes) {
+                                    if menv.get(name) != Some(&Ty::QVal) {
+                                        menv.insert(name.clone(), t);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         body_ir.push(ir);
                     }
@@ -1217,6 +1243,7 @@ mod tests {
                 is_static: false,
                 is_property: false,
                 def: init_def,
+                mut_params: Vec::new(),
             },
         );
         methods.insert(
@@ -1229,6 +1256,7 @@ mod tests {
                 is_static: true,
                 is_property: false,
                 def: scale_def,
+                mut_params: Vec::new(),
             },
         );
         ClassInfo {
@@ -1433,6 +1461,7 @@ mod tests {
                 vararg: None,
                 varkw: None,
                 kwonly: vec![],
+                mut_params: vec![],
             },
         );
         let lw = Lowerer {

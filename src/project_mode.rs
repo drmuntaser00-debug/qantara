@@ -480,7 +480,19 @@ fn stub_module(rel: &str, reason: &str) -> String {
     )
 }
 
-fn scan_third_party(source: &str, rel: &str, files: &HashSet<String>) -> Vec<String> {
+/// Category of an unsupported top-level import: `None` means the import is
+/// ignored entirely (never recorded or counted), otherwise `"test-only"` or
+/// `"third-party"`.
+fn import_category(root: &str) -> Option<&'static str> {
+    match root {
+        "__future__" => None,
+        "doctest" | "pytest" | "_pytest" | "unittest" | "timeit" | "pprint" | "hypothesis"
+        | "mock" | "coverage" => Some("test-only"),
+        _ => Some("third-party"),
+    }
+}
+
+fn scan_third_party(source: &str, rel: &str, files: &HashSet<String>) -> Vec<(String, &'static str)> {
     let dir = match rel.rfind('/') { Some(i) => &rel[..i], None => "" };
     let local = |module: &str| -> bool {
         let parts: Vec<&str> = module.split('.').collect();
@@ -491,7 +503,7 @@ fn scan_third_party(source: &str, rel: &str, files: &HashSet<String>) -> Vec<Str
             || files.contains(&format!("{}.py", parts.join("/")))
             || files.contains(&format!("{}/__init__.py", parts.join("/")))
     };
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, &'static str)> = Vec::new();
     for line in source.lines() {
         let t = line.trim();
         let mut mods: Vec<String> = Vec::new();
@@ -512,7 +524,9 @@ fn scan_third_party(source: &str, rel: &str, files: &HashSet<String>) -> Vec<Str
                 || crate::types::SUPPORTED_MODULES.contains(&root.as_str())
                 || local(&m)
             { continue; }
-            if !out.contains(&m) { out.push(m); }
+            if let Some(cat) = import_category(&root) {
+                if !out.iter().any(|(x, _)| x == &m) { out.push((m, cat)); }
+            }
         }
     }
     out
@@ -589,6 +603,8 @@ pub struct FileEntry {
 pub struct ThirdPartyEntry {
     pub path: String,
     pub module: String,
+    /// `"third-party"` or `"test-only"`.
+    pub category: String,
 }
 
 #[derive(Clone, Debug)]
@@ -664,7 +680,12 @@ fn render_report(
     s.push_str("  ],\n");
     s.push_str("  \"third_party\": [\n");
     for (i, t) in third_party.iter().enumerate() {
-        s.push_str(&format!("    {{\"path\": \"{}\", \"module\": \"{}\", \"reason\": \"third-party library not supported\"}}", json_escape(&t.path), json_escape(&t.module)));
+        let reason = if t.category == "test-only" {
+            "test-only import (skipped; not needed by the translated program)"
+        } else {
+            "third-party library not supported"
+        };
+        s.push_str(&format!("    {{\"path\": \"{}\", \"module\": \"{}\", \"category\": \"{}\", \"reason\": \"{}\"}}", json_escape(&t.path), json_escape(&t.module), json_escape(&t.category), reason));
         if i + 1 < third_party.len() { s.push(','); }
         s.push('\n');
     }
@@ -681,7 +702,10 @@ fn render_report(
     s.push_str(&format!("    \"skipped\": {},\n", skipped));
     s.push_str(&format!("    \"error\": {},\n", errors));
     s.push_str(&format!("    \"stubs\": {},\n", stubs));
-    s.push_str(&format!("    \"third_party\": {},\n", third_party.len()));
+    let third_only = third_party.iter().filter(|t| t.category == "third-party").count();
+    let test_only = third_party.iter().filter(|t| t.category == "test-only").count();
+    s.push_str(&format!("    \"third_party\": {},\n", third_only));
+    s.push_str(&format!("    \"third_party_test_only\": {},\n", test_only));
     let mut parts: Vec<String> = Vec::new();
     for (k, v) in by_lang { parts.push(format!("\"{}\": {}", k, v)); }
     s.push_str(&format!("    \"by_lang\": {{{}}}\n", parts.join(", ")));
@@ -796,9 +820,13 @@ pub fn build_project(
             }
         };
         if lenient && lang == Lang::Py {
-            for m in scan_third_party(&source, &rel, &file_set) {
-                eprintln!("{}: warning: third-party library not supported: {} (stubbed in lenient mode)", rel, m);
-                third_party.push(ThirdPartyEntry { path: rel.clone(), module: m });
+            for (m, cat) in scan_third_party(&source, &rel, &file_set) {
+                if cat == "test-only" {
+                    eprintln!("{}: note: test-only import '{}' skipped (not needed by the translated program)", rel, m);
+                } else {
+                    eprintln!("{}: warning: third-party library not supported: {} (stubbed in lenient mode)", rel, m);
+                }
+                third_party.push(ThirdPartyEntry { path: rel.clone(), module: m, category: cat.to_string() });
             }
         }
         let (entry, entry_reason) = decide_entry(&rel, lang, &source);

@@ -231,6 +231,35 @@ impl Gen {
                 return Ok(format!("{{ let {} = {}; {} }}", pat, code, out));
             }
         }
+        if let Ty::List(t) = target {
+            if *actual == Ty::QVal {
+                return Ok(format!(
+                    "(match ({}) {{ _ => __qraise(\"TypeError\", \"expected a list value\".to_string()) }}).clone() as Vec<{}>",
+                    code,
+                    t.rust()
+                ));
+            }
+        }
+        if let (Ty::Dict(tk, tv), Ty::Dict(ak, av)) = (target, actual) {
+            if tk == ak && **tv == Ty::Float && **av == Ty::QVal {
+                return Ok(format!(
+                    "(({}).into_iter().map(|(k, v)| (k, __qval_to_float(&v))).collect::<HashMap<{}, f64>>())",
+                    code, tk.rust()
+                ));
+            }
+            if tk == ak && **tv == Ty::Float && **av == Ty::Int {
+                return Ok(format!(
+                    "(({}).into_iter().map(|(k, v)| (k, v as f64)).collect::<HashMap<{}, f64>>())",
+                    code, tk.rust()
+                ));
+            }
+            if tk == ak && **tv == Ty::Int && **av == Ty::QVal {
+                return Ok(format!(
+                    "(({}).into_iter().map(|(k, v)| (k, __qval_to_int(&v))).collect::<HashMap<{}, i64>>())",
+                    code, tk.rust()
+                ));
+            }
+        }
         if let (Ty::List(t), Ty::List(a)) = (target, actual) {
             if code.trim() == "vec![]" {
                 return Ok(format!("Vec::<{}>::new()", t.rust()));

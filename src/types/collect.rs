@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use super::{compute_mut_params, merge_decl_ty};
+
 use crate::ast::{BinOp, CmpOp, Expr, FStrPart, Param, Pattern, Stmt, UnOp};
 
 use super::*;
@@ -665,10 +667,12 @@ impl<'a> Scan<'a> {
                 }
                 Stmt::Yield(e) => self.walk_expr(e, env),
                 Stmt::AnnAssign { name, annot, default } => {
+                    let mut inf: Option<Ty> = None;
                     if let Some(d) = default {
                         self.walk_expr(d, env);
+                        inf = self.ty(d, env);
                     }
-                    if let Ok(t) = annotation_ty(annot) {
+                    if let Some(t) = merge_decl_ty(annot, inf, self.classes) {
                         env.insert(name.clone(), t);
                     }
                 }
@@ -863,8 +867,11 @@ pub(crate) fn first_yield_ty(
                     }
                 }
             }
-            Stmt::AnnAssign { name, annot, .. } => {
-                if let Ok(t) = annotation_ty(annot) {
+            Stmt::AnnAssign { name, annot, default } => {
+                let inf = default
+                    .as_ref()
+                    .and_then(|d| infer_ty(d, &e, funcs, classes, modules).ok());
+                if let Some(t) = merge_decl_ty(annot, inf, classes) {
                     e.insert(name.clone(), t);
                 }
             }
@@ -1113,11 +1120,10 @@ pub(crate) fn scan_return_stmts(
                 }
             }
             Stmt::AnnAssign { name, annot, default } => {
-                if let Some(d) = default {
-                    if let Ok(t) = infer_ty(d, env, funcs, classes, modules) {
-                        env.insert(name.clone(), t);
-                    }
-                } else if let Ok(t) = annotation_ty(annot) {
+                let inf = default
+                    .as_ref()
+                    .and_then(|d| infer_ty(d, env, funcs, classes, modules).ok());
+                if let Some(t) = merge_decl_ty(annot, inf, classes) {
                     env.insert(name.clone(), t);
                 }
             }
@@ -1763,6 +1769,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                     is_static: false,
                     is_property: m.is_property,
                     def: m.clone(),
+                    mut_params: Vec::new(),
                 },
             );
             own_methods.push(m.name.clone());
@@ -1805,6 +1812,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                     is_static: true,
                     is_property: false,
                     def: m.clone(),
+                    mut_params: Vec::new(),
                 },
             );
             own_methods.push(m.name.clone());
@@ -1950,6 +1958,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 vararg,
                 varkw,
                 kwonly,
+                mut_params: Vec::new(),
             },
         );
         let _ = body;
@@ -1983,6 +1992,7 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 vararg: params.iter().position(|p| p.vararg),
                 varkw: params.iter().position(|p| p.varkw),
                 kwonly: params.iter().map(|p| p.kwonly).collect(),
+                mut_params: Vec::new(),
             });
             let mut ptypes = sig.params.clone();
             let annot_flags: Vec<bool> = params
@@ -2251,6 +2261,14 @@ pub fn collect_program_with_lenient(stmts: &[Stmt], lenient: bool) -> Result<Pro
                 classes.insert(cname.clone(), updated);
             }
         }
+    }
+
+    {
+        let mut bodies: HashMap<String, Vec<Stmt>> = HashMap::new();
+        for (name, _params, body) in &raw_funcs {
+            bodies.insert(name.clone(), body.clone());
+        }
+        compute_mut_params(&mut funcs, &mut classes, &bodies);
     }
 
     Ok(ProgramInfo {

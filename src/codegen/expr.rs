@@ -715,6 +715,9 @@ impl Gen {
                         }
                     }
                 }
+                if self.ref_params.contains(n) {
+                    return Ok(format!("(*{})", n));
+                }
                 Ok(n.clone())
             }
             Expr::Lambda { .. } => Err(
@@ -1930,13 +1933,13 @@ impl Gen {
                     &self.classes,
                     &self.modules,
                 )?;
-                let parts = self.gen_bound(&m.params, &bound)?;
-                return Ok(format!(
-                    "self.__super_{}_{}({})",
-                    owner,
-                    name,
-                    parts.join(", ")
-                ));
+                let (parts, pre) = self.gen_bound_muts(&m.params, &m.mut_params, &bound)?;
+                let call = format!("self.__super_{}_{}({})", owner, name, parts.join(", "));
+                return Ok(if pre.is_empty() {
+                    call
+                } else {
+                    format!("{{ {} {} }}", pre.join(" "), call)
+                });
             }
         }
         if let Some(path) = path_name(obj) {
@@ -1974,13 +1977,18 @@ impl Gen {
                             &self.classes,
                             &self.modules,
                         )?;
-                        let parts = self.gen_bound(&m.params, &bound)?;
-                        return Ok(format!(
+                        let (parts, pre) = self.gen_bound_muts(&m.params, &m.mut_params, &bound)?;
+                        let call = format!(
                             "{}::{}({})",
                             member_ident(cn),
                             member_ident(name),
                             parts.join(", ")
-                        ));
+                        );
+                        return Ok(if pre.is_empty() {
+                            call
+                        } else {
+                            format!("{{ {} {} }}", pre.join(" "), call)
+                        });
                     }
                 }
             }
@@ -2075,31 +2083,38 @@ impl Gen {
                     &self.classes,
                     &self.modules,
                 )?;
-                let parts = self.gen_bound(&m.params, &bound)?;
+                let (parts, pre) = self.gen_bound_muts(&m.params, &m.mut_params, &bound)?;
+                let wrap = |call: String| -> String {
+                    if pre.is_empty() {
+                        call
+                    } else {
+                        format!("{{ {} {} }}", pre.join(" "), call)
+                    }
+                };
                 if m.is_static {
-                    return Ok(format!(
+                    return Ok(wrap(format!(
                         "{}::{}({})",
                         member_ident(&cname),
                         member_ident(name),
                         parts.join(", ")
-                    ));
+                    )));
                 }
                 if matches!(obj, Expr::Name(n) if n == "self") {
-                    return Ok(format!(
+                    return Ok(wrap(format!(
                         "self.{}({})",
                         member_ident(name),
                         parts.join(", ")
-                    ));
+                    )));
                 }
                 let o = self.gen_expr(obj)?;
                 let borrow = if m.mutates { "borrow_mut" } else { "borrow" };
-                Ok(format!(
+                Ok(wrap(format!(
                     "({}).{}().{}({})",
                     o,
                     borrow,
                     member_ident(name),
                     parts.join(", ")
-                ))
+                )))
             }
             Ty::Tuple(ts) => {
                 let var = self.fresh("__tup");

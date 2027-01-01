@@ -542,8 +542,13 @@ impl Gen {
                         &self.classes,
                         &self.modules,
                     )?;
-                    let parts = self.gen_bound(&sig.params, &bound)?;
-                    Ok(format!("{}({})", rust_ident(name), parts.join(", ")))
+                    let (parts, pre) = self.gen_bound_muts(&sig.params, &sig.mut_params, &bound)?;
+                    let call = format!("{}({})", rust_ident(name), parts.join(", "));
+                    if pre.is_empty() {
+                        Ok(call)
+                    } else {
+                        Ok(format!("{{ {} {} }}", pre.join(" "), call))
+                    }
                 }
                 None => Err(format!("unknown function '{}'", name)),
             },
