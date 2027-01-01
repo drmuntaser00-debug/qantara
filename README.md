@@ -1,5 +1,13 @@
 # قنطرة (Qantara)
 
+## ما الجديد في v0.52.0
+
+- **runtime مشترك لوضع المشروع (`src/__qrt.rs`)**: كل موديولات Python في `qantara build` بقت تستورد `use crate::__qrt::*;` بدل ما كل module ينسخ نسخته من `QVal`/`QFlask`/`QSqlConn`/`QFlaskConfig`/`QPath`... — الـruntime بيتولّد مرة واحدة (اتحاد الـhelpers اللي أي موديول محتاجها، وكل عناصره `pub`) فبقى للنوع هوية واحدة بين الموديولات وربط الدوال اللي تاخد أو ترجّع أنواع runtime بقى `linked` مش `stub`.
+- **ربط أوسع في `project_links`**: `QVal` (يتحوّل لـ`Any`) و`QSqlCursor` و`QFile` و`QJson` و`QDate`/`QDateTime`/`QTimeDelta` و`QMatch` و`QUrlResp`/`QUrlParse` بقت أنواع قابلة للربط، والدوال اللي معاملاتها افتراضية بقيم حرفية (`py_lit_source`) بقت linkable مع نقل الافتراضي في التوقيع.
+- **أرقام flask_notes (multi-module)**: قبل (v0.51.0) 1 linked (register_routes) و6 stubs (create_app، get_connection، init_tables، init_db...)؛ بعد (v0.52.0) **7 linked / 0 stub**، `stubs: 0`، 7 متحوّل/5 متخطّى/0 أخطاء/third_party 0، والـcrate المولّد `cargo check` نضيف، والتطبيق متعدّد الموديولات بيشتغل end-to-end (سيرفر + GET / + POST /notes + الفلاش والفاليديشن).
+- **`scripts/runtime_scan.sh`**: إصلاح regex الـ`mod` عشان يشمل `mod __qrt;` (كان بيسقّط أي اسم موديول يبدأ بـ`_` فالسكانر يفشل على المشاريع المولّدة الجديدة).
+- **اختبارات**: `tests/v052.rs` (3: بناء flask_notes بالـruntime المشترك والتحقق من 7 linked و0 stub و`src/__qrt.rs`؛ تشغيل multi-module end-to-end بـrusqlite وسيرفر وCRUD؛ ربط دالة `Any`/QVal بين موديولين وتشغيلها) و`tests/v051.rs` اتحدّث (توقّع get_connection linked بدل stub وstubs=0). `tests/v052.rs` ملف جديد.
+
 ## ما الجديد في v0.51.0
 
 - **سدّ فجوات دورة Flask** — `tests/apps/flask_notes/` يشتغل end-to-end:
@@ -327,6 +335,7 @@ rustc out.rs -o out && ./out
 - أسماء الـmodules آمنة ومتفرّدة: حروف صغيرة، أي حرف غير alnum بيتحوّل لـ`_`، الاسم اللي يبدأ برقم بياخد `m_`، كلمات Rust المحجوزة بتاخد `_m`، والتكرار بيتفادى بـ`_2`/`_3`.
 - `src/main.rs` بيعمل `mod` لكل لغة (مثلًا `mod py; mod js; mod go;`) وبينادي `__qantara_entry()` لكل module عنده نقطة دخول: Python لو فيه `if __name__ == "__main__"` أو نداء `main()` على المستوى الأعلى، Go لو فيه `func main`، وJS/TS دائمًا (الكود اللي على المستوى الأعلى بيتنفّذ بالترتيب) — وترتيب النداءات بترتيب مسار الملف الأصلي.
 - الأخطاء: افتراضيًا (strict) الملف اللي بيفشل بيتسجّل `error` في `report.json` والأمر بيخرج بكود 1 وباقي الـcrate بيتكتب؛ مع `--lenient` بيتكتب module بديل فيه `panic!` والـcrate بيتصدّر عادي.
+- **runtime مشترك (v0.52.0)**: موديولات Python بتستورد `crate::__qrt` (`src/__qrt.rs` بكل العناصر `pub`) بدل نسخ الـruntime في كل ملف، فـ`QVal`/`QFlask`/`QSqlConn` ليهم هوية واحدة والربط بين الملفات شغّال.
 - الأوامر: `-o/--out <outdir>` (افتراضي `<dir>/qantara_out`)، `--lenient`، `--no-optimize`، `--max-errors N`، `-q/--quiet`.
 
 شكل الشجرة الناتجة:

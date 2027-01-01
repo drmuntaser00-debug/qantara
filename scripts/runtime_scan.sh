@@ -90,7 +90,7 @@ if not calls:
     print("[scan] no entry modules found", file=sys.stderr)
     sys.exit(1)
 mods = []
-for m in re.finditer(r"^mod\s+([a-z][a-z0-9_]*)\s*;", ms, re.M):
+for m in re.finditer(r"^mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;", ms, re.M):
     mods.append(m.group(1))
 body = []
 body.append("// generated runtime scanner dispatcher")

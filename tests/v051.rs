@@ -314,19 +314,28 @@ fn vendored_flask_app_project_links() {
     assert!(report.contains("\"converted\": 7"), "report: {}", report);
     assert!(report.contains("\"skipped\": 5"), "report: {}", report);
     assert!(report.contains("\"error\": 0"), "report: {}", report);
+    assert!(report.contains("\"stubs\": 0"), "report: {}", report);
     assert!(!report.contains("\"module\": \"dotenv\""), "report: {}", report);
     let db = fs::read_to_string(out_dir.join("src/py/app_db.rs")).unwrap();
     assert!(
         !db.contains("NotImplementedError: qantara could not translate"),
         "get_connection must be translated in app_db"
     );
+    // v0.52.0: shared runtime module makes module-local runtime types
+    // (QVal/QFlask/QSqlConn/...) one identity across modules, so
+    // get_connection links instead of staying a stub.
     let needle = "\"symbol\": \"get_connection\"";
     let pos = report.find(needle).unwrap_or_else(|| panic!("missing get_connection link: {}", report));
     let after = &report[pos..];
     let end = after.find('}').unwrap_or(after.len());
     assert!(
-        after[..end].contains("\"status\": \"stub\""),
-        "cross-module link with a module-local runtime type must stay a stub: {}",
+        after[..end].contains("\"status\": \"linked\""),
+        "get_connection must link across modules with shared runtime: {}",
         &after[..end]
+    );
+    assert!(
+        !report.contains("\"status\": \"stub\""),
+        "project build must have no stub links left: {}",
+        report
     );
 }
