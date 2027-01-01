@@ -170,6 +170,18 @@ fn project_mode_continues_after_a_panicking_entry() {
         main_rs
     );
     let cargo = cargo_cmd();
+    let check = Command::new(&cargo)
+        .arg("check")
+        .arg("--quiet")
+        .current_dir(&out)
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "generated crate failed cargo check:
+{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
     let build = Command::new(&cargo)
         .arg("build")
         .arg("--quiet")
