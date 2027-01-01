@@ -791,3 +791,53 @@ qantara emit-asm fixtures_wasm/01_arith.py --arch aarch64 -o arith.s   # نفس 
 **الاختبارات**: `tests/asm_arm64.rs` (9 اختبارات) يولّد `.s` لكل برنامج في `fixtures_wasm/` (نفس الـ9 fixtures: حساب، فيبوناتشي، حلقات، fizzbuzz، نصوص، منطق بولي، تنسيق طباعة، أعداد أولية، قوائم)، يتجمّع بـ`aarch64-linux-gnu-gcc -nostdlib -static`، ويتشغّل تحت `qemu-aarch64`، ويقارن الناتج بالبايت مع `python3`؛ زائد اختبار trap القسمة على صفر (خروج غير صفري)، ورفض الميزات غير المدعومة، ونصوص/قوائم، واختبارات CLI (`emit-asm --arch arm64`، `--target asm --arch arm64`، `--arch aarch64`، رفض arch غير مدعوم). الاختبارات تتخطّى بلطف لو `aarch64-linux-gnu-gcc` أو `qemu-aarch64` مش موجودين، وCI (`.github/workflows/ci.yml`) بينزّل `gcc-aarch64-linux-gnu qemu-user` في خطوة الاختبار.
 
 **ما بعده**: توسيع تغطية الـbackends المباشرة (dicts/tuples/exceptions)، أو أدوات MCP لـWASM/asm.
+## دورة تجربة: تطبيق Flask (v0.50.0)
+
+الدورة الجديدة: كل إصدار نجرّب فيه قنطرة على تطبيق بايثون حقيقي جديد غير المختبرين قبل كده (TheAlgorithms، ehsan-social، HTTPie)، نطلّع تقرير الفجوات، نصلّح أهمها، ونكرر. أول تطبيق في الدورة: قالب Flask + SQLite حقيقي تحت MIT (https://github.com/theneurocoder/flask-sqlite-app-factory-template) منسوخ في `tests/apps/flask_notes/` مع ملف ترخيص وملاحظة مصدر.
+
+**أرقام `qantara build tests/apps/flask_notes --lenient`:**
+
+| البند | النتيجة |
+|---|---|
+| متحوّل | 7 ملفات Python |
+| متخطّى | 3 قوالب HTML + ملفَّي الترخيص |
+| أخطاء | 0 |
+| third_party | 1 (`dotenv`) — flask وclick بقوا مدعومين |
+| الروابط | `register_routes` linked، و`create_app`/`get_connection`/`init_tables`/`init_db` stubs |
+| `cargo check` للـcrate المولّد | بصفر أخطاء |
+
+**شيم `flask` المدعوم (std فقط):**
+
+```python
+from flask import Flask, render_template_string, render_template, request, redirect, url_for
+
+app = Flask(__name__)
+
+@app.route("/")
+def index():
+    name = request.args.get("name", "world")
+    return render_template_string("<h1>Hello {{ name }}</h1>", name=name)
+
+@app.route("/go")
+def go():
+    return redirect(url_for("index"))
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000)
+```
+
+- `Flask(__name__)`، و`@app.route("/x", methods=["GET","POST"])` / `@app.get` / `@app.post` على دوال علوية بدون بارامترات (المصدر بيتحوّل لـ`app.route(rule, methods, endpoint, fn)`).
+- `render_template_string` و`render_template` باستبدال `{{ var }}` فقط (بدون شروط أو حلقات Jinja)؛ القالب يُدوَّر في المسار الحالي ثم `templates/` ثم `app/templates/`.
+- `request.args.get(key, default)` و`request.form.get(key, default)` و`request.method` و`request.path`، و`request.args`/`request.form` كـdict.
+- `redirect(url)` (رد 302 مع `Location`)، `url_for(endpoint, ...)` من جدول المسارات المسجّل (و`static` بـ`filename`)، و`flash(...)` بدون أثر.
+- `app.run(host=..., port=..., debug=...)`: خادم HTTP بسيط على `std::net::TcpListener` (GET/HEAD/POST، body لـ form-urlencoded، 404، 500 لو الـhandler panic، `Connection: close`).
+
+**مثال كامل:**
+
+```bash
+qantara app.py -o app.rs
+rustc --edition=2021 app.rs -o app
+./app & curl "http://127.0.0.1:5000/?name=qantara"
+```
+
+**الحدود والفجوات المتبقية من التطبيق (معلنة):** `app.config`/`current_app`/`from_object`، `@app.route` داخل دالة (مثل `register_routes(app)` — الشيم يغطي الدوال العلوية فقط)، الوسائط الافتراضية `None`، `with app.app_context()`، `app.cli.add_command`، قوالب Jinja بـ`{% extends %}`/`{% for %}`/`get_flashed_messages`، و`python-dotenv` (third-party).
