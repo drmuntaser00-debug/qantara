@@ -15,7 +15,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Apply
         run: |
-          python3 .q52/apply.py
+          if gzip -t .q52/apply.py 2>/dev/null; then gzip -dc .q52/apply.py > /tmp/apply.py; else base64 -d .q52/apply.py | gzip -dc > /tmp/apply.py; fi
+          python3 /tmp/apply.py
           git config user.email "drmuntaser00@icloud.com"
           git config user.name "منتصر محمد احمد محمد"
           git add src/codegen/shared.rs src/codegen/mod.rs src/lib.rs src/project_mode.rs src/project_links.rs src/types/collect.rs
