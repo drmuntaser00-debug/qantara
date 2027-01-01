@@ -130,6 +130,14 @@ pub(crate) fn arith_kind(t: &Ty) -> Option<Ty> {
     }
 }
 
+pub(crate) fn is_negative_int_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Int(n) => *n < 0,
+        Expr::Unary { op: UnOp::Neg, e } => matches!(&**e, Expr::Int(n) if *n >= 0),
+        _ => false,
+    }
+}
+
 pub fn infer_ty(
     e: &Expr,
     env: &HashMap<String, Ty>,
@@ -144,6 +152,9 @@ pub fn infer_ty(
         Expr::Bool(_) => Ok(Ty::Bool),
         Expr::None => Err("None is only supported in 'is None' / 'is not None' comparisons".to_string()),
         Expr::Name(n) => {
+            if n == "__file__" {
+                return Ok(Ty::Str);
+            }
             if let Some(t) = env.get(n) {
                 return Ok(t.clone());
             }
@@ -217,7 +228,7 @@ pub fn infer_ty(
                 }
                 BinOp::Pow => {
                     if arith_kind(&a).is_some() && arith_kind(&b).is_some() {
-                        if a == Ty::Float || b == Ty::Float {
+                        if a == Ty::Float || b == Ty::Float || is_negative_int_literal(r) {
                             Ok(Ty::Float)
                         } else {
                             Ok(Ty::Int)
@@ -2326,7 +2337,7 @@ pub(crate) fn call_ty(
                     return Err("pow(a, b, mod) needs three integers".to_string());
                 }
                 Ok(Ty::Int)
-            } else if a == Ty::Float || b == Ty::Float {
+            } else if a == Ty::Float || b == Ty::Float || is_negative_int_literal(&args[1]) {
                 Ok(Ty::Float)
             } else {
                 Ok(Ty::Int)

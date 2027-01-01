@@ -1391,6 +1391,8 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                                         "return type '{}' is not linkable yet",
                                         r
                                     ));
+                                } else if r.contains("QVal") || param_tys.iter().any(|t| t.contains("QVal")) {
+                                    why = Some("uses module-local QVal type".to_string());
                                 } else if pnames.iter().any(|n| n == "self") {
                                     why = Some("method-style parameter".to_string());
                                 } else {

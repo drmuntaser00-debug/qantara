@@ -182,8 +182,33 @@ impl Gen {
             Ty::Float => Ok(format!("qfloat({})", raw)),
             Ty::Str => Ok(format!("qstr(&({}))", raw)),
             Ty::Bool => Ok(format!("qbool({})", raw)),
+            Ty::List(inner) => {
+                let w = self.qval_wrap_value(name, inner, "__x".to_string())?;
+                Ok(format!(
+                    "QVal::List((({}).clone()).into_iter().map(|__x| {}).collect::<Vec<QVal>>())",
+                    raw, w
+                ))
+            }
+            Ty::Tuple(ts) => {
+                if ts.len() > 12 {
+                    return Err(format!("variable '{}' holds a dynamic tuple longer than 12 items", name));
+                }
+                if ts.is_empty() {
+                    return Ok("QVal::Tuple(Vec::new())".to_string());
+                }
+                let mut vals = Vec::new();
+                for (i, t) in ts.iter().enumerate() {
+                    let acc = if ts.len() == 1 { "(__tup).0".to_string() } else { format!("(__tup).{}", i) };
+                    vals.push(self.qval_wrap_value(name, t, acc)?);
+                }
+                Ok(format!(
+                    "{{ let __tup = ({}); QVal::Tuple(vec![{}]) }}",
+                    raw,
+                    vals.join(", ")
+                ))
+            }
             _ => Err(format!(
-                "variable '{}' holds a dynamic value (QVal supports int, float, str, bool); cannot assign {:?}",
+                "variable '{}' holds a dynamic value (QVal supports int, float, str, bool, list, tuple); cannot assign {:?}",
                 name, ty
             )),
         }
@@ -196,6 +221,8 @@ impl Gen {
             Ty::Float => format!("&qfloat({})", code),
             Ty::Str => format!("&qstr(&({}))", code),
             Ty::Bool => format!("&qbool({})", code),
+            Ty::List(_) => format!("&QVal::List(({}).clone())", code),
+            Ty::Tuple(_) => format!("&QVal::Tuple(({}).clone().into_iter().collect())", code),
             _ => format!("&({})", code),
         }
     }
@@ -211,10 +238,20 @@ impl Gen {
             return Ok("()".to_string());
         }
         if *target == Ty::QVal {
-            if matches!(actual, Ty::Int | Ty::Float | Ty::Str | Ty::Bool) {
+            if matches!(actual, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List(_) | Ty::Tuple(_)) {
                 return self.qval_wrap_value(what, actual, code);
             }
             return Ok(self.copy_val(target, code));
+        }
+        if *actual == Ty::QVal && *target != Ty::QVal {
+            let inner = match target {
+                Ty::Int => format!("__qval_to_int(&({}))", code),
+                Ty::Float => format!("__qval_to_float(&({}))", code),
+                Ty::Bool => format!("__qval_truthy(&({}))", code),
+                Ty::Str => format!("__qval_str(&({}))", code),
+                _ => return Ok(self.copy_val(target, code)),
+            };
+            return Ok(inner);
         }
         if *target == Ty::Float && *actual == Ty::Int {
             return Ok(format!("(({}) as f64)", code));
@@ -233,9 +270,15 @@ impl Gen {
         }
         if let Ty::List(t) = target {
             if *actual == Ty::QVal {
+                let conv = if **t == Ty::QVal {
+                    "__x".to_string()
+                } else {
+                    self.coerce_value(t, &Ty::QVal, "__x".to_string(), what)?
+                };
                 return Ok(format!(
-                    "(match ({}) {{ _ => __qraise(\"TypeError\", \"expected a list value\".to_string()) }}).clone() as Vec<{}>",
+                    "{{ let __ql = match ({}) {{ QVal::List(__v) => __v, _ => __qraise(\"TypeError\", \"expected a list value\".to_string()) }}; __ql.into_iter().map(|__x| {}).collect::<Vec<{}>>() }}",
                     code,
+                    conv,
                     t.rust()
                 ));
             }
@@ -259,12 +302,19 @@ impl Gen {
                     code, tk.rust()
                 ));
             }
+            if tk == ak && tv != av {
+                let vconv = self.coerce_value(tv, av, "__v".to_string(), what)?;
+                return Ok(format!(
+                    "(({}).into_iter().map(|(k, __v)| (k, {})).collect::<HashMap<{}, {}>>())",
+                    code, vconv, tk.rust(), tv.rust()
+                ));
+            }
         }
         if let (Ty::List(t), Ty::List(a)) = (target, actual) {
             if code.trim() == "vec![]" {
                 return Ok(format!("Vec::<{}>::new()", t.rust()));
             }
-            if **t == Ty::QVal && matches!(&**a, Ty::Int | Ty::Float | Ty::Str | Ty::Bool) {
+            if **t == Ty::QVal && matches!(&**a, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List(_) | Ty::Tuple(_)) {
                 let wrap = self.qval_wrap_value(what, a, "__x".to_string())?;
                 return Ok(format!(
                     "((({}).clone()).into_iter().map(|__x: {}| {}).collect::<Vec<QVal>>())",

@@ -575,8 +575,7 @@ impl Gen {
                         return Ok(());
                     }
                     let empty_list = matches!(&e.kind, IrExprKind::List(items) if items.is_empty());
-                    let ok = t == self.cur_ret
-                        || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t))
+                    let ok = crate::types::types_compatible(&self.cur_ret, &t)
                         || (empty_list && matches!(self.cur_ret, Ty::List(_)));
                     if !ok {
                         return Err(format!(
@@ -585,9 +584,9 @@ impl Gen {
                         ));
                     }
                     let v = self.gen_expr_ir(e)?;
-                    let v = if self.cur_ret == Ty::QVal && t != Ty::QVal {
-                        self.qval_wrap_value("return value", &t, v)?
-                    } else if self.cur_ret == t && self.cur_ret.needs_clone() {
+                    let v = if self.cur_ret != t {
+                        self.coerce_value(&self.cur_ret, &t, v, "return value")?
+                    } else if self.cur_ret.needs_clone() {
                         format!("({}).clone()", v)
                     } else {
                         v

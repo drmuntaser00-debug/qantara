@@ -433,6 +433,7 @@ fn __qsql_execute(conn: &Rc<RefCell<QSqlConn>>, sql: &str, params: &Vec<QVal>) -
         QVal::Float(f) => rusqlite::types::Value::Real(*f),
         QVal::Str(s) => rusqlite::types::Value::Text(s.clone()),
         QVal::Bool(b) => rusqlite::types::Value::Integer(if *b { 1 } else { 0 }),
+        QVal::List(_) | QVal::Tuple(_) => rusqlite::types::Value::Null,
     }).collect();
     let __qconn_ref = conn.clone();
     let __qconn_borrow = __qconn_ref.borrow();

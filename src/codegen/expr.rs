@@ -702,6 +702,9 @@ impl Gen {
             }),
             Expr::None => Err("None is only supported in 'is None' comparisons".to_string()),
             Expr::Name(n) => {
+                if n == "__file__" {
+                    return Ok(format!("String::from({:?})", self.source_label));
+                }
                 if n == "self" && self.cur_class.is_some() {
                     return Err("'self' must be used with an attribute or method".to_string());
                 }

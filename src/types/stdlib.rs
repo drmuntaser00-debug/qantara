@@ -746,7 +746,7 @@ pub fn module_call_ty(
                     }
                     Ok(Ty::Bool)
                 }
-                "basename" | "dirname" | "abspath" => {
+                "basename" | "dirname" | "abspath" | "realpath" => {
                     need_args(symbol, args, 1)?;
                     if arg(0)? != Ty::Str {
                         return Err(format!("os.path.{}() needs a string path", symbol));
@@ -890,9 +890,12 @@ pub fn module_call_ty(
                     match &args[1] {
                         Expr::Int(n) => {
                             let r = *n;
+                            if r == 0 {
+                                return Ok(Ty::List(Box::new(Ty::Tuple(vec![]))));
+                            }
                             if r < 2 || r > 3 {
                                 return Err(
-                                    "itertools.combinations() supports r = 2 or 3 for a literal r (use a variable r for any size)".to_string(),
+                                    "itertools.combinations() supports r = 0, 2 or 3 for a literal r (use a variable r for any size)".to_string(),
                                 );
                             }
                             Ok(Ty::List(Box::new(Ty::Tuple(vec![elem; r as usize]))))

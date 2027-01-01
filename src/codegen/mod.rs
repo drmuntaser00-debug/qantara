@@ -284,6 +284,8 @@ pub(crate) struct Gen {
     pub(crate) module_consts: HashMap<String, (Ty, String)>,
     /// Current function's parameters that are Rust `&mut T` references.
     pub(crate) ref_params: HashSet<String>,
+    /// Source path label for `__file__` and diagnostics.
+    pub(crate) source_label: String,
 }
 
 #[derive(Clone, Default)]
@@ -833,6 +835,7 @@ pub fn generate_collect_full(
         skipped_classes: HashSet::new(),
         module_consts: HashMap::new(),
         ref_params: HashSet::new(),
+        source_label: label.to_string(),
     };
     g.uses_try = stmts.iter().any(stmt_has_try) || {
         fn func_has_try(s: &Stmt) -> bool {
@@ -1351,7 +1354,7 @@ impl Gen {
                 c, flush
             )),
             Ty::QVal => Ok(format!(
-                "{{ let __v: QVal = ({}).clone(); {} match __v {{ QVal::Int(__i) => {{ std::process::exit(__i as i32) }} QVal::Bool(__b) => {{ std::process::exit(if __b {{ 1 }} else {{ 0 }}) }} QVal::Str(__s) => {{ eprintln!(\"{{}}\", __s); std::process::exit(1) }} QVal::Float(__f) => {{ eprintln!(\"{{}}\", __f); std::process::exit(1) }} }} }}",
+                "{{ let __v: QVal = ({}).clone(); {} match __v {{ QVal::Int(__i) => {{ std::process::exit(__i as i32) }} QVal::Bool(__b) => {{ std::process::exit(if __b {{ 1 }} else {{ 0 }}) }} QVal::Str(__s) => {{ eprintln!(\"{{}}\", __s); std::process::exit(1) }} QVal::Float(__f) => {{ eprintln!(\"{{}}\", __f); std::process::exit(1) }} _ => {{ std::process::exit(1) }} }} }}",
                 c, flush
             )),
             Ty::Unit => Ok(format!("{{ {} std::process::exit(0) }}", flush)),

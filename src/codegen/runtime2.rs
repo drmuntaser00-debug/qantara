@@ -381,6 +381,8 @@ pub enum QVal {
     Float(f64),
     Str(String),
     Bool(bool),
+    List(Vec<QVal>),
+    Tuple(Vec<QVal>),
 }
 fn qint(v: i64) -> QVal { QVal::Int(v) }
 fn qfloat(v: f64) -> QVal { QVal::Float(v) }
@@ -393,6 +395,8 @@ fn __qval_typename(v: &QVal) -> &'static str {
         QVal::Float(_) => "float",
         QVal::Str(_) => "str",
         QVal::Bool(_) => "bool",
+        QVal::List(_) => "list",
+        QVal::Tuple(_) => "tuple",
     }
 }
 fn __qval_fmt_float(x: f64) -> String {
@@ -422,11 +426,17 @@ fn __qval_str(v: &QVal) -> String {
         QVal::Float(f) => __qval_fmt_float(*f),
         QVal::Str(s) => s.clone(),
         QVal::Bool(b) => if *b { "True".to_string() } else { "False".to_string() },
+        QVal::List(_) | QVal::Tuple(_) => __qval_repr(v),
     }
 }
 fn __qval_repr(v: &QVal) -> String {
     match v {
         QVal::Str(s) => __qval_repr_str(s),
+        QVal::List(xs) => format!("[{}]", xs.iter().map(__qval_repr).collect::<Vec<_>>().join(", ")),
+        QVal::Tuple(xs) => {
+            let parts: Vec<String> = xs.iter().map(__qval_repr).collect();
+            if parts.len() == 1 { format!("({},)", parts[0]) } else { format!("({})", parts.join(", ")) }
+        }
         _ => __qval_str(v),
     }
 }
@@ -436,6 +446,7 @@ fn __qval_truthy(v: &QVal) -> bool {
         QVal::Float(f) => *f != 0.0,
         QVal::Str(s) => !s.is_empty(),
         QVal::Bool(b) => *b,
+        QVal::List(xs) | QVal::Tuple(xs) => !xs.is_empty(),
     }
 }
 fn __qval_float_of(v: &QVal) -> Option<f64> {
@@ -443,7 +454,7 @@ fn __qval_float_of(v: &QVal) -> Option<f64> {
         QVal::Int(i) => Some(*i as f64),
         QVal::Float(f) => Some(*f),
         QVal::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-        QVal::Str(_) => None,
+        _ => None,
     }
 }
 fn __qval_int_of(v: &QVal) -> Option<i64> {
@@ -489,6 +500,16 @@ fn __qval_imod(a: i64, b: i64) -> i64 {
 fn __qval_add(a: &QVal, b: &QVal) -> QVal {
     if let (QVal::Str(x), QVal::Str(y)) = (a, b) {
         return QVal::Str(format!("{}{}", x, y));
+    }
+    if let (QVal::List(x), QVal::List(y)) = (a, b) {
+        let mut z = x.clone();
+        z.extend(y.iter().cloned());
+        return QVal::List(z);
+    }
+    if let (QVal::Tuple(x), QVal::Tuple(y)) = (a, b) {
+        let mut z = x.clone();
+        z.extend(y.iter().cloned());
+        return QVal::Tuple(z);
     }
     if __qval_is_intlike(a) && __qval_is_intlike(b) {
         return QVal::Int(__qval_iadd(__qval_int_of(a).unwrap(), __qval_int_of(b).unwrap()));
@@ -592,7 +613,7 @@ fn __qval_neg(v: &QVal) -> QVal {
         },
         QVal::Float(f) => QVal::Float(-*f),
         QVal::Bool(b) => QVal::Int(if *b { -1 } else { 0 }),
-        QVal::Str(_) => __qraise("TypeError", "bad operand type for unary -: 'str'".to_string()),
+        _ => __qraise("TypeError", format!("bad operand type for unary -: '{}'", __qval_typename(v))),
     }
 }
 fn __qval_eq(a: &QVal, b: &QVal) -> bool {
@@ -604,12 +625,26 @@ fn __qval_eq(a: &QVal, b: &QVal) -> bool {
         (QVal::Float(x), QVal::Float(y)) => x == y,
         (QVal::Float(x), QVal::Int(y)) | (QVal::Int(y), QVal::Float(x)) => *x == (*y as f64),
         (QVal::Float(x), QVal::Bool(y)) | (QVal::Bool(y), QVal::Float(x)) => *x == if *y { 1.0 } else { 0.0 },
+        (QVal::List(x), QVal::List(y)) | (QVal::Tuple(x), QVal::Tuple(y)) => x == y,
         _ => false,
     }
+}
+fn __qval_seq_cmp(x: &[QVal], y: &[QVal]) -> std::cmp::Ordering {
+    let n = x.len().min(y.len());
+    for i in 0..n {
+        if __qval_eq(&x[i], &y[i]) { continue; }
+        if __qval_lt(&x[i], &y[i]) { return std::cmp::Ordering::Less; }
+        return std::cmp::Ordering::Greater;
+    }
+    x.len().cmp(&y.len())
 }
 fn __qval_lt(a: &QVal, b: &QVal) -> bool {
     match (a, b) {
         (QVal::Str(x), QVal::Str(y)) => x < y,
+        (QVal::List(x), QVal::List(y)) | (QVal::Tuple(x), QVal::Tuple(y)) => {
+            let c = __qval_seq_cmp(x, y);
+            c == std::cmp::Ordering::Less || (c == std::cmp::Ordering::Equal && "<".len() == 2)
+        },
         _ => {
             if let (Some(x), Some(y)) = (__qval_float_of(a), __qval_float_of(b)) {
                 x < y
@@ -622,6 +657,10 @@ fn __qval_lt(a: &QVal, b: &QVal) -> bool {
 fn __qval_le(a: &QVal, b: &QVal) -> bool {
     match (a, b) {
         (QVal::Str(x), QVal::Str(y)) => x <= y,
+        (QVal::List(x), QVal::List(y)) | (QVal::Tuple(x), QVal::Tuple(y)) => {
+            let c = __qval_seq_cmp(x, y);
+            c == std::cmp::Ordering::Less || (c == std::cmp::Ordering::Equal && "<=".len() == 2)
+        },
         _ => {
             if let (Some(x), Some(y)) = (__qval_float_of(a), __qval_float_of(b)) {
                 x <= y
@@ -634,6 +673,10 @@ fn __qval_le(a: &QVal, b: &QVal) -> bool {
 fn __qval_gt(a: &QVal, b: &QVal) -> bool {
     match (a, b) {
         (QVal::Str(x), QVal::Str(y)) => x > y,
+        (QVal::List(x), QVal::List(y)) | (QVal::Tuple(x), QVal::Tuple(y)) => {
+            let c = __qval_seq_cmp(x, y);
+            c == std::cmp::Ordering::Greater || (c == std::cmp::Ordering::Equal && ">".len() == 2)
+        },
         _ => {
             if let (Some(x), Some(y)) = (__qval_float_of(a), __qval_float_of(b)) {
                 x > y
@@ -646,6 +689,10 @@ fn __qval_gt(a: &QVal, b: &QVal) -> bool {
 fn __qval_ge(a: &QVal, b: &QVal) -> bool {
     match (a, b) {
         (QVal::Str(x), QVal::Str(y)) => x >= y,
+        (QVal::List(x), QVal::List(y)) | (QVal::Tuple(x), QVal::Tuple(y)) => {
+            let c = __qval_seq_cmp(x, y);
+            c == std::cmp::Ordering::Greater || (c == std::cmp::Ordering::Equal && ">=".len() == 2)
+        },
         _ => {
             if let (Some(x), Some(y)) = (__qval_float_of(a), __qval_float_of(b)) {
                 x >= y
@@ -658,6 +705,7 @@ fn __qval_ge(a: &QVal, b: &QVal) -> bool {
 fn __qval_len(v: &QVal) -> i64 {
     match v {
         QVal::Str(s) => s.chars().count() as i64,
+        QVal::List(xs) | QVal::Tuple(xs) => xs.len() as i64,
         _ => __qraise("TypeError", format!("object of type '{}' has no len()", __qval_typename(v))),
     }
 }
@@ -671,6 +719,13 @@ fn __qval_index(v: &QVal, i: i64) -> QVal {
             }
             QVal::Str(cs[r as usize].to_string())
         }
+        QVal::List(xs) | QVal::Tuple(xs) => {
+            let r = if i < 0 { xs.len() as i64 + i } else { i };
+            if r < 0 || r as usize >= xs.len() {
+                __qraise("IndexError", "index out of range".to_string());
+            }
+            xs[r as usize].clone()
+        }
         _ => __qraise("TypeError", format!("'{}' object is not subscriptable", __qval_typename(v))),
     }
 }
@@ -680,6 +735,7 @@ fn __qval_to_int(v: &QVal) -> i64 {
         QVal::Bool(b) => if *b { 1 } else { 0 },
         QVal::Float(f) => *f as i64,
         QVal::Str(s) => s.trim().parse::<i64>().unwrap_or_else(|_| __qraise("ValueError", "invalid literal for int()".to_string())),
+        _ => __qraise("TypeError", format!("int() argument must be a string or a number, not '{}'", __qval_typename(v))),
     }
 }
 fn __qval_to_float(v: &QVal) -> f64 {
@@ -688,6 +744,7 @@ fn __qval_to_float(v: &QVal) -> f64 {
         QVal::Float(f) => *f,
         QVal::Bool(b) => if *b { 1.0 } else { 0.0 },
         QVal::Str(s) => s.trim().parse::<f64>().unwrap_or_else(|_| __qraise("ValueError", "could not convert string to float".to_string())),
+        _ => __qraise("TypeError", format!("float() argument must be a string or a number, not '{}'", __qval_typename(v))),
     }
 }
 impl PartialEq for QVal {

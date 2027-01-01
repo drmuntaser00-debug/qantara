@@ -795,13 +795,31 @@ impl Gen {
                 if self.try_gen_partial(name, value)? {
                     return Ok(());
                 }
-                let inf = self.expr_ty(value)?;
+                let empty_dict = matches!(value, Expr::Dict(p) if p.is_empty());
+                let annot_dict = if empty_dict {
+                    match crate::types::annot_ty_for(annot, &self.classes) {
+                        Some(t @ Ty::Dict(_, _)) => Some(t),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let inf = match &annot_dict {
+                    Some(t) => t.clone(),
+                    None => self.expr_ty(value)?,
+                };
                 if inf == Ty::Unit {
                     return Err(format!("assignment to '{}' has no value", name));
                 }
                 let ty = crate::types::merge_decl_ty(annot, Some(inf.clone()), &self.classes)
                     .unwrap_or(Ty::QVal);
-                let raw = if ty == Ty::Lambda { "()".to_string() } else { self.gen_expr(value)? };
+                let raw = if ty == Ty::Lambda {
+                    "()".to_string()
+                } else if annot_dict.is_some() {
+                    "HashMap::new()".to_string()
+                } else {
+                    self.gen_expr(value)?
+                };
                 if self.is_qval_target(name) {
                     return self.qval_bind(name, &ty, raw);
                 }
@@ -852,8 +870,7 @@ impl Gen {
                         return Ok(());
                     }
                     let empty_list = matches!(e, Expr::List(items) if items.is_empty());
-                    let ok = t == self.cur_ret
-                        || (self.cur_ret == Ty::QVal && crate::types::is_prim_or_qval(&t))
+                    let ok = crate::types::types_compatible(&self.cur_ret, &t)
                         || (empty_list && matches!(self.cur_ret, Ty::List(_)));
                     if !ok {
                         return Err(format!(
@@ -862,9 +879,9 @@ impl Gen {
                         ));
                     }
                     let v = self.gen_expr(e)?;
-                    let v = if self.cur_ret == Ty::QVal && t != Ty::QVal {
-                        self.qval_wrap_value("return value", &t, v)?
-                    } else if self.cur_ret == t && self.cur_ret.needs_clone() {
+                    let v = if self.cur_ret != t {
+                        self.coerce_value(&self.cur_ret, &t, v, "return value")?
+                    } else if self.cur_ret.needs_clone() {
                         format!("({}).clone()", v)
                     } else {
                         v

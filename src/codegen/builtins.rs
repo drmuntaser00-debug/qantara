@@ -202,7 +202,7 @@ impl Gen {
                         "__qpowmod(({}) as i64, ({}) as i64, ({}) as i64)",
                         a, b, m
                     ))
-                } else if t0 == Ty::Float || t1 == Ty::Float {
+                } else if t0 == Ty::Float || t1 == Ty::Float || crate::types::is_negative_int_literal(&args[1]) {
                     Ok(format!("(({} as f64).powf({} as f64))", a, b))
                 } else {
                     Ok(format!("__qpow(({}) as i64, ({}) as i64)", a, b))

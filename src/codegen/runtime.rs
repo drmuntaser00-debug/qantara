@@ -11,6 +11,9 @@ fn __qb(b: bool) -> &'static str { if b { "True" } else { "False" } }
 #[derive(Clone)]
 struct QError { kind: String, msg: String }
 fn __qraise(kind: &str, msg: String) -> ! {
+    if std::env::var_os("QANTARA_PANIC_TRACE").is_some() {
+        eprintln!("QERROR {}: {}", kind, msg);
+    }
     std::panic::panic_any(QError { kind: kind.to_string(), msg })
 }
 fn __qerror_of(p: &std::boxed::Box<dyn std::any::Any + Send>) -> QError {
@@ -28,6 +31,9 @@ fn __qmatch(err: &QError, kind: &str) -> bool { kind == "Exception" || err.kind 
 fn __qidx(len: usize, i: i64) -> usize {
     let r = if i < 0 { len as i64 + i } else { i };
     if r < 0 || r as usize >= len {
+        if std::env::var_os("QANTARA_PANIC_TRACE").is_some() {
+            eprintln!("QERROR IndexError: index out of range");
+        }
         std::panic::panic_any(QError { kind: "IndexError".to_string(), msg: "index out of range".to_string() });
     }
     r as usize
@@ -2061,7 +2067,8 @@ fn __qremove(p: &str) {
 fn __qcombinations<T: Clone>(v: &[T], r: usize) -> Vec<Vec<T>> {
     let mut out: Vec<Vec<T>> = Vec::new();
     let n = v.len();
-    if r == 0 || r > n { return out; }
+    if r == 0 { out.push(Vec::new()); return out; }
+    if r > n { return out; }
     let mut idx: Vec<usize> = (0..r).collect();
     loop {
         out.push(idx.iter().map(|&i| v[i].clone()).collect());

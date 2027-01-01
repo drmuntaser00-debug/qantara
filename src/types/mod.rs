@@ -15,7 +15,7 @@ pub use stdlib::{is_builtin_exception, module_attr_ty, module_call_ty, module_re
 pub(crate) use classes::{method_mutates, method_param_spec, substitute_expr};
 pub(crate) use mut_params::compute_mut_params;
 pub(crate) use collect::{collect_pattern_captures, first_yield_ty, infer_return, scan_return_stmts, RawClass, Scan};
-pub(crate) use expr::{arith_kind, call_ty, infer_lambda_body, key_fn_ty, method_call_ty};
+pub(crate) use expr::{arith_kind, call_ty, infer_lambda_body, is_negative_int_literal, key_fn_ty, method_call_ty};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ArgDefault {
@@ -92,7 +92,8 @@ pub(crate) fn types_compatible(target: &Ty, actual: &Ty) -> bool {
         return true;
     }
     match (target, actual) {
-        (Ty::QVal, Ty::Int | Ty::Float | Ty::Str | Ty::Bool) => true,
+        (Ty::QVal, Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List(_) | Ty::Tuple(_)) => true,
+        (Ty::Int | Ty::Float | Ty::Str | Ty::Bool, Ty::QVal) => true,
         (Ty::Float, Ty::Int) => true,
         (Ty::List(t), Ty::List(a)) => types_compatible(t, a),
         (Ty::Set(t), Ty::Set(a)) => types_compatible(t, a),

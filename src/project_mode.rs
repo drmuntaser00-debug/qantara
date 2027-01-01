@@ -269,6 +269,7 @@ fn rewrite_entry(code: &str) -> Option<String> {
         out.push_str(line);
     }
     if done {
+        let out = out.replace("    std::panic::set_hook(std::boxed::Box::new(|_| {}));\n", "");
         Some(out)
     } else {
         None
@@ -1322,9 +1323,12 @@ pub fn build_project(
     if calls.is_empty() {
         main_rs.push_str("    // No module has an entry point.\n");
     } else {
+        main_rs.push_str("    let mut __failed: usize = 0;\n");
         for (full, _) in &calls {
-            main_rs.push_str(&format!("    {}::__qantara_entry();\n", full));
+            main_rs.push_str(&format!("    let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n        {}::__qantara_entry();\n    }}));\n", full));
+            main_rs.push_str(&format!("    if __r.is_err() {{ eprintln!(\"qantara: module {} failed\", \"{}\"); __failed += 1; }}\n", full, full));
         }
+        main_rs.push_str("    if __failed > 0 { eprintln!(\"qantara: {} module(s) failed\", __failed); std::process::exit(1); }\n");
     }
     main_rs.push_str("}\n");
     fs::write(src_root.join("main.rs"), main_rs)

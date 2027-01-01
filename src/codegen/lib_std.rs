@@ -475,7 +475,7 @@ impl Gen {
                     let a = self.gen_expr(&args[0])?;
                     Ok(format!("__qpath_basename(&({}))", a))
                 }
-                "dirname" | "abspath" => {
+                "dirname" | "abspath" | "realpath" => {
                     let a = self.gen_expr(&args[0])?;
                     let f = if symbol == "dirname" { "__qpath_dirname" } else { "__qpath_abspath" };
                     Ok(format!("{}(&({}))", f, a))
@@ -613,6 +613,7 @@ impl Gen {
                         .ok_or_else(|| "itertools.combinations() needs an iterable".to_string())?;
                     let va = self.to_vec_expr(&args[0], &ta)?;
                     match &args[1] {
+                        Expr::Int(0) => Ok("vec![()]".to_string()),
                         Expr::Int(n) if *n == 2 => Ok(format!(
                             "{{ let __cv: Vec<{}> = {}; __qcombinations(&__cv, 2).into_iter().map(|__c| (__c[0].clone(), __c[1].clone())).collect::<Vec<({}, {})>>() }}",
                             ea.rust(), va, ea.rust(), ea.rust()
