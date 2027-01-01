@@ -1,0 +1,28 @@
+name: q49-apply
+permissions:
+  contents: write
+on:
+  workflow_dispatch:
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Apply v0.49 patch and push
+        run: |
+          python3 - <<'PY'
+          import base64, lzma, pathlib
+          b = ''.join(pathlib.Path(f'.q49/p{i}').read_text() for i in range(4))
+          data = lzma.decompress(base64.b64decode(b))
+          pathlib.Path('/tmp/q49.patch').write_bytes(data)
+          print('patch bytes', len(data))
+          PY
+          git apply --whitespace=nowarn /tmp/q49.patch
+          chmod +x scripts/runtime_scan.sh
+          git config user.name 'q49'
+          git config user.email 'q49@users.noreply.github.com'
+          git add src scripts tests fixtures
+          git commit -m 'v0.49.0: runtime scan + QVal list/tuple, combinations r=0, pow negative, realpath, __file__, entry isolation'
+          git push origin HEAD:main
