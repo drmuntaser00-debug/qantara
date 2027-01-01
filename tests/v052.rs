@@ -144,7 +144,7 @@ fn flask_notes_project_build_shared_runtime() {
     assert!(rt.contains("pub enum QVal"), "shared runtime must pubify QVal");
     assert!(rt.contains("pub struct QFlask"), "shared runtime must pubify QFlask");
     assert!(rt.contains("pub struct QSqlConn"), "shared runtime must pubify QSqlConn");
-    assert!(rt.contains("pub fn __qantara_shim"), "shared runtime must pubify shims");
+    assert!(rt.contains("pub fn __qflask_new"), "shared runtime must pubify flask helpers");
 
     let routes = fs::read_to_string(out_dir.join("src/py/app_routes.rs")).unwrap();
     assert!(routes.contains("use crate::__qrt::*;"), "routes must import shared runtime");
