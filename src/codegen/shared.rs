@@ -244,6 +244,12 @@ fn pubify_runtime(text: &str) -> String {
         let d = depths[idx];
         let trimmed = line.trim_start();
         let indent = line.len() - trimmed.len();
+        if (in_impl || in_struct) && d == 1 && trimmed.starts_with('}') {
+            in_impl = false;
+            in_struct = false;
+            out.push(line.to_string());
+            continue;
+        }
         if d == 0 && trimmed.starts_with('}') {
             in_impl = false;
             in_struct = false;
