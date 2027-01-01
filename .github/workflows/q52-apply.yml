@@ -19,5 +19,5 @@ jobs:
           python3 /tmp/apply.py
           git config user.email "drmuntaser00@icloud.com"
           git config user.name "منتصر محمد احمد محمد"
-          git add src/codegen/shared.rs src/codegen/mod.rs src/lib.rs src/project_mode.rs src/project_links.rs src/types/collect.rs
-          if git diff --cached --quiet; then echo "no changes"; else git commit -m "v0.52.0: shared runtime module for project mode (unified runtime types across modules)" && git push; fi
+          git add -A
+          if git diff --cached --quiet; then echo "no changes"; else git commit -m "v0.52.0: shared runtime docs, tests/v052.rs, runtime_scan fix, version 0.52.0" && git push; fi
