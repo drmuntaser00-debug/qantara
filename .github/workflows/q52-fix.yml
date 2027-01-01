@@ -1,0 +1,30 @@
+name: q52-fix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Patch v052 test
+        run: |
+          python3 - <<'PY'
+          p = 'tests/v052.rs'
+          s = open(p, encoding='utf-8').read()
+          old = '    assert!(rt.contains("pub fn __qantara_shim"), "shared runtime must pubify shims");'
+          new = '    assert!(rt.contains("pub fn __qflask_new"), "shared runtime must pubify flask helpers");'
+          if old in s:
+              s = s.replace(old, new, 1)
+              open(p, 'w', encoding='utf-8').write(s)
+              print('patched')
+          else:
+              print('already patched or missing')
+          PY
+          git config user.email "drmuntaser00@icloud.com"
+          git config user.name "منتصر محمد احمد محمد"
+          if git diff --quiet; then echo "no changes"; else git add -A && git commit -m "v0.52.0: v052 test checks pub fn __qflask_new" && git push; fi
