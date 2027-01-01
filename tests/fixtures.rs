@@ -399,7 +399,7 @@ fn lenient_stub_output_compiles_and_panics_at_runtime() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "5");
 
-    let src2 = "def broken():\n    x = 1\n    x = \"two\"\n    return x\nprint(broken())\n";
+    let src2 = "def broken():\n    return input()\nprint(broken())\n";
     let rust2 = qantara::convert_file_opts(src2, Path::new("main.py"), &opts)
         .expect("lenient conversion succeeds for the panic case");
     let bin2 = rustc_build("lenient_panic", &tmp, &rust2);
