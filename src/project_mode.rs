@@ -1326,7 +1326,7 @@ pub fn build_project(
         main_rs.push_str("    let mut __failed: usize = 0;\n");
         for (full, _) in &calls {
             main_rs.push_str(&format!("    let __r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {{\n        {}::__qantara_entry();\n    }}));\n", full));
-            main_rs.push_str(&format!("    if __r.is_err() {{ eprintln!(\"qantara: module {{}} failed\", \"{}\"); __failed += 1; }}\n", full, full));
+            main_rs.push_str(&format!("    if __r.is_err() {{ eprintln!(\"qantara: module {{}} failed\", \"{}\"); __failed += 1; }}\n", full));
         }
         main_rs.push_str("    if __failed > 0 { eprintln!(\"qantara: {} module(s) failed\", __failed); std::process::exit(1); }\n");
     }
