@@ -140,14 +140,12 @@ fn flask_notes_project_build_shared_runtime() {
         );
     }
 
-    // The shared runtime module exists once and exposes its types publicly.
     let rt = fs::read_to_string(out_dir.join("src/__qrt.rs")).unwrap();
     assert!(rt.contains("pub enum QVal"), "shared runtime must pubify QVal");
     assert!(rt.contains("pub struct QFlask"), "shared runtime must pubify QFlask");
     assert!(rt.contains("pub struct QSqlConn"), "shared runtime must pubify QSqlConn");
     assert!(rt.contains("pub fn __qantara_shim"), "shared runtime must pubify shims");
 
-    // Modules import the shared runtime instead of embedding their own copy.
     let routes = fs::read_to_string(out_dir.join("src/py/app_routes.rs")).unwrap();
     assert!(routes.contains("use crate::__qrt::*;"), "routes must import shared runtime");
     assert!(!routes.contains("enum QVal"), "module must not define its own QVal");
