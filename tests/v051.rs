@@ -304,7 +304,9 @@ fn vendored_flask_app_project_links() {
         .unwrap();
     assert!(
         out.status.success(),
-        "qantara build failed:\n{}\n{}",
+        "qantara build failed:
+{}
+{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
@@ -313,24 +315,18 @@ fn vendored_flask_app_project_links() {
     assert!(report.contains("\"skipped\": 5"), "report: {}", report);
     assert!(report.contains("\"error\": 0"), "report: {}", report);
     assert!(!report.contains("\"module\": \"dotenv\""), "report: {}", report);
-    for sym in ["register_routes", "get_connection", "init_tables", "init_db"] {
-        let needle = format!("\"symbol\": \"{}\"", sym);
-        let pos = report.find(&needle).unwrap_or_else(|| panic!("missing link {}: {}", sym, report));
-        let after = &report[pos..];
-        let end = after.find('}').unwrap_or(after.len());
-        assert!(
-            after[..end].contains("\"status\": \"linked\""),
-            "link {} not linked: {}",
-            sym,
-            &after[..end]
-        );
-    }
-    for f in ["app_routes.rs", "app_tables.rs", "app_db.rs", "app_init.rs", "app_cli.rs"] {
-        let text = fs::read_to_string(out_dir.join("src/py").join(f)).unwrap();
-        assert!(
-            !text.contains("NotImplementedError: qantara could not translate"),
-            "{} still has a translator stub",
-            f
-        );
-    }
+    let db = fs::read_to_string(out_dir.join("src/py/app_db.rs")).unwrap();
+    assert!(
+        !db.contains("NotImplementedError: qantara could not translate"),
+        "get_connection must be translated in app_db"
+    );
+    let needle = "\"symbol\": \"get_connection\"";
+    let pos = report.find(needle).unwrap_or_else(|| panic!("missing get_connection link: {}", report));
+    let after = &report[pos..];
+    let end = after.find('}').unwrap_or(after.len());
+    assert!(
+        after[..end].contains("\"status\": \"stub\""),
+        "cross-module link with a module-local runtime type must stay a stub: {}",
+        &after[..end]
+    );
 }

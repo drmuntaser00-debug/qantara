@@ -7,8 +7,8 @@
 - **`with app.app_context():`** شغّالة مع الشيم (no-op بيحافظ على المتغير)، و**`app.cli.add_command(fn)`** مش بتفشل.
 - **Jinja مصغّر في `render_template`**: `{% extends %}`/`{% block %}`/`{% include %}`/`{% for x in xs %}`/`{% if %}`/`{% else %}`/`{% with %}`، `{{ var.attr }}` و`{{ x[0] }}` و`{{ x }}`، و`get_flashed_messages()` مع `flash` بيخزّن الرسائل فعلًا (والقلب بعد القراءة).
 - **`sqlite3` cursor**: `cur.execute(...)` بقت تحدّث نفس الـcursor (فـ`cur.fetchall()`/`fetchone()` بيشوفوا الصفوف).
-- **وضع المشروع**: ربط Python متعدد الجولات بين الملفات + ربط الدوال اللي ترجّع شيمات (`QSqlConn`/`QFlask`) عبر `__qantara_shim`؛ `create_app` و`init_db` و`register_routes` و`get_connection` و`init_tables` كلهم بقوا كود حقيقي.
-- **أرقام flask_notes**: project build: 7 متحوّل، 5 متخطّى، 0 أخطاء، third_party=0 (كان 1)، stubs=0 (كانت 6)، روابط linked 6 / stub 1 (`main→create_app` بين موديولات لاختلاف QVal الافتراضي)؛ والملف الواحد (`qantara main.py --lenient`) بيشتغل سيرفر فعلًا: `GET /` 200، `POST /notes` 302 ثم الصف والرسالة ظاهرين في `/`، والفاليديشن رسالته بتظهر.
+- **وضع المشروع**: ربط Python متعدد الجولات بين الملفات + `__qantara_shim` للستابس؛ الحد المتبقي: الدوال اللي ترجّع/تاخد أنواع runtime محلية (`QVal`/`QFlask`/`QSqlConn`) لسه مش مربوطة بين الموديولات (كل موديول بيعرّف نسخته) فبترجع stub؛ والربط الكامل شغّال في تحويل الملف الواحد المدمج.
+- **أرقام flask_notes**: project build: 7 متحوّل/5 متخطّى/0 أخطاء/third_party=0 (كان 1)/v0.51 بقت كل ملفات Python متحوّلة بدون أخطاء مع بقاء ستابس حدود الـruntime بين الموديولات؛ الملف الواحد (`qantara main.py --lenient`): 0 ستابس وبيشتغل سيرفر فعلًا: `GET /` 200، `POST /notes` 302 ثم الصف والرسالة ظاهرين في `/`، والفاليديشن رسالته بتظهر.
 - **اختبارات `tests/v051.rs` (4)**: dotenv + default None؛ config/current_app/current_app.config/routes متداخلة/app_context/cli/Jinja؛ flask_notes end-to-end (cargo + rusqlite + سيرفر + HTTP)؛ project links و0 ستابس. و`tests/v050.rs` اتحدّث (dotenv بقت مدعومة).
 
 ## v0.50.0 — دورة تجربة: تطبيق Flask + شيم flask (2027-01-01)

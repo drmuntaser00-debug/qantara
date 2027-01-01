@@ -788,7 +788,12 @@ pub(crate) fn extra_requirements(body: &str) -> String {
         || body.contains("qfloat(")
         || body.contains("qstr(")
         || body.contains("qbool(")
-        || body.contains("__qsql_");
+        || body.contains("__qsql_")
+        || body.contains("QSql")
+        || body.contains("QFlask")
+        || body.contains("__qflask_")
+        || body.contains("__qtpl_")
+        || body.contains("__qfc_");
     let mut out = if triggers.iter().any(|t| body.contains(t)) || uses_qval {
         if uses_qval {
             " QError __qraise QTruth QIsNone QRepr".to_string()

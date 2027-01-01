@@ -425,6 +425,20 @@ fn rust_fn_table(rust: &str) -> HashMap<String, (String, bool)> {
     out
 }
 
+fn is_module_local_runtime_type(t: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "QVal", "QFlask", "QSql", "QPath", "QFile", "QJson", "QRich", "QMatch", "QTime",
+        "QDate", "QEvent", "QLock", "QThread", "QCur", "QStderr", "QReq", "QSession",
+        "QUrl", "QResp", "QStat", "QCsv", "QStringIO",
+    ];
+    let t = t.trim();
+    PREFIXES.iter().any(|p| t.contains(p))
+}
+
+fn uses_module_local_runtime_type(ret: &str, params: &[String]) -> bool {
+    is_module_local_runtime_type(ret) || params.iter().any(|t| is_module_local_runtime_type(t))
+}
+
 fn stub_body_for_ret(ret: &str) -> Option<&'static str> {
     match ret {
         "i64" => Some("return 0"),
@@ -1405,8 +1419,8 @@ fn build_modules(inputs: &[PyFileInput]) -> HashMap<String, PyModule> {
                                         "return type '{}' is not linkable yet",
                                         r
                                     ));
-                                } else if r.contains("QVal") || param_tys.iter().any(|t| t.contains("QVal")) {
-                                    why = Some("uses module-local QVal type".to_string());
+                                } else if uses_module_local_runtime_type(r, &param_tys) {
+                                    why = Some("uses module-local runtime type".to_string());
                                 } else if pnames.iter().any(|n| n == "self") {
                                     why = Some("method-style parameter".to_string());
                                 } else {

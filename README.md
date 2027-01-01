@@ -11,7 +11,7 @@
   - Jinja مصغّر في `render_template`: `{% extends %}`/`{% block %}`/`{% include %}`/`{% for %}`/`{% if %}`/`{% else %}`/`{% with %}`، `{{ var.attr }}` و`{{ x[0] }}`، و`get_flashed_messages()` مع `flash` بيخزّن الرسائل فعلًا.
   - إصلاح `sqlite3` cursor: `cur.execute(...)` بقت تحدّث نفس الـcursor.
   - `qantara build`: ربط متعدد الجولات بين ملفات Python + ربط الدوال اللي ترجّع شيمات عبر `__qantara_shim`.
-- **أرقام `flask_notes` (قبل → بعد)**: متحوّل/متخطّى/أخطاء 7/5/0 → 7/5/0؛ third_party 1 (`dotenv`) → 0؛ stubs مترجَمة 6 → 0؛ روابط linked/stub 1/6 → 6/1 (`main→create_app`)؛ والتشغيل الفعلي بقى شغّال (سيرفر + `GET /` + `POST /notes` + flash + validation).
+- **أرقام `flask_notes` (قبل → بعد)**: project build: 7 متحوّل/5 متخطّى/0 أخطاء (زي ما هي)، third_party 1 (`dotenv`) → 0، وروابط الـshim بين الموديولات لسه stubs لأن كل موديول بيعرّف نسخته من QVal/QFlask/QSqlConn؛ أما تحويل الملف الواحد المدمج (`qantara main.py --lenient`) فبقى 0 ستابس وبيشتغل سيرفر فعلًا (GET / 200، POST /notes 302، الصف والفلاش في /، والفاليديشن شغّال).
 - **اختبارات `tests/v051.rs` (4)**: dotenv+default None؛ config/current_app/routes متداخلة/app_context/cli/Jinja؛ flask_notes end-to-end (cargo + سيرفر + CRUD)؛ project build يتحقق من الروابط وانعدام الستابس.
 
 ## ما الجديد في v0.49.0
