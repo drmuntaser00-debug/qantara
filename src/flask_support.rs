@@ -1,10 +1,10 @@
 //! Flask decorator desugaring (v0.50.0).
-//! Rewrites top-level `@app.route("/x", methods=[...])` (and `@app.get`/`@app.post`)
-//! on zero-argument handlers into a plain registration call understood by the
-//! minimal `flask` runtime shim:
 //!
-//!     def index(): ...
-//!     app.route("/", "GET", "index", index)
+//! Rewrites top-level `@app.route("/x", methods=[...])` (and `@app.get` / `@app.post`)
+//! on zero-argument handlers into a plain registration call understood by the
+//! minimal `flask` runtime shim. The decorated function is kept as-is and a
+//! registration statement `app.route(rule, methods, endpoint, function_name)`
+//! is inserted right after it.
 //!
 //! Only the subset the shim covers is rewritten; anything else is left alone so
 //! strict mode reports the parser's usual decorator error and lenient mode keeps
