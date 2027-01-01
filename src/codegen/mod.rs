@@ -1092,10 +1092,12 @@ fn generate_full_parts(
         }
         b
     };
+    let helpers = shared::parts_helpers(&body);
+    let uses_external_http = shared::body_uses_external_http(&body);
     Ok(GeneratedParts {
         body,
-        helpers: shared::parts_helpers(&body),
-        uses_external_http: shared::body_uses_external_http(&body),
+        helpers,
+        uses_external_http,
     })
 }
 

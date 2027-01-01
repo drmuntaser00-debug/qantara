@@ -188,7 +188,7 @@ fn pubify_struct_inline(line: &str) -> String {
     };
     let close = match line.rfind('}') {
         Some(c) if c > brace => c,
-        None => return line.to_string(),
+        _ => return line.to_string(),
     };
     let head = &line[..brace + 1];
     let fields = &line[brace + 1..close];
