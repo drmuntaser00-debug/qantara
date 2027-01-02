@@ -361,7 +361,7 @@ impl Gen {
                 let k_ty = self.expr_ty(idx)?;
                 let v_ty = self.expr_ty(value)?;
                 let raw_v = self.gen_expr(value)?;
-                let v_code = self.copy_val(&v_ty, raw_v);
+                let v_code = self.copy_val(&v_ty, raw_v.clone());
                 match obj_ty {
                     Ty::Dict(k, v) | Ty::DefaultDict(k, v) => {
                         if !crate::types::types_compatible(&k, &k_ty) {
