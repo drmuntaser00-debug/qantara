@@ -1623,6 +1623,7 @@ pub fn shim_attr_ty(shim: &str, name: &str) -> Result<Ty, String> {
         ("QFlask", "cli") => Ok(Ty::Shim("QFlaskCli".to_string())),
         ("QBsTag", "name") | ("QBsTag", "text") | ("QBsTag", "string") => Ok(Ty::Str),
         ("QBsTag", "attrs") => Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))),
+        ("QBsTag", _) => Ok(Ty::Shim("QBsTag".to_string())),
         _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
     }
 }

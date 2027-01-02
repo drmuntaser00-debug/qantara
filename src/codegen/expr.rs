@@ -1665,6 +1665,7 @@ impl Gen {
                         ("QBsTag", "text") => Ok(format!("({}).text.clone()", o)),
                         ("QBsTag", "string") => Ok(format!("({}).string.clone()", o)),
                         ("QBsTag", "attrs") => Ok(format!("__qbs_attrs_map(&({}))", o)),
+                        ("QBsTag", other) => Ok(format!("__qbs_find_one(&({}), {:?}, &[])", o, other)),
                         _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
                     },
                     _ => Err(format!("attribute '{}' is not supported here", name)),
