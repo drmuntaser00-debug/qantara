@@ -165,9 +165,18 @@ fn fixtures_match_python() {
     let tmp = std::env::temp_dir().join(format!("qantara_test_{}", std::process::id()));
     fs::create_dir_all(&tmp).unwrap();
 
+    let has_bs4 = Command::new(python_cmd())
+        .args(["-c", "import bs4"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
     for py in entries {
         let name = py.file_stem().unwrap().to_string_lossy().to_string();
         let src = fs::read_to_string(&py).unwrap();
+        if name == "102_v053_bs4" && !has_bs4 {
+            eprintln!("skipping 102_v053_bs4: python3 has no bs4 installed (covered by tests/v053.rs)");
+            continue;
+        }
         let rust =
             qantara::convert(&src).unwrap_or_else(|e| panic!("{}: convert failed: {}", name, e));
         compare_one(&py, &name, &tmp, &rust);

@@ -43,9 +43,10 @@ pub const SUPPORTED_MODULES: &[&str] = &[
     "threading",
     "flask",
     "dotenv",
+    "bs4",
 ];
 
-pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse, requests, rich, pygments, click, typing, sqlite3, urllib.parse, urllib.request, threading, flask, dotenv";
+pub const SUPPORTED_MODULES_TEXT: &str = "math, random, datetime, collections, json, re, sys, os, os.path, itertools, pathlib, csv, functools, time, statistics, string, hashlib, base64, dataclasses, argparse, requests, rich, pygments, click, typing, sqlite3, urllib.parse, urllib.request, threading, flask, dotenv, bs4";
 
 pub fn module_refusal(module: &str) -> Option<String> {
     if module == "http.server" || module.starts_with("http.server.") || module == "socketserver" {
@@ -1459,6 +1460,25 @@ pub fn module_call_ty(
             _ => Err(format!("flask.{} is not supported in this subset (supported: Flask, route, run, render_template, render_template_string, request.args/form/method, redirect, url_for, flash)", symbol)),
         },
         "requests" => req_call_ty(symbol, args, kwargs, env, funcs, classes, modules),
+        "bs4" => match symbol {
+            "BeautifulSoup" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err("BeautifulSoup() takes an HTML string and an optional parser name".to_string());
+                }
+                if !kwargs.is_empty() {
+                    return Err("BeautifulSoup() does not support keyword arguments in this subset".to_string());
+                }
+                let ht = arg(0)?;
+                if !matches!(ht, Ty::Str | Ty::QVal) {
+                    return Err("BeautifulSoup() needs an HTML string".to_string());
+                }
+                if args.len() == 2 && arg(1)? != Ty::Str {
+                    return Err("BeautifulSoup() parser name must be a string".to_string());
+                }
+                Ok(Ty::Shim("QBsTag".to_string()))
+            }
+            _ => Err(format!("bs4.{} is not supported in this subset (supported: BeautifulSoup)", symbol)),
+        },
         "typing" | "typing_extensions" => match symbol {
             "cast" => { need_args("cast", args, 2)?; arg(1) }
             "TYPE_CHECKING" => Ok(Ty::Bool),
@@ -1601,6 +1621,8 @@ pub fn shim_attr_ty(shim: &str, name: &str) -> Result<Ty, String> {
         ("QFlaskRequest", "args") | ("QFlaskRequest", "form") => Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))),
         ("QFlask", "config") => Ok(Ty::Shim("QFlaskConfig".to_string())),
         ("QFlask", "cli") => Ok(Ty::Shim("QFlaskCli".to_string())),
+        ("QBsTag", "name") | ("QBsTag", "text") | ("QBsTag", "string") => Ok(Ty::Str),
+        ("QBsTag", "attrs") => Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))),
         _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
     }
 }
@@ -1755,6 +1777,92 @@ pub fn shim_method_ty(
                 Ok(Ty::Bool)
             }
             _ => Err(format!("method '{}' is not supported on Event", method)),
+        },
+        "QBsTag" => match method {
+            "find" | "find_all" => {
+                if args.is_empty() || args.len() > 2 {
+                    return Err(format!("{}() takes a tag name and optional attribute filters", method));
+                }
+                let nt = arg(0)?;
+                if nt != Ty::Str && nt != Ty::QVal {
+                    return Err(format!("{}() tag name must be a string", method));
+                }
+                if args.len() == 2 {
+                    let at = arg(1)?;
+                    if !matches!(at, Ty::Dict(_, _) | Ty::QVal) {
+                        return Err(format!("{}() positional filters must be a dict", method));
+                    }
+                }
+                for (k, v) in kwargs {
+                    if matches!(k.as_str(), "limit" | "recursive" | "string") {
+                        return Err(format!("{}() keyword '{}' is not supported in this subset", method, k));
+                    }
+                    let vt = infer_ty(v, env, funcs, classes, modules)?;
+                    if !matches!(vt, Ty::Str | Ty::Int | Ty::Float | Ty::Bool | Ty::QVal | Ty::Dict(_, _)) {
+                        return Err(format!("{}() attribute filter '{}' needs a string or True", method, k));
+                    }
+                }
+                if method == "find" {
+                    Ok(Ty::Shim("QBsTag".to_string()))
+                } else {
+                    Ok(Ty::List(Box::new(Ty::Shim("QBsTag".to_string()))))
+                }
+            }
+            "select" | "select_one" => {
+                if args.len() != 1 {
+                    return Err(format!("{}() takes one CSS selector", method));
+                }
+                let ct = arg(0)?;
+                if ct != Ty::Str && ct != Ty::QVal {
+                    return Err(format!("{}() selector must be a string", method));
+                }
+                if method == "select" {
+                    Ok(Ty::List(Box::new(Ty::Shim("QBsTag".to_string()))))
+                } else {
+                    Ok(Ty::Shim("QBsTag".to_string()))
+                }
+            }
+            "get_text" => {
+                if args.len() > 1 {
+                    return Err("get_text() takes at most one positional argument".to_string());
+                }
+                if !args.is_empty() {
+                    let st = arg(0)?;
+                    if st != Ty::Str && st != Ty::QVal {
+                        return Err("get_text() separator must be a string".to_string());
+                    }
+                }
+                for (k, v) in kwargs {
+                    let vt = infer_ty(v, env, funcs, classes, modules)?;
+                    match k.as_str() {
+                        "separator" => { if vt != Ty::Str && vt != Ty::QVal { return Err("get_text(separator=...) needs a string".to_string()); } }
+                        "strip" => { if vt != Ty::Bool && vt != Ty::QVal { return Err("get_text(strip=...) needs a bool".to_string()); } }
+                        other => return Err(format!("get_text() keyword '{}' is not supported", other)),
+                    }
+                }
+                Ok(Ty::Str)
+            }
+            "get" => {
+                if args.len() != 1 {
+                    return Err("get() takes one attribute name".to_string());
+                }
+                let at = arg(0)?;
+                if at != Ty::Str && at != Ty::QVal {
+                    return Err("get() attribute name must be a string".to_string());
+                }
+                Ok(Ty::Str)
+            }
+            "has_attr" => {
+                if args.len() != 1 {
+                    return Err("has_attr() takes one attribute name".to_string());
+                }
+                let at = arg(0)?;
+                if at != Ty::Str && at != Ty::QVal {
+                    return Err("has_attr() attribute name must be a string".to_string());
+                }
+                Ok(Ty::Bool)
+            }
+            _ => Err(format!("method '{}' is not supported on bs4 tag", method)),
         },
         _ => Err(format!("method '{}' is not supported on {}", method, shim)),
     }

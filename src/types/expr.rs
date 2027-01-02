@@ -800,6 +800,13 @@ pub fn infer_ty(
                     if i != Ty::Str && i != Ty::QVal { return Err("config keys must be strings".to_string()); }
                     Ok(Ty::QVal)
                 }
+                Ty::Shim(ref shim) if shim == "QBsTag" => {
+                    if i == Ty::Str || i == Ty::QVal {
+                        Ok(Ty::Str)
+                    } else {
+                        Err("bs4 tag index must be an attribute name string".to_string())
+                    }
+                }
                 Ty::Json => match i {
                     Ty::Str | Ty::Int => Ok(Ty::Json),
                     _ => Err("json index must be a string key or int index".to_string()),

@@ -1103,3 +1103,559 @@ fn __qflask_url_for(endpoint: &str, values: &Vec<(String, String)>) -> String {
     out
 }
 "##;
+
+pub(crate) const R_BS4: &str = r##"
+#[derive(Clone)]
+enum QBsNode {
+    Tag(QBsTag),
+    Text(String),
+}
+
+#[derive(Clone)]
+struct QBsTag {
+    name: String,
+    attrs: Vec<(String, String)>,
+    nodes: Vec<QBsNode>,
+    text: String,
+    string: String,
+}
+
+impl QBsTag {
+    fn new_empty() -> QBsTag {
+        QBsTag { name: String::new(), attrs: Vec::new(), nodes: Vec::new(), text: String::new(), string: String::new() }
+    }
+}
+
+impl QTruth for QBsTag {
+    fn qtruthy(&self) -> bool { !self.name.is_empty() || !self.nodes.is_empty() }
+}
+
+impl QIsNone for QBsTag {
+    fn qis_none(&self) -> bool { false }
+}
+
+impl QRepr for QBsTag {
+    fn qrepr(&self) -> String { __qbs_outer_html(self) }
+}
+
+fn __qbs_entity(ent: &str) -> Option<String> {
+    match ent {
+        "amp" => Some("&".to_string()),
+        "lt" => Some("<".to_string()),
+        "gt" => Some(">".to_string()),
+        "quot" => Some("\"".to_string()),
+        "apos" | "#39" => Some("'".to_string()),
+        "nbsp" => Some("\u{a0}".to_string()),
+        "copy" => Some("\u{a9}".to_string()),
+        "reg" => Some("\u{ae}".to_string()),
+        "trade" => Some("\u{2122}".to_string()),
+        "mdash" => Some("\u{2014}".to_string()),
+        "ndash" => Some("\u{2013}".to_string()),
+        "hellip" => Some("\u{2026}".to_string()),
+        "laquo" => Some("\u{ab}".to_string()),
+        "raquo" => Some("\u{bb}".to_string()),
+        "lsquo" => Some("\u{2018}".to_string()),
+        "rsquo" => Some("\u{2019}".to_string()),
+        "ldquo" => Some("\u{201c}".to_string()),
+        "rdquo" => Some("\u{201d}".to_string()),
+        "middot" => Some("\u{b7}".to_string()),
+        "bull" => Some("\u{2022}".to_string()),
+        "euro" => Some("\u{20ac}".to_string()),
+        "pound" => Some("\u{a3}".to_string()),
+        "yen" => Some("\u{a5}".to_string()),
+        "cent" => Some("\u{a2}".to_string()),
+        "deg" => Some("\u{b0}".to_string()),
+        "times" => Some("\u{d7}".to_string()),
+        "divide" => Some("\u{f7}".to_string()),
+        _ => {
+            if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                if let Ok(cp) = u32::from_str_radix(hex, 16) {
+                    if let Some(c) = char::from_u32(cp) { return Some(c.to_string()); }
+                }
+            } else if let Some(dec) = ent.strip_prefix('#') {
+                if let Ok(cp) = dec.parse::<u32>() {
+                    if let Some(c) = char::from_u32(cp) { return Some(c.to_string()); }
+                }
+            }
+            None
+        }
+    }
+}
+
+fn __qbs_decode_entities(s: &str) -> String {
+    if !s.contains('&') { return s.to_string(); }
+    let b = s.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'&' {
+            let mut j = i + 1;
+            while j < b.len() && j - i <= 12 && b[j] != b';' && b[j] != b'&' && b[j] != b' ' {
+                j += 1;
+            }
+            if j < b.len() && b[j] == b';' {
+                let ent = &s[i + 1..j];
+                if let Some(dec) = __qbs_entity(ent) {
+                    out.push_str(&dec);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn __qbs_is_void(name: &str) -> bool {
+    matches!(name, "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr")
+}
+
+fn __qbs_attr(t: &QBsTag, key: &str) -> Option<String> {
+    let lk = key.to_ascii_lowercase();
+    for (k, v) in &t.attrs {
+        if k.as_str() == lk.as_str() { return Some(v.clone()); }
+    }
+    None
+}
+
+fn __qbs_get(t: &QBsTag, key: &str) -> String {
+    __qbs_attr(t, key).unwrap_or_default()
+}
+
+fn __qbs_has_attr(t: &QBsTag, key: &str) -> bool {
+    __qbs_attr(t, key).is_some()
+}
+
+fn __qbs_attrs_map(t: &QBsTag) -> HashMap<String, String> {
+    let mut m: HashMap<String, String> = HashMap::new();
+    for (k, v) in &t.attrs {
+        m.insert(k.clone(), v.clone());
+    }
+    m
+}
+
+fn __qbs_finalize(t: &mut QBsTag) {
+    for node in t.nodes.iter_mut() {
+        if let QBsNode::Tag(c) = node {
+            __qbs_finalize(c);
+        }
+    }
+    let mut out = String::new();
+    for node in t.nodes.iter() {
+        match node {
+            QBsNode::Text(s) => out.push_str(s),
+            QBsNode::Tag(c) => out.push_str(&c.text),
+        }
+    }
+    t.text = out;
+    let mut elems = 0usize;
+    let mut child_idx: Option<usize> = None;
+    let mut non_ws_text = false;
+    let mut one_text: Option<String> = None;
+    let mut text_count = 0usize;
+    for (i, node) in t.nodes.iter().enumerate() {
+        match node {
+            QBsNode::Text(s) => {
+                if !s.is_empty() {
+                    text_count += 1;
+                    if one_text.is_none() { one_text = Some(s.clone()); }
+                }
+                if !s.trim().is_empty() { non_ws_text = true; }
+            }
+            QBsNode::Tag(_) => {
+                elems += 1;
+                if child_idx.is_none() { child_idx = Some(i); }
+            }
+        }
+    }
+    if elems == 1 && !non_ws_text {
+        if let Some(i) = child_idx {
+            let mut s = String::new();
+            if let QBsNode::Tag(c) = &t.nodes[i] { s = c.string.clone(); }
+            t.string = s;
+            return;
+        }
+    }
+    if elems == 0 && text_count == 1 {
+        t.string = one_text.unwrap_or_default();
+    } else {
+        t.string = String::new();
+    }
+}
+
+fn __qbs_push_node(stack: &mut Vec<QBsTag>, node: QBsNode) {
+    if let QBsNode::Text(s) = &node {
+        if let Some(top) = stack.last_mut() {
+            if let Some(QBsNode::Text(prev)) = top.nodes.last_mut() {
+                prev.push_str(s);
+                return;
+            }
+        }
+    }
+    if let Some(top) = stack.last_mut() {
+        top.nodes.push(node);
+    }
+}
+
+fn __qbs_find_close(s: &str, from: usize, name: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let nb = name.as_bytes();
+    let mut i = from;
+    while i + 2 + nb.len() <= b.len() {
+        if b[i] == b'<' && b[i + 1] == b'/' {
+            let mut ok = true;
+            let mut k = 0usize;
+            while k < nb.len() {
+                if b[i + 2 + k].to_ascii_lowercase() != nb[k] { ok = false; break; }
+                k += 1;
+            }
+            if ok {
+                let after = i + 2 + nb.len();
+                if after >= b.len() || b[after] == b'>' || b[after] == b' ' || b[after] == b'\t' || b[after] == b'\r' || b[after] == b'\n' || b[after] == b'/' {
+                    return Some(i);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn __qbs_parse(html: &str, _parser: &str) -> QBsTag {
+    let b = html.as_bytes();
+    let n = b.len();
+    let mut stack: Vec<QBsTag> = Vec::new();
+    stack.push(QBsTag { name: "[document]".to_string(), attrs: Vec::new(), nodes: Vec::new(), text: String::new(), string: String::new() });
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'<' {
+            if html[i..].starts_with("<!--") {
+                match html[i + 4..].find("-->") {
+                    Some(rel) => { i = i + 4 + rel + 3; }
+                    None => { i = n; }
+                }
+                continue;
+            }
+            if html[i..].starts_with("<!") || html[i..].starts_with("<?") {
+                match html[i + 2..].find('>') {
+                    Some(rel) => { i = i + 2 + rel + 1; }
+                    None => { i = n; }
+                }
+                continue;
+            }
+            if i + 1 < n && b[i + 1] == b'/' {
+                let start = i + 2;
+                let mut j = start;
+                while j < n && b[j] != b'>' { j += 1; }
+                let name = html[start..j].trim().to_ascii_lowercase();
+                let mut k: Option<usize> = None;
+                let mut idx = stack.len();
+                while idx > 1 {
+                    idx -= 1;
+                    if stack[idx].name == name { k = Some(idx); break; }
+                }
+                if let Some(kk) = k {
+                    while stack.len() > kk {
+                        let mut t = stack.pop().unwrap();
+                        __qbs_finalize(&mut t);
+                        __qbs_push_node(&mut stack, QBsNode::Tag(t));
+                    }
+                }
+                i = if j < n { j + 1 } else { n };
+                continue;
+            }
+            let name_start = i + 1;
+            let mut j = name_start;
+            while j < n {
+                let c = b[j];
+                if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' || c == b'>' || c == b'/' { break; }
+                j += 1;
+            }
+            let name = html[name_start..j].to_ascii_lowercase();
+            if name.is_empty() {
+                __qbs_push_node(&mut stack, QBsNode::Text("<".to_string()));
+                i += 1;
+                continue;
+            }
+            let mut attrs: Vec<(String, String)> = Vec::new();
+            let mut selfclose = false;
+            while j < n {
+                while j < n && (b[j] == b' ' || b[j] == b'\t' || b[j] == b'\r' || b[j] == b'\n') { j += 1; }
+                if j < n && b[j] == b'>' { j += 1; break; }
+                if j + 1 < n && b[j] == b'/' && b[j + 1] == b'>' { selfclose = true; j += 2; break; }
+                let astart = j;
+                while j < n {
+                    let c = b[j];
+                    if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' || c == b'=' || c == b'>' || c == b'/' { break; }
+                    j += 1;
+                }
+                if j == astart {
+                    if j < n { j += 1; }
+                    continue;
+                }
+                let aname = html[astart..j].to_ascii_lowercase();
+                while j < n && (b[j] == b' ' || b[j] == b'\t' || b[j] == b'\r' || b[j] == b'\n') { j += 1; }
+                let mut aval = String::new();
+                if j < n && b[j] == b'=' {
+                    j += 1;
+                    while j < n && (b[j] == b' ' || b[j] == b'\t' || b[j] == b'\r' || b[j] == b'\n') { j += 1; }
+                    if j < n && (b[j] == b'"' || b[j] == b'\'') {
+                        let q = b[j];
+                        j += 1;
+                        let vstart = j;
+                        while j < n && b[j] != q { j += 1; }
+                        aval = __qbs_decode_entities(&html[vstart..j]);
+                        if j < n { j += 1; }
+                    } else {
+                        let vstart = j;
+                        while j < n {
+                            let c = b[j];
+                            if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' || c == b'>' { break; }
+                            j += 1;
+                        }
+                        aval = __qbs_decode_entities(&html[vstart..j]);
+                    }
+                }
+                if !aname.is_empty() { attrs.push((aname, aval)); }
+            }
+            if (name == "script" || name == "style") && !selfclose {
+                let close = __qbs_find_close(html, j, &name);
+                let raw = match close {
+                    Some(c) => {
+                        let s = html[j..c].to_string();
+                        match html[c..].find('>') { Some(rel) => { j = c + rel + 1; } None => { j = n; } }
+                        s
+                    }
+                    None => {
+                        let s = html[j..n].to_string();
+                        j = n;
+                        s
+                    }
+                };
+                let mut t = QBsTag { name: name.clone(), attrs, nodes: Vec::new(), text: String::new(), string: String::new() };
+                if !raw.is_empty() { t.nodes.push(QBsNode::Text(raw)); }
+                __qbs_finalize(&mut t);
+                __qbs_push_node(&mut stack, QBsNode::Tag(t));
+            } else if __qbs_is_void(&name) || selfclose {
+                let mut t = QBsTag { name: name.clone(), attrs, nodes: Vec::new(), text: String::new(), string: String::new() };
+                __qbs_finalize(&mut t);
+                __qbs_push_node(&mut stack, QBsNode::Tag(t));
+            } else {
+                stack.push(QBsTag { name: name.clone(), attrs, nodes: Vec::new(), text: String::new(), string: String::new() });
+            }
+            i = if j < n { j } else { n };
+            continue;
+        }
+        let mut j = i + 1;
+        while j < n && b[j] != b'<' { j += 1; }
+        let txt = __qbs_decode_entities(&html[i..j]);
+        if !txt.is_empty() {
+            __qbs_push_node(&mut stack, QBsNode::Text(txt));
+        }
+        i = j;
+    }
+    while stack.len() > 1 {
+        let mut t = stack.pop().unwrap();
+        __qbs_finalize(&mut t);
+        __qbs_push_node(&mut stack, QBsNode::Tag(t));
+    }
+    let mut root = stack.pop().unwrap();
+    __qbs_finalize(&mut root);
+    root
+}
+
+fn __qbs_match_tag(t: &QBsTag, name: &str, filters: &[(String, Option<String>)]) -> bool {
+    if name != "*" && t.name != name { return false; }
+    for (k, v) in filters {
+        let av = match __qbs_attr(t, k) {
+            Some(x) => x,
+            None => return false,
+        };
+        if let Some(want) = v {
+            if k == "class" {
+                let toks: Vec<&str> = av.split_whitespace().collect();
+                let wants: Vec<&str> = want.split_whitespace().collect();
+                if !wants.is_empty() && !wants.iter().all(|w| toks.iter().any(|x| x == w)) {
+                    return false;
+                }
+            } else if &av != want {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn __qbs_collect_all(t: &QBsTag, name: &str, filters: &[(String, Option<String>)], out: &mut Vec<QBsTag>) {
+    for node in &t.nodes {
+        if let QBsNode::Tag(c) = node {
+            if __qbs_match_tag(c, name, filters) { out.push(c.clone()); }
+            __qbs_collect_all(c, name, filters, out);
+        }
+    }
+}
+
+fn __qbs_find_all(root: &QBsTag, name: &str, filters: &[(String, Option<String>)]) -> Vec<QBsTag> {
+    let mut out: Vec<QBsTag> = Vec::new();
+    __qbs_collect_all(root, name, filters, &mut out);
+    out
+}
+
+fn __qbs_find_one(root: &QBsTag, name: &str, filters: &[(String, Option<String>)]) -> QBsTag {
+    let mut out: Vec<QBsTag> = Vec::new();
+    __qbs_collect_all(root, name, filters, &mut out);
+    out.into_iter().next().unwrap_or_else(QBsTag::new_empty)
+}
+
+fn __qbs_get_text_rec(t: &QBsTag, sep: &str, strip: bool, out: &mut String, first: &mut bool) {
+    for node in &t.nodes {
+        match node {
+            QBsNode::Text(s) => {
+                let piece = if strip { s.trim().to_string() } else { s.clone() };
+                if piece.is_empty() { continue; }
+                if !sep.is_empty() && !*first { out.push_str(sep); }
+                out.push_str(&piece);
+                *first = false;
+            }
+            QBsNode::Tag(c) => __qbs_get_text_rec(c, sep, strip, out, first),
+        }
+    }
+}
+
+fn __qbs_get_text(t: &QBsTag, sep: &str, strip: bool) -> String {
+    let mut out = String::new();
+    let mut first = true;
+    __qbs_get_text_rec(t, sep, strip, &mut out, &mut first);
+    out
+}
+
+struct QBsSimple {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+}
+
+fn __qbs_parse_simple(s: &str) -> QBsSimple {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    let mut tag = String::new();
+    while i < chars.len() && chars[i] != '.' && chars[i] != '#' {
+        tag.push(chars[i].to_ascii_lowercase());
+        i += 1;
+    }
+    let mut id: Option<String> = None;
+    let mut classes: Vec<String> = Vec::new();
+    while i < chars.len() {
+        let kind = chars[i];
+        i += 1;
+        let mut name = String::new();
+        while i < chars.len() && chars[i] != '.' && chars[i] != '#' {
+            name.push(chars[i]);
+            i += 1;
+        }
+        if kind == '.' {
+            classes.push(name);
+        } else if kind == '#' {
+            id = Some(name);
+        }
+    }
+    QBsSimple {
+        tag: if tag.is_empty() || tag == "*" { None } else { Some(tag) },
+        id,
+        classes,
+    }
+}
+
+fn __qbs_simple_matches(t: &QBsTag, s: &QBsSimple) -> bool {
+    if let Some(tag) = &s.tag {
+        if &t.name != tag { return false; }
+    }
+    if let Some(id) = &s.id {
+        match __qbs_attr(t, "id") {
+            Some(v) if &v == id => {}
+            _ => return false,
+        }
+    }
+    if !s.classes.is_empty() {
+        let cls = __qbs_attr(t, "class").unwrap_or_default();
+        let toks: Vec<&str> = cls.split_whitespace().collect();
+        for c in &s.classes {
+            if !toks.iter().any(|x| *x == c.as_str()) { return false; }
+        }
+    }
+    true
+}
+
+fn __qbs_selector_matches(path: &[&QBsTag], sel: &[QBsSimple], idx: usize) -> bool {
+    if path.is_empty() { return false; }
+    let last = path[path.len() - 1];
+    if !__qbs_simple_matches(last, &sel[idx]) { return false; }
+    if idx == 0 { return true; }
+    let mut k = path.len() - 1;
+    while k > 0 {
+        k -= 1;
+        if __qbs_selector_matches(&path[..=k], sel, idx - 1) { return true; }
+    }
+    false
+}
+
+fn __qbs_select_dfs<'a>(t: &'a QBsTag, sel: &[QBsSimple], path: &mut Vec<&'a QBsTag>, out: &mut Vec<QBsTag>) {
+    for node in &t.nodes {
+        if let QBsNode::Tag(c) = node {
+            path.push(c);
+            if __qbs_selector_matches(&path[..], sel, sel.len() - 1) {
+                out.push(c.clone());
+            }
+            __qbs_select_dfs(c, sel, path, out);
+            path.pop();
+        }
+    }
+}
+
+fn __qbs_select(root: &QBsTag, css: &str) -> Vec<QBsTag> {
+    let mut out: Vec<QBsTag> = Vec::new();
+    let cleaned = css.replace('>', " ");
+    let parts: Vec<&str> = cleaned.split_whitespace().collect();
+    if parts.is_empty() { return out; }
+    let sel: Vec<QBsSimple> = parts.iter().map(|p| __qbs_parse_simple(*p)).collect();
+    let mut path: Vec<&QBsTag> = Vec::new();
+    __qbs_select_dfs(root, &sel, &mut path, &mut out);
+    out
+}
+
+fn __qbs_select_one(root: &QBsTag, css: &str) -> QBsTag {
+    __qbs_select(root, css).into_iter().next().unwrap_or_else(QBsTag::new_empty)
+}
+
+fn __qbs_escape_text(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn __qbs_outer_html(t: &QBsTag) -> String {
+    if t.name.is_empty() { return t.text.clone(); }
+    let mut out = String::new();
+    out.push('<');
+    out.push_str(&t.name);
+    for (k, v) in &t.attrs {
+        out.push(' ');
+        out.push_str(k);
+        out.push_str("=\"");
+        out.push_str(&v.replace('&', "&amp;").replace('"', "&quot;"));
+        out.push('"');
+    }
+    out.push('>');
+    for node in &t.nodes {
+        match node {
+            QBsNode::Text(s) => out.push_str(&__qbs_escape_text(s)),
+            QBsNode::Tag(c) => out.push_str(&__qbs_outer_html(c)),
+        }
+    }
+    out.push_str("</");
+    out.push_str(&t.name);
+    out.push('>');
+    out
+}
+"##;

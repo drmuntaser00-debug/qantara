@@ -1147,6 +1147,7 @@ impl Gen {
                 _ => Err(format!("flask.{} is not supported", symbol)),
             },
             "requests" => self.gen_req_module_call(symbol, args, kwargs),
+            "bs4" => self.gen_bs4_module_call(symbol, args, kwargs),
             "typing" | "typing_extensions" => match symbol {
                 "cast" => {
                     if args.len() != 2 { return Err("cast() expects 2 arguments".to_string()); }
@@ -1289,5 +1290,113 @@ impl Gen {
         let url = self.gen_expr(url_expr)?;
         let (headers, params, json, data, timeout) = self.req_tail_parts(kwargs)?;
         Ok(format!("__qreq_request({}, &({}), {}, {}, {}, {}, {})", method_code, url, headers, params, json, data, timeout))
+    }
+
+    pub(crate) fn gen_bs4_module_call(
+        &mut self,
+        symbol: &str,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+    ) -> Result<String, String> {
+        let _ = kwargs;
+        match symbol {
+            "BeautifulSoup" => {
+                if args.is_empty() {
+                    return Err("BeautifulSoup() needs an HTML string".to_string());
+                }
+                let ht = self.expr_ty(&args[0])?;
+                let hc = self.gen_expr(&args[0])?;
+                let html = self.coerce_value(&Ty::Str, &ht, hc, "BeautifulSoup html")?;
+                let parser = if args.len() >= 2 {
+                    let pt = self.expr_ty(&args[1])?;
+                    let pc = self.gen_expr(&args[1])?;
+                    self.coerce_value(&Ty::Str, &pt, pc, "BeautifulSoup parser")?
+                } else {
+                    "String::from(\"html.parser\")".to_string()
+                };
+                Ok(format!("__qbs_parse(&({}), &({}))", html, parser))
+            }
+            _ => Err(format!("bs4.{} is not supported in this subset", symbol)),
+        }
+    }
+
+    fn bs4_filter_pair(&mut self, key: &str, val: &Expr) -> Result<Option<String>, String> {
+        let attr = if key == "class_" || key == "class" { "class" } else { key };
+        let val_code = match val {
+            Expr::Bool(true) => "None".to_string(),
+            Expr::Bool(false) => return Ok(None),
+            Expr::Str(s) => format!("Some(String::from({:?}))", s),
+            Expr::Int(n) => format!("Some(String::from({:?}))", n.to_string()),
+            _ => {
+                let t = self.expr_ty(val)?;
+                let c = self.gen_expr(val)?;
+                if t == Ty::Str {
+                    format!("Some(({}).clone())", c)
+                } else if t == Ty::QVal {
+                    format!("Some(__qval_str(&({})))", c)
+                } else {
+                    return Err("find() attribute filters need a string or True".to_string());
+                }
+            }
+        };
+        Ok(Some(format!("(String::from({:?}), {})", attr, val_code)))
+    }
+
+    pub(crate) fn gen_bs4_filters(
+        &mut self,
+        args: &[Expr],
+        kwargs: &[(String, Expr)],
+    ) -> Result<(String, String), String> {
+        if args.is_empty() {
+            return Err("find()/find_all() needs a tag name".to_string());
+        }
+        if args.len() > 2 {
+            return Err("find()/find_all() takes a tag name and optional filters".to_string());
+        }
+        let nt = self.expr_ty(&args[0])?;
+        let nc = self.gen_expr(&args[0])?;
+        let name_code = self.coerce_value(&Ty::Str, &nt, nc, "tag name")?;
+        let mut pairs: Vec<String> = Vec::new();
+        if args.len() == 2 {
+            match &args[1] {
+                Expr::Dict(items) => {
+                    for (k, v) in items {
+                        if let Expr::Str(key) = k {
+                            if let Some(p) = self.bs4_filter_pair(key, v)? { pairs.push(p); }
+                        } else {
+                            return Err("find() attrs dict keys must be string literals".to_string());
+                        }
+                    }
+                }
+                _ => return Err("find() positional filters must be a dict literal".to_string()),
+            }
+        }
+        for (k, v) in kwargs {
+            if matches!(k.as_str(), "limit" | "recursive" | "string") {
+                return Err(format!("find() keyword '{}' is not supported in this subset", k));
+            }
+            if k == "attrs" {
+                match v {
+                    Expr::Dict(items) => {
+                        for (ak, av) in items {
+                            if let Expr::Str(key) = ak {
+                                if let Some(p) = self.bs4_filter_pair(key, av)? { pairs.push(p); }
+                            } else {
+                                return Err("attrs= keys must be string literals".to_string());
+                            }
+                        }
+                    }
+                    _ => return Err("attrs= needs a dict literal".to_string()),
+                }
+                continue;
+            }
+            if let Some(p) = self.bs4_filter_pair(k, v)? { pairs.push(p); }
+        }
+        let filters = if pairs.is_empty() {
+            "Vec::<(String, Option<String>)>::new()".to_string()
+        } else {
+            format!("vec![{}]", pairs.join(", "))
+        };
+        Ok((name_code, filters))
     }
 }

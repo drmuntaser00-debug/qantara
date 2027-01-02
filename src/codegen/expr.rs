@@ -1346,6 +1346,14 @@ impl Gen {
                         let kk = if it == Ty::QVal { format!("__qval_str(&({}))", k) } else { k };
                         Ok(format!("__qfc_get(&({}), &({}))", o, kk))
                     }
+                    Ty::Shim(ref shim) if shim == "QBsTag" => {
+                        if it != Ty::Str && it != Ty::QVal {
+                            return Err("bs4 tag index must be an attribute name string".to_string());
+                        }
+                        let k = self.gen_expr(idx)?;
+                        let kk = if it == Ty::QVal { format!("__qval_str(&({}))", k) } else { k };
+                        Ok(format!("__qbs_get(&({}), &({}))", o, kk))
+                    }
                     Ty::Str => {
                         if it == Ty::Slice {
                             let sl = self.gen_expr(idx)?;
@@ -1653,6 +1661,10 @@ impl Gen {
                         ("QFlaskRequest", "form") => Ok("__qflask_req_all(\"form\")".to_string()),
                         ("QFlask", "config") => Ok(format!("({}).config.clone()", o)),
                         ("QFlask", "cli") => Ok(format!("({}).cli.clone()", o)),
+                        ("QBsTag", "name") => Ok(format!("({}).name.clone()", o)),
+                        ("QBsTag", "text") => Ok(format!("({}).text.clone()", o)),
+                        ("QBsTag", "string") => Ok(format!("({}).string.clone()", o)),
+                        ("QBsTag", "attrs") => Ok(format!("__qbs_attrs_map(&({}))", o)),
                         _ => Err(format!("attribute '{}' is not supported on {}", name, shim)),
                     },
                     _ => Err(format!("attribute '{}' is not supported here", name)),
@@ -2486,6 +2498,65 @@ impl Gen {
                     ("QEvent", "clear") => Ok(format!("({}).clear()", o)),
                     ("QEvent", "is_set") => Ok(format!("({}).is_set()", o)),
                     ("QEvent", "wait") => Ok(format!("({}).wait()", o)),
+                    ("QBsTag", "find") | ("QBsTag", "find_all") => {
+                        let (name_code, filters) = self.gen_bs4_filters(args, kwargs)?;
+                        if name == "find" {
+                            Ok(format!("__qbs_find_one(&({}), &({}), &({}))", o, name_code, filters))
+                        } else {
+                            Ok(format!("__qbs_find_all(&({}), &({}), &({}))", o, name_code, filters))
+                        }
+                    }
+                    ("QBsTag", "select") | ("QBsTag", "select_one") => {
+                        if args.len() != 1 { return Err(format!("{}() takes one CSS selector", name)); }
+                        let ct = self.expr_ty(&args[0])?;
+                        let cc = self.gen_expr(&args[0])?;
+                        let css = self.coerce_value(&Ty::Str, &ct, cc, "CSS selector")?;
+                        if name == "select" {
+                            Ok(format!("__qbs_select(&({}), &({}))", o, css))
+                        } else {
+                            Ok(format!("__qbs_select_one(&({}), &({}))", o, css))
+                        }
+                    }
+                    ("QBsTag", "get_text") => {
+                        let mut sep = "String::new()".to_string();
+                        let mut strip = "false".to_string();
+                        if !args.is_empty() {
+                            if args.len() > 1 { return Err("get_text() takes at most one positional argument".to_string()); }
+                            let st = self.expr_ty(&args[0])?;
+                            let sc = self.gen_expr(&args[0])?;
+                            sep = self.coerce_value(&Ty::Str, &st, sc, "get_text separator")?;
+                        }
+                        for (k, v) in kwargs {
+                            match k.as_str() {
+                                "separator" => {
+                                    let vt = self.expr_ty(v)?;
+                                    let vc = self.gen_expr(v)?;
+                                    sep = self.coerce_value(&Ty::Str, &vt, vc, "get_text separator")?;
+                                }
+                                "strip" => {
+                                    let vt = self.expr_ty(v)?;
+                                    let vc = self.gen_expr(v)?;
+                                    strip = self.coerce_value(&Ty::Bool, &vt, vc, "get_text strip")?;
+                                }
+                                other => return Err(format!("get_text() keyword '{}' is not supported", other)),
+                            }
+                        }
+                        Ok(format!("__qbs_get_text(&({}), &({}), {})", o, sep, strip))
+                    }
+                    ("QBsTag", "get") => {
+                        if args.len() != 1 { return Err("get() takes one attribute name".to_string()); }
+                        let at = self.expr_ty(&args[0])?;
+                        let ac = self.gen_expr(&args[0])?;
+                        let attr = self.coerce_value(&Ty::Str, &at, ac, "attribute name")?;
+                        Ok(format!("__qbs_get(&({}), &({}))", o, attr))
+                    }
+                    ("QBsTag", "has_attr") => {
+                        if args.len() != 1 { return Err("has_attr() takes one attribute name".to_string()); }
+                        let at = self.expr_ty(&args[0])?;
+                        let ac = self.gen_expr(&args[0])?;
+                        let attr = self.coerce_value(&Ty::Str, &at, ac, "attribute name")?;
+                        Ok(format!("__qbs_has_attr(&({}), &({}))", o, attr))
+                    }
                     _ => Err(format!("method '{}' is not supported on {}", name, shim)),
                 }
             }

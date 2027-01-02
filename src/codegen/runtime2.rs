@@ -781,6 +781,7 @@ pub(crate) fn extra_requirements(body: &str) -> String {
         "__qcount", "__qcycle", "__qzip_longest", "__qpermutations", "__qcwr", "__qnlargest",
         "__qbisect_", "__qtextwrap_", "__qmode", "__qstat_variance", "__qpath_", "__qcsv_",
         "QCsvWriterD", "QCsvDictWriterD", "QStringIO", "QStat", "__qurlopen", "QUrlResp",
+        "QBsTag", "__qbs_",
     ];
     let uses_qval = body.contains("QVal")
         || body.contains("__qval_")
@@ -805,6 +806,9 @@ pub(crate) fn extra_requirements(body: &str) -> String {
     };
     if body.contains("__qreq_") || body.contains("QResp") || body.contains("QSession") {
         out.push_str(" __qjson_dumps __qjson_parse __qjson_py __qrepr __qraise __qf QToJson __qjson_ser QJson QError QTruth QIsNone QRepr");
+    }
+    if body.contains("QBsTag") || body.contains("__qbs_") {
+        out.push_str(" QError __qraise QTruth QIsNone QRepr");
     }
     out
 }
@@ -891,6 +895,10 @@ pub(crate) fn select_extra_helpers(body: &str) -> String {
     }
     if body.contains("__qrich_") || body.contains("QRichTable") || body.contains("QConsole") {
         out.push_str(super::runtime3::R_RICH);
+        out.push('\n');
+    }
+    if body.contains("QBsTag") || body.contains("__qbs_") {
+        out.push_str(super::runtime3::R_BS4);
         out.push('\n');
     }
     out
