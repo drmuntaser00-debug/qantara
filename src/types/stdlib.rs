@@ -180,6 +180,7 @@ pub fn module_attr_ty(module: &str, symbol: &str) -> Result<Ty, String> {
         ("sys", "maxsize") => Ok(Ty::Int),
         ("sys", "stderr") => Ok(Ty::Stderr),
         ("os", "environ") => Ok(Ty::Environ),
+        ("os", "sep") | ("os", "pathsep") => Ok(Ty::Str),
         ("os.path", "sep") | ("os.path", "pathsep") => Ok(Ty::Str),
         ("re", "IGNORECASE") | ("re", "I") => Ok(Ty::Int),
         ("typing", "TYPE_CHECKING") => Ok(Ty::Bool),

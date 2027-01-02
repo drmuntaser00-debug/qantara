@@ -661,9 +661,7 @@ pub fn infer_ty(
         }
         Expr::Dict(pairs) => {
             if pairs.is_empty() {
-                return Err(
-                    "empty dict literal is not supported yet (add at least one key)".to_string(),
-                );
+                return Ok(Ty::Dict(Box::new(Ty::Str), Box::new(Ty::QVal)));
             }
             let mut kt: Option<Ty> = None;
             let mut vt: Option<Ty> = None;
@@ -700,7 +698,7 @@ pub fn infer_ty(
                     None => v2,
                     Some(prev) => match merge_elem(prev, v2) {
                         Some(m) => m,
-                        None => return Err("dict values have different types".to_string()),
+                        None => Ty::QVal,
                     },
                 });
             }
@@ -807,10 +805,10 @@ pub fn infer_ty(
                     _ => Err("json index must be a string key or int index".to_string()),
                 },
                 Ty::QVal => {
-                    if i == Ty::Int {
+                    if i == Ty::Int || i == Ty::Str {
                         Ok(Ty::QVal)
                     } else {
-                        Err("indexing a dynamic value needs an integer index".to_string())
+                        Err("indexing a dynamic value needs an integer or string index".to_string())
                     }
                 }
                 Ty::Class(cname) => {
@@ -1793,13 +1791,21 @@ pub(crate) fn method_call_ty(
         },
         Ty::Path => match name {
             "read_text" => {
-                no_kwargs(name, kwargs)?;
                 need_args(name, args, 0)?;
+                for (k, _v) in kwargs {
+                    if k != "encoding" {
+                        return Err(format!("read_text() keyword '{}' is not supported", k));
+                    }
+                }
                 Ok(Ty::Str)
             }
             "write_text" => {
-                no_kwargs(name, kwargs)?;
                 need_args(name, args, 1)?;
+                for (k, _v) in kwargs {
+                    if k != "encoding" {
+                        return Err(format!("write_text() keyword '{}' is not supported", k));
+                    }
+                }
                 if arg(0)? != Ty::Str {
                     return Err("write_text() needs a string".to_string());
                 }
@@ -1844,11 +1850,11 @@ pub(crate) fn method_call_ty(
                 need_args(name, args, 0)?;
                 Ok(Ty::List(Box::new(Ty::Path)))
             }
-            "glob" => {
+            "glob" | "rglob" => {
                 no_kwargs(name, kwargs)?;
                 need_args(name, args, 1)?;
                 if arg(0)? != Ty::Str {
-                    return Err("glob() pattern must be a string".to_string());
+                    return Err(format!("{}() pattern must be a string", name));
                 }
                 Ok(Ty::List(Box::new(Ty::Path)))
             }

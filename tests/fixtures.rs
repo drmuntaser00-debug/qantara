@@ -230,7 +230,7 @@ fn rejects_out_of_scope_code() {
     assert!(qantara::convert("x = f(1)\n").is_err());
     assert!(qantara::convert("x = input()\n").is_err());
     assert!(qantara::convert("a = 1\nb = 2\nok = a < b < 3\n").is_ok());
-    assert!(qantara::convert("x = {}\n").is_err());
+    assert!(qantara::convert("x = {}\n").is_ok());
     assert!(qantara::convert("for i in range(0, 5, 0):\n    print(i)\n").is_err());
     assert!(qantara::convert("for i, v in [1, 2]:\n    print(i)\n").is_err());
     assert!(qantara::convert("global x\nx = 1\n").is_err());

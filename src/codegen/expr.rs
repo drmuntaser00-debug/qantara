@@ -1416,8 +1416,17 @@ impl Gen {
                         }
                     }
                     Ty::QVal => {
-                        let i = self.gen_expr(idx)?;
-                        Ok(format!("__qval_index(&({}), {})", o, i))
+                        if it == Ty::Str {
+                            let k = self.gen_expr(idx)?;
+                            let kref = self.qval_ref(&it, &k);
+                            Ok(format!(
+                                "{{ let __qo = &({}); let __qk = __qval_str({}); match __qo {{ QVal::Dict(__xs) => match __xs.iter().find(|(__kk, _)| __kk == &__qk) {{ Some((_, __v)) => __v.clone(), None => __qraise(\"KeyError\", __qk.clone()) }}, _ => __qraise(\"TypeError\", format!(\"'{{}}' object is not subscriptable\", __qval_typename(__qo))) }} }}",
+                                o, kref
+                            ))
+                        } else {
+                            let i = self.gen_expr(idx)?;
+                            Ok(format!("__qval_index(&({}), {})", o, i))
+                        }
                     }
                     Ty::Json => match it {
                         Ty::Str => {
@@ -2322,7 +2331,7 @@ impl Gen {
                     "unlink" => Ok(format!("({}).unlink()", o)),
                     "resolve" => Ok(format!("({}).resolve()", o)),
                     "iterdir" => Ok(format!("({}).iterdir()", o)),
-                    "glob" => {
+                    "glob" | "rglob" => {
                         let a = self.gen_expr(&args[0])?;
                         Ok(format!("({}).glob(&({}))", o, a))
                     }

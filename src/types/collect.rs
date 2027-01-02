@@ -2557,13 +2557,14 @@ pub fn parse_arg_spec(args: &[Expr], kwargs: &[(String, Expr)]) -> Result<ArgSpe
         _ => return Err("add_argument() name must be a string literal".to_string()),
     };
     let positional = !raw_name.starts_with('-');
-    let name = raw_name.trim_start_matches('-').to_string();
+    let mut name = raw_name.trim_start_matches('-').to_string();
     if name.is_empty() || name.contains('-') {
         return Err(format!("unsupported argument name '{}'", raw_name));
     }
     let mut ty: Option<Ty> = None;
     let mut default: Option<ArgDefault> = None;
     let mut flag = false;
+    let mut dest: Option<String> = None;
     for (k, v) in kwargs {
         match k.as_str() {
             "type" => {
@@ -2594,8 +2595,18 @@ pub fn parse_arg_spec(args: &[Expr], kwargs: &[(String, Expr)]) -> Result<ArgSpe
                     _ => return Err("add_argument(action=...) only supports store_true".to_string()),
                 }
             }
+            "help" | "metavar" | "choices" | "required" => {}
+            "dest" => {
+                match v {
+                    Expr::Str(s) if !s.is_empty() => dest = Some(s.clone()),
+                    _ => return Err("add_argument(dest=...) must be a string literal".to_string()),
+                }
+            }
             other => return Err(format!("add_argument() keyword '{}' is not supported", other)),
         }
+    }
+    if let Some(d) = dest {
+        name = d;
     }
     if flag && ty.is_none() {
         ty = Some(Ty::Bool);

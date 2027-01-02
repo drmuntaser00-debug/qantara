@@ -20,7 +20,7 @@ impl Gen {
             ("sys", "version") => Ok("String::from(\"3.12.0\")".to_string()),
             ("sys", "stderr") => Ok("QStderr".to_string()),
             ("sys", "maxsize") => Ok("i64::MAX".to_string()),
-            ("os.path", "sep") | ("os.path", "pathsep") => {
+            ("os", "sep") | ("os", "pathsep") | ("os.path", "sep") | ("os.path", "pathsep") => {
                 Ok("String::from(std::path::MAIN_SEPARATOR.to_string())".to_string())
             }
             ("string", "ascii_letters") => Ok(

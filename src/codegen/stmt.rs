@@ -364,15 +364,16 @@ impl Gen {
                 let v_code = self.copy_val(&v_ty, raw_v);
                 match obj_ty {
                     Ty::Dict(k, v) | Ty::DefaultDict(k, v) => {
-                        if k_ty != *k {
+                        if !crate::types::types_compatible(&k, &k_ty) {
                             return Err("dict key type mismatch".to_string());
                         }
-                        if v_ty != *v {
+                        if !crate::types::types_compatible(&v, &v_ty) {
                             return Err("dict value type mismatch".to_string());
                         }
                         let raw_k = self.gen_expr(idx)?;
-                        let k_code = self.copy_val(&k_ty, raw_k);
-                        let l = format!("{}.insert({}, {});", name, k_code, v_code);
+                        let k_code = self.coerce_value(&k, &k_ty, raw_k, "dict key")?;
+                        let val_code = self.coerce_value(&v, &v_ty, raw_v.clone(), "dict value")?;
+                        let l = format!("{}.insert({}, {});", name, k_code, val_code);
                         self.line(&l);
                         Ok(())
                     }
@@ -393,14 +394,15 @@ impl Gen {
                         if k_ty != Ty::Int {
                             return Err("list index must be an integer".to_string());
                         }
-                        if v_ty != *inner {
+                        if !crate::types::types_compatible(&inner, &v_ty) {
                             return Err("list element type mismatch".to_string());
                         }
                         let raw_i = self.gen_expr(idx)?;
                         let i_name = self.fresh("__i");
+                        let val_code = self.coerce_value(&inner, &v_ty, raw_v.clone(), "list item")?;
                         self.line(&format!(
                             "{{ let {}: usize = __qidx({}.len(), {}); {}[{}] = {}; }}",
-                            i_name, name, raw_i, name, i_name, v_code
+                            i_name, name, raw_i, name, i_name, val_code
                         ));
                         Ok(())
                     }

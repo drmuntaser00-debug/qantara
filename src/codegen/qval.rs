@@ -255,7 +255,7 @@ impl Gen {
             return Ok("()".to_string());
         }
         if *target == Ty::QVal {
-            if matches!(actual, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List(_) | Ty::Tuple(_)) {
+            if matches!(actual, Ty::QVal | Ty::Int | Ty::Float | Ty::Str | Ty::Bool | Ty::List(_) | Ty::Tuple(_) | Ty::Dict(_, _)) {
                 return self.qval_wrap_value(what, actual, code);
             }
             return Ok(self.copy_val(target, code));
