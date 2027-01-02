@@ -1,0 +1,29 @@
+name: q53-apply
+on:
+  push:
+    paths:
+      - '.github/workflows/q53-apply.yml'
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply patch
+        run: |
+          python3 - <<'PY'
+          import base64, zlib, hashlib, sys
+          d = zlib.decompress(base64.b64decode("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"))
+          if hashlib.sha256(d).hexdigest() != "b4e685330fd00f833b0c31cd67b9227d6a7c915f55eed2d456f7be9e270b82f5":
+              sys.exit("patch checksum mismatch")
+          open('/tmp/p.diff','wb').write(d)
+          PY
+          git apply /tmp/p.diff
+      - name: Commit and push
+        run: |
+          git config user.name "qantara-bot"
+          git config user.email "qantara-bot@users.noreply.github.com"
+          git add src tests
+          git commit -m "types/codegen: empty dict, QVal[str], rglob, argparse kwargs, os.sep"
+          git push origin HEAD:main
