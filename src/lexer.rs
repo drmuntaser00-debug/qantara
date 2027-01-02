@@ -847,6 +847,14 @@ pub fn tokenize_with_spans(src: &str) -> Result<(Vec<Token>, Vec<(usize, usize)>
             oln, ocol, ch
         ));
     }
+    // Python ends the final logical line even when the file has no trailing
+    // newline, so emit an implicit Newline before Dedent/Eof.
+    if let Some(last) = out.last() {
+        if !matches!(last, Token::Newline | Token::Indent | Token::Dedent) {
+            out.push(Token::Newline);
+            out_spans.push((ln, 1));
+        }
+    }
     while indents.len() > 1 {
         indents.pop();
         out.push(Token::Dedent);
@@ -871,4 +879,40 @@ pub fn tokenize_expr(src: &str) -> Result<Vec<Token>, String> {
         .collect();
     out.push(Token::Eof);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn implicit_newline_at_eof_without_trailing_newline() {
+        let toks = tokenize("x = 1").unwrap();
+        assert_eq!(
+            toks,
+            vec![
+                Token::Name("x".to_string()),
+                Token::Assign,
+                Token::Int(1),
+                Token::Newline,
+                Token::Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn implicit_newline_comes_before_dedent_at_eof() {
+        let toks = tokenize("def f():\n    return 1").unwrap();
+        let n = toks.len();
+        assert_eq!(toks[n - 1], Token::Eof);
+        assert_eq!(toks[n - 2], Token::Dedent);
+        assert_eq!(toks[n - 3], Token::Newline);
+    }
+
+    #[test]
+    fn trailing_newline_not_doubled() {
+        let toks = tokenize("x = 1\n").unwrap();
+        let count = toks.iter().filter(|t| **t == Token::Newline).count();
+        assert_eq!(count, 1);
+    }
 }
